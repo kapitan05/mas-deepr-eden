@@ -17,7 +17,7 @@ mkdir -p "$REPO/runs/endpoints"
 P=$(free_port)
 echo "SLM_BASE_URL=http://$(hostname):$P/v1" > "$REPO/runs/endpoints/eval.env"
 cat "$REPO/runs/endpoints/eval.env"
-exec uv run --no-project --python 3.12 --with "$VLLM_SPEC" \
+exec uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
   vllm serve "$CKPT" --served-model-name policy --port "$P" \
   --max-model-len 32768 --gpu-memory-utilization 0.90 \
   --enable-auto-tool-choice --tool-call-parser hermes

@@ -19,7 +19,7 @@ for g in 0 1; do
   # TP=1 per GPU: gpt-oss-120b MXFP4 is ~65GB of 96GB. gpt-oss tool calling
   # needs the "openai" parser. Blackwell MXFP4 kernels may need extra env
   # (VLLM_USE_FLASHINFER_MXFP4_*) -- UNVERIFIED, see log if startup fails.
-  CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" \
+  CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
     vllm serve "$TEACHER" --port "$P" --max-model-len 32768 \
     --gpu-memory-utilization 0.92 \
     --enable-auto-tool-choice --tool-call-parser openai \

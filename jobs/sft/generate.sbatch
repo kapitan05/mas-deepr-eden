@@ -31,7 +31,7 @@ PIDS=(); URLS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
 for g in 0 1; do
   P=$(free_port)
-  CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" \
+  CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
     vllm serve "$TEACHER" --port "$P" --max-model-len 32768 \
     --gpu-memory-utilization 0.92 \
     --enable-auto-tool-choice --tool-call-parser openai \

@@ -14,7 +14,7 @@ LOCAL=/tmp/$USER-$SLURM_JOB_ID; mkdir -p $LOCAL
 export UV_CACHE_DIR=$LOCAL/uv-cache            # many small files -> local disk
 export HF_HOME=$HOME/hf                         # weights persist on Lustre
 SMOKE=$HOME/mas-deepr-eden/jobs/smoke
-RUN="uv run --no-project --python 3.12 --with vllm"
+RUN="uv run --no-project --python 3.12 --with vllm==0.34.0 --with pyopenssl>=25.1"
 echo "== node $(hostname)"
 
 echo "== [1] torch"
