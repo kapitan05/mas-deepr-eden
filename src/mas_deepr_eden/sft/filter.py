@@ -59,6 +59,8 @@ DIRECT_PREFIX = "DIRECT:"
 FINAL_ANSWER_MARKER = "FINAL ANSWER:"
 MCP_FAILURE_MARKER = "[mcp_call_failed"
 RAW_TOOL_CALL_MARKER = "<tool_call>"
+# MAF's answers to a bad call: unknown tool name / unparsable arguments.
+TOOL_ERROR_MARKERS = ("Error: Requested function", "Error: Argument parsing failed")
 _NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
 
 _DEFAULT_RUBRICS: list[RubricItem] = [
@@ -253,6 +255,18 @@ def record_reject_reasons(
         for m in record.messages
     ):
         reasons.append("raw_tool_call_text")
+    offered = {str(t.function.get("name", "")) for t in record.tools}
+    if any(
+        call.function.name not in offered
+        for m in record.messages
+        for call in m.tool_calls or []
+    ):
+        reasons.append("unoffered_tool_call")
+    if any(
+        m.role == "tool" and (m.content or "").startswith(TOOL_ERROR_MARKERS)
+        for m in record.messages
+    ):
+        reasons.append("tool_error_result")
     if record.role == "synthesizer" and FINAL_ANSWER_MARKER not in final_text(record):
         reasons.append("missing_final_answer")
     if record.role == "browser" and n_tool_calls(record) == 0 and not direct:
@@ -784,6 +798,7 @@ def hf_token_counter(tokenizer_name: str) -> Callable[[SFTRecord], int]:
             [m.model_dump(exclude_none=True) for m in record.messages],
             tools=[t.model_dump() for t in record.tools] or None,
             tokenize=True,
+            return_dict=False,  # transformers 5 returns a 2-key BatchEncoding
         )
         return len(ids)
 

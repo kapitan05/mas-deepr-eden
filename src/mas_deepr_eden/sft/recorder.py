@@ -113,6 +113,37 @@ def normalize_message(message: WireMessage) -> ChatMessage:
     )
 
 
+def neutralize_special_tokens(text: str) -> str:
+    """``<|end|>`` -> ``< |end| >``: web pages that contain chat-template tokens
+    crash gpt-oss's harmony renderer (HarmonyError) and would be tokenized as
+    real special tokens when training Qwen. Applied to the wire body, so the
+    recorded text equals what the teacher saw."""
+    return text.replace("<|", "< |").replace("|>", "| >")
+
+
+def _neutralize_json(node: object) -> tuple[object, bool]:
+    if isinstance(node, str):
+        new = neutralize_special_tokens(node)
+        return new, new != node
+    if isinstance(node, list):
+        items = [_neutralize_json(x) for x in node]
+        return [v for v, _ in items], any(c for _, c in items)
+    if isinstance(node, dict):
+        out = {k: _neutralize_json(v) for k, v in node.items()}
+        return {k: v for k, (v, _) in out.items()}, any(c for _, c in out.values())
+    return node, False
+
+
+def sanitize_chat_body(raw: bytes) -> bytes:
+    """Neutralize special-token strings in every string of a chat request."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    clean, changed = _neutralize_json(data)
+    return json.dumps(clean, ensure_ascii=False).encode() if changed else raw
+
+
 class ExchangeSink(Protocol):
     def write(self, exchange: Exchange) -> None: ...
 
@@ -233,6 +264,11 @@ class ExchangeRecorder:
     async def _on_request(self, request: httpx.Request) -> None:
         if request.method != "POST" or not request.url.path.endswith(_CHAT_PATH_SUFFIX):
             return
+        clean = sanitize_chat_body(request.content)
+        if clean is not request.content:
+            request._content = clean
+            request.stream = httpx.ByteStream(clean)
+            request.headers["Content-Length"] = str(len(clean))
         with self._lock:
             seq = next(self._seq)
         request.extensions[_EXT_SEQ] = seq

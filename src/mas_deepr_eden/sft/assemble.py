@@ -29,6 +29,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import get_args
 
+from mas_deepr.agents.tool_call_guard import (  # type: ignore[import-untyped, unused-ignore]
+    NO_TOOLS_LEFT_INSTRUCTION,
+)
 from mas_deepr.prompts.registry import (  # type: ignore[import-untyped, unused-ignore]
     load_prompt,
 )
@@ -41,6 +44,8 @@ from mas_deepr_eden.sft.schema import (
     PromptItem,
     Role,
     SFTRecord,
+    ToolCall,
+    ToolSpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,6 +207,100 @@ def identify_role(
 # -- assembly -----------------------------------------------------------
 
 
+def _tool_names(tools: Iterable[ToolSpec]) -> set[str]:
+    return {str(t.function.get("name", "")) for t in tools}
+
+
+def _union_tools(exchanges: Iterable[Exchange]) -> list[ToolSpec]:
+    """Tools offered anywhere in ``exchanges``, first occurrence wins."""
+    seen: dict[str, ToolSpec] = {}
+    for exchange in exchanges:
+        for tool in exchange.tools:
+            seen.setdefault(str(tool.function.get("name", "")), tool)
+    return list(seen.values())
+
+
+def conversation_tools(
+    conversation: Conversation, question_exchanges: Sequence[Exchange]
+) -> list[ToolSpec]:
+    """The tools the role was given during this conversation.
+
+    mas-deepr's tool-call guard sends the budget-exhausted final call with
+    no tools, so the last exchange alone would say "no tools". Use the
+    union over the chain; for an orphan chain with none, fall back to the
+    question's other calls with the same system prompt (same role).
+    """
+    tools = _union_tools(conversation.exchanges)
+    if tools:
+        return tools
+    system = conversation.exchanges[0].request_messages[0].content
+    same_role = [
+        e
+        for e in question_exchanges
+        if e.request_messages and e.request_messages[0].content == system
+    ]
+    return _union_tools(same_role)
+
+
+def strip_forced_final(messages: list[ChatMessage]) -> tuple[list[ChatMessage], bool]:
+    """Remove the guard's injected "no tool calls left" user turn.
+
+    The guard appends it to the final request only, right after the last
+    tool results. Kept, it breaks user/assistant alternation for export and
+    teaches the student to wait for an external stop signal; removed, the
+    sample is "read the results, then answer" (flagged ``forced_final``).
+    """
+    if (
+        len(messages) >= 3
+        and messages[-2].role == "user"
+        and messages[-3].role == "tool"
+        and (messages[-2].content or "").strip() == NO_TOOLS_LEFT_INSTRUCTION.strip()
+    ):
+        return [*messages[:-2], messages[-1]], True
+    return messages, False
+
+
+def _valid_call(call: ToolCall, offered: set[str]) -> bool:
+    if call.function.name not in offered:
+        return False
+    try:
+        arguments = json.loads(call.function.arguments or "{}")
+    except json.JSONDecodeError:
+        return False
+    return isinstance(arguments, dict)
+
+
+def drop_invalid_tool_calls(
+    messages: list[ChatMessage], offered: set[str]
+) -> tuple[list[ChatMessage], int]:
+    """Remove calls to tools that were not offered (or with non-object JSON
+    arguments) together with their tool results.
+
+    The teacher (gpt-oss) invents names from its built-in browser tool
+    (``web_search``, ``find``, ``search``); MAF answers each with a
+    "Requested function ... not found" result, which carries no evidence.
+    An assistant turn left without calls is dropped whole (its text was the
+    preamble to the removed calls). Returns (messages, removed call count).
+    With no offered tools known, nothing is removed (cannot judge).
+    """
+    if not offered:
+        return messages, 0
+    removed_ids: set[str] = set()
+    out: list[ChatMessage] = []
+    for message in messages:
+        if message.role == "assistant" and message.tool_calls:
+            keep = [c for c in message.tool_calls if _valid_call(c, offered)]
+            removed_ids.update(c.id for c in message.tool_calls if c not in keep)
+            if not keep:
+                continue
+            if len(keep) != len(message.tool_calls):
+                message = message.model_copy(update={"tool_calls": keep})
+        elif message.role == "tool" and message.tool_call_id in removed_ids:
+            continue
+        out.append(message)
+    return out, len(removed_ids)
+
+
 def _drop_reason(conversation: Conversation) -> str | None:
     messages = conversation.last.request_messages
     if len(messages) < 2 or messages[0].role != "system" or messages[1].role != "user":
@@ -240,8 +339,11 @@ def assemble_question(
             dropped[reason] += 1
             continue
         last = conversation.last
-        tool_names = [str(t.function.get("name", "")) for t in last.tools]
-        identified = identify_role(last.request_messages[0].content or "", tool_names)
+        tools = conversation_tools(conversation, exchanges)
+        offered = _tool_names(tools)
+        identified = identify_role(
+            last.request_messages[0].content or "", sorted(offered)
+        )
         if identified is None:
             dropped["unknown_role"] += 1
             continue
@@ -249,7 +351,8 @@ def assemble_question(
         if role not in roles:
             dropped["role_filtered"] += 1
             continue
-        messages = conversation.messages()
+        messages, forced_final = strip_forced_final(conversation.messages())
+        messages, removed_calls = drop_invalid_tool_calls(messages, offered)
         records.append(
             SFTRecord(
                 record_id=f"{question_id}:{role}:{per_role[role]}",
@@ -258,7 +361,7 @@ def assemble_question(
                 role=role,
                 origin=origin,
                 messages=messages,
-                tools=last.tools,
+                tools=tools,
                 teacher_model=last.model,
                 metadata={
                     "n_calls": len(conversation.exchanges),
@@ -274,6 +377,8 @@ def assemble_question(
                     ),
                     "role_matched_by": matched_by,
                     "orphan": conversation.orphan,
+                    "forced_final": forced_final,
+                    "removed_invalid_calls": removed_calls,
                 },
             )
         )

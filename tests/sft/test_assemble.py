@@ -296,3 +296,93 @@ def test_assemble_exchanges_groups_by_question_and_cli(tmp_path: Path) -> None:
     assert write_jsonl(exchanges_path, mixed) == len(mixed)
     main(["--exchanges", str(exchanges_path), "--out", str(out_path)])
     assert len(list(read_jsonl(out_path, SFTRecord))) == 5
+
+
+def test_guard_final_turn_keeps_tools_and_drops_injected_message() -> None:
+    """Budget used up: guard sends the last call with no tools + a user nudge
+    (shape seen in 49/57 browser records of the ctx-test run)."""
+    from mas_deepr.agents.tool_call_guard import (  # type: ignore[import-untyped, unused-ignore]
+        NO_TOOLS_LEFT_INSTRUCTION,
+    )
+
+    tape = _Tape()
+    chain = tape.add(
+        [_msg("system", BROWSER), _msg("user", "Who wrote X?")],
+        _assistant(None, _call("a1", "wikipedia_search", query="X")),
+        tools=SEARCH_TOOLS,
+    )
+    chain = [*chain, _tool("a1", "[hits]"), _msg("user", NO_TOOLS_LEFT_INSTRUCTION)]
+    tape.add(chain, _assistant("Jane Doe. Source: https://e.org/x"))  # no tools
+
+    [record], stats = assemble_question(tape.exchanges, question_id="q", source="s")
+    assert stats.dropped == {}
+    assert record.tools == SEARCH_TOOLS
+    assert [m.role for m in record.messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert record.metadata["forced_final"] is True
+
+
+def test_orphan_without_tools_borrows_same_role_tools() -> None:
+    tape = _Tape()
+    tape.add(
+        [_msg("system", BROWSER), _msg("user", "sub-q A")],
+        _assistant(None, _call("a1", "fetch_page", url="u")),
+        tools=SEARCH_TOOLS,
+    )
+    # A chain whose predecessor was trimmed away (context guard): orphan.
+    tape.add(
+        [
+            _msg("system", BROWSER),
+            _msg("user", "sub-q B"),
+            _assistant(None, _call("b1", "fetch_page", url="v")),
+            _tool("b1", "[trimmed]"),
+        ],
+        _assistant("answer B"),
+    )
+    records, _ = assemble_question(tape.exchanges, question_id="q", source="s")
+    [orphan] = [r for r in records if r.metadata["orphan"]]
+    assert orphan.tools == SEARCH_TOOLS
+
+
+def test_invalid_tool_calls_removed_with_their_results() -> None:
+    tape = _Tape()
+    chain = tape.add(
+        [_msg("system", BROWSER), _msg("user", "Who wrote X?")],
+        _assistant(
+            "Searching.",
+            _call("w1", "web_search", query="X"),  # invented (gpt-oss habit)
+            _call("ok", "wikipedia_search", query="X"),
+        ),
+        tools=SEARCH_TOOLS,
+    )
+    chain = [
+        *chain,
+        _tool("w1", 'Error: Requested function "web_search" not found.'),
+        _tool("ok", "[hits]"),
+    ]
+    chain = tape.add(
+        chain,
+        _assistant(None, _call("f1", "find", pattern="Jane")),  # only invalid
+        tools=SEARCH_TOOLS,
+    )
+    chain = [*chain, _tool("f1", 'Error: Requested function "find" not found.')]
+    tape.add(chain, _assistant("Jane Doe."), tools=SEARCH_TOOLS)
+
+    [record], _ = assemble_question(tape.exchanges, question_id="q", source="s")
+    names = [c.function.name for m in record.messages for c in (m.tool_calls or [])]
+    assert names == ["wikipedia_search"]
+    assert [m.role for m in record.messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert "not found" not in record.model_dump_json()
+    assert record.metadata["removed_invalid_calls"] == 2
+    assert record.metadata["n_tool_calls"] == 1

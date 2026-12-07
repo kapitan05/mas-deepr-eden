@@ -28,6 +28,10 @@ from mas_deepr_eden.sft.filter import (
 from mas_deepr_eden.sft.schema import PromptItem, RubricItem, SFTRecord
 
 Msg = dict[str, object]
+BROWSER_TOOLS = [
+    {"type": "function", "function": {"name": "wikipedia_search"}},
+    {"type": "function", "function": {"name": "fetch_page"}},
+]
 
 
 def _call(name: str = "wikipedia_search") -> Msg:
@@ -71,6 +75,7 @@ def _rec(
             "origin": origin,
             "messages": messages,
             "teacher_model": "fake",
+            "tools": BROWSER_TOOLS if role == "browser" else [],
             "n_tokens": n_tokens,
             "metadata": {"sample_index": sample},
         }
@@ -505,3 +510,28 @@ async def test_run_filter_io(tmp_path: Path) -> None:
     on_disk = json.loads(cfg.stats_path().read_text())
     assert on_disk["kept_records"] == stats.kept_records == 4
     assert on_disk["by_source"]["musique"]["questions"] == 2
+
+
+def test_unoffered_tool_call_and_tool_errors_rejected() -> None:
+    invented = _rec("q", "browser", "ok", middle=[_call("web_search"), _tool()])
+    assert "unoffered_tool_call" in record_reject_reasons(invented)
+    not_found = _rec(
+        "q",
+        "browser",
+        "ok",
+        middle=[_call(), _tool('Error: Requested function "x" not found.')],
+    )
+    assert record_reject_reasons(not_found) == ["tool_error_result"]
+    no_tools = _rec("q", "synthesizer", "FINAL ANSWER: x", middle=[_call(), _tool()])
+    assert "unoffered_tool_call" in record_reject_reasons(no_tools)
+
+
+def test_hf_token_counter_counts_real_tokens() -> None:
+    from mas_deepr_eden.sft.filter import hf_token_counter
+
+    try:
+        count = hf_token_counter("Qwen/Qwen3-4B-Instruct-2507")
+    except Exception as exc:
+        pytest.skip(f"tokenizer unavailable: {type(exc).__name__}")
+    record = _rec("q", "manager", "one two three four five six seven eight")
+    assert count(record) > 10  # was 2: len() of a 2-key BatchEncoding

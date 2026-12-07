@@ -346,3 +346,46 @@ def test_normalize_message_rejects_non_text_parts() -> None:
         normalize_message(message)
     developer = normalize_message(WireMessage(role="developer", content="d"))
     assert developer.role == "system"
+
+
+def test_special_tokens_neutralized_on_the_wire() -> None:
+    from mas_deepr_eden.sft.recorder import sanitize_chat_body
+
+    raw = json.dumps(
+        {"messages": [{"role": "tool", "content": "page <|end|> text <|im_start|>"}]}
+    ).encode()
+    out = json.loads(sanitize_chat_body(raw))
+    assert out["messages"][0]["content"] == "page < |end| > text < |im_start| >"
+    clean = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+    assert sanitize_chat_body(clean) is clean
+
+
+async def test_hook_rewrites_outgoing_request_body() -> None:
+    from mas_deepr_eden.sft.recorder import ListSink
+
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    sink = ListSink()
+    rec = ExchangeRecorder(sink)
+    async with rec.http_client(transport=httpx.MockTransport(handler)) as client:
+        await client.post(
+            "http://x/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "tool", "content": "a <|end|>"}]},
+        )
+    assert b"<|end|>" not in seen[0] and b"< |end| >" in seen[0]
+    assert sink.exchanges[0].request_messages[0].content == "a < |end| >"

@@ -18,15 +18,22 @@ TEACHER=${TEACHER:-openai/gpt-oss-120b}
 PROMPTS=${PROMPTS:-$REPO/runs/data/prompts.jsonl}
 OUT=${OUT:-$REPO/runs/gen/v1}
 CFG=${CFG:-$REPO/sft/configs/generate.yaml}
-MAS_DEEPR_REV=${MAS_DEEPR_REV:-main}
+# MCP script from the same mas-deepr commit the library is locked to.
+LOCKED_REV=$(grep -m1 -o 'kapitan05/mas-deepr.git[^"]*#[0-9a-f]\{40\}' "$REPO/uv.lock" | sed 's/.*#//')
+MAS_DEEPR_REV=${MAS_DEEPR_REV:-${LOCKED_REV:-main}}
 mkdir -p "$OUT"
 
 # -- project env (node-local venv) + mas-deepr checkout (for the MCP script)
 export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
 (cd "$REPO" && uv sync --frozen) || exit 1
 [ -d "$HOME/mas-deepr" ] || git clone https://github.com/kapitan05/mas-deepr.git "$HOME/mas-deepr"
-(cd "$HOME/mas-deepr" && git fetch -q && git checkout -q "$MAS_DEEPR_REV")
+(cd "$HOME/mas-deepr" && git fetch -q && git checkout -q "$MAS_DEEPR_REV") || exit 1
+echo "mas-deepr rev $MAS_DEEPR_REV"
 
+attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
+  local b=${ATTN_BACKEND:-$(cat "$REPO/runs/vllm_backend_$1" 2>/dev/null)}
+  [ -n "$b" ] && [ "$b" != default ] && echo "--attention-backend $b"
+}
 PIDS=(); URLS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
 for g in 0 1; do
@@ -34,7 +41,7 @@ for g in 0 1; do
   CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
     vllm serve "$TEACHER" --port "$P" --max-model-len 32768 \
     --gpu-memory-utilization 0.92 \
-    --enable-auto-tool-choice --tool-call-parser openai \
+    --enable-auto-tool-choice --tool-call-parser openai $(attn gptoss) \
     > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log" 2>&1 &
   PIDS+=($!); URLS+=("http://localhost:$P/v1")
   wait_http "http://localhost:$P/health" "${PIDS[-1]}" 1500 \
@@ -51,19 +58,26 @@ MCP_PORT=$(free_port)
 PIDS+=($!)
 sleep 20; kill -0 "${PIDS[-1]}" || { echo "MCP server died"; tail -30 "$REPO/logs/mcp-$SLURM_JOB_ID.log"; exit 1; }
 
+# -- observability: live W&B charts + Weave traces of a sample of questions
+# (needs WANDB_API_KEY in .env; local JSONL telemetry is always complete)
+export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} OBS_TRACE_SAMPLE=${OBS_TRACE_SAMPLE:-0.05}
+summarize() { uv run python -m mas_deepr_eden.obs.summarize "$OUT" --wandb-project "$WANDB_PROJECT" \
+  --name "gen-$SLURM_JOB_ID" --job-type generate > "$OUT/summary.stdout" 2>&1 || echo "summary failed"; }
+
 # -- generate (resumable); SIGUSR1 is forwarded by generate.py's handler
 cd "$REPO"
 uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
   --set prompts="$PROMPTS" --set out_dir="$OUT" \
   --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \
-  --set mcp_server_url="http://127.0.0.1:$MCP_PORT/mcp" &
+  --set concurrency=${CONC:-24} --set mcp_server_url="http://127.0.0.1:$MCP_PORT/mcp" &
 GPID=$!
 trap 'kill -USR1 $GPID 2>/dev/null' USR1
 wait $GPID; RC=$?
 while [ $RC -eq 138 ] || [ $RC -eq 158 ]; do wait $GPID; RC=$?; done  # signal-interrupted wait
 
+summarize
 if [ $RC -eq 3 ]; then
-  echo "interrupted with work left -> resubmitting"; sbatch "$0"; exit 0
+  echo "interrupted with work left -> resubmit manually or via pre-submitted afterany chain"; exit 0
 fi
 [ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
 
@@ -72,5 +86,6 @@ uv run python -m mas_deepr_eden.sft.filter --config "$REPO/sft/configs/filter.ya
   --set records="[$OUT]" --set prompts="$PROMPTS" --set out="$OUT/filtered.jsonl" \
   --set judge_base_url="${URLS[0]}" --set judge_model="$TEACHER" || exit 1
 uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT/filtered.jsonl" \
-  --out-dir "$REPO/runs/data/sft" --max-tokens 24576 || exit 1
-echo "generation + filter + export done -> $REPO/runs/data/sft"
+  --out-dir "${SFT_OUT:-$REPO/runs/data/sft}" --max-tokens 24576 || exit 1
+summarize  # again: now includes judge calls and filter stats
+echo "generation + filter + export done -> ${SFT_OUT:-$REPO/runs/data/sft}"

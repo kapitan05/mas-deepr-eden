@@ -23,7 +23,7 @@ LF=$REPO/sft/llama-factory
 uv venv --python 3.12 "$LOCAL/venv" >/dev/null
 . "$LOCAL/venv/bin/activate"
 # torch: default PyPI wheel (cu13x worked on this driver in the smoke job).
-uv pip install -e "$LF[metrics]" "deepspeed>=0.17" liger-kernel wandb || exit 1
+uv pip install -e "$LF[metrics]" "transformers==5.17.0" "deepspeed>=0.17" liger-kernel wandb || exit 1
 python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.get_arch_list())"
 
 cd "$REPO"
@@ -33,7 +33,7 @@ llamafactory-cli train "$CFG" dataset_dir="$DATA_DIR" output_dir="$OUTPUT_DIR" \
   deepspeed="$REPO/sft/configs/ds_z3.json" &
 TPID=$!
 # On the pre-timeout signal: stop training (last save_steps ckpt is kept) and chain.
-trap 'kill $TPID 2>/dev/null; sleep 30; sbatch "$0"; exit 0' USR1
+trap 'kill $TPID 2>/dev/null; sleep 30; echo "stopped; resubmit (no sbatch on compute nodes): sbatch --dependency=afterany:$SLURM_JOB_ID $0"; exit 0' USR1
 wait $TPID; RC=$?
 [ $RC -eq 0 ] && echo "training finished -> $OUTPUT_DIR" || echo "train rc=$RC"
 exit $RC

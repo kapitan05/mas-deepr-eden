@@ -52,6 +52,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
+from mas_deepr_eden.obs.live import LiveRun, project_name
 from mas_deepr_eden.sft.schema import Exchange, PromptItem, Role, SFTRecord
 
 if TYPE_CHECKING:
@@ -479,6 +480,7 @@ class GenerationLoop:
         shutdown_grace_s: float = 60.0,
         log_every_s: float = 60.0,
         run_id: str = "gen",
+        progress_hook: Callable[[dict[str, float]], None] | None = None,
     ) -> None:
         self._runner = runner
         self._store = store
@@ -490,6 +492,7 @@ class GenerationLoop:
         self._max_consecutive_failures = max_consecutive_failures
         self._grace_s = shutdown_grace_s
         self._log_every_s = log_every_s
+        self._progress_hook = progress_hook
         self._stop = asyncio.Event()
         self._consecutive_failures = 0
         self.stats = RunStats(run_id=run_id)
@@ -567,6 +570,23 @@ class GenerationLoop:
         rate_h = stats.finished / elapsed * 3600
         left = stats.planned - stats.finished
         eta_h = left / rate_h if rate_h > 0 else float("inf")
+        if self._progress_hook is not None:
+            self._progress_hook(
+                {
+                    "gen/finished": stats.finished,
+                    "gen/planned": stats.planned,
+                    "gen/ok": stats.ok,
+                    "gen/empty": stats.empty,
+                    "gen/failed": stats.failed,
+                    "gen/records": stats.records,
+                    "gen/samples_per_h": rate_h,
+                    "gen/prompt_tokens": stats.prompt_tokens,
+                    "gen/completion_tokens": stats.completion_tokens,
+                    "gen/out_tokens_per_s": stats.completion_tokens / elapsed,
+                    "gen/llm_calls": stats.llm_calls,
+                    **{f"gen/records/{k}": v for k, v in stats.records_by_role.items()},
+                }
+            )
         logger.info(
             "progress %d/%d ok=%d empty=%d failed=%d records=%d "
             "rate=%.1f samples/h eta=%.1fh tokens_in=%d tokens_out=%d "
@@ -733,10 +753,14 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
     from mas_deepr.telemetry import (  # type: ignore[import-untyped, unused-ignore]
         TelemetryTracker,
     )
+    from mas_deepr.telemetry.tracing import (  # type: ignore[import-untyped, unused-ignore]
+        init_tracing,
+    )
 
     from mas_deepr_eden.sft.recorder import ExchangeRecorder, JsonlSink
 
     get_memory_strategy(cfg.memory)  # fail fast on an unknown key
+    init_tracing(f"{project_name()}-traces")
     spec = ModelSpec(
         key=cfg.teacher_key,
         model_id=cfg.teacher_model,
@@ -920,6 +944,9 @@ async def generate(cfg: GenerateConfig, runner: SampleRunner) -> RunStats:
     )
     if cfg.samples_per_question > 1 and not cfg.temperature:
         logger.warning("samples_per_question > 1 with temperature 0: duplicates")
+    live = LiveRun(
+        name=cfg.run_id, job_type="generate", config=cfg.model_dump(mode="json")
+    )
     loop = GenerationLoop(
         runner=runner,
         store=store,
@@ -932,6 +959,7 @@ async def generate(cfg: GenerateConfig, runner: SampleRunner) -> RunStats:
         shutdown_grace_s=cfg.shutdown_grace_s,
         log_every_s=cfg.log_every_s,
         run_id=cfg.run_id,
+        progress_hook=live.log,
     )
     loop.stats.skipped_done = total - len(samples)
     event_loop = asyncio.get_running_loop()
@@ -945,6 +973,8 @@ async def generate(cfg: GenerateConfig, runner: SampleRunner) -> RunStats:
         for sig in handled:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 event_loop.remove_signal_handler(sig)
+        loop._log_progress(time.monotonic() - max(loop.stats.elapsed_s, 1e-6))
+        live.finish()
     atomic_write_text(
         cfg.out_dir / _STATS_FILE, json.dumps(stats.model_dump(), indent=2) + "\n"
     )
