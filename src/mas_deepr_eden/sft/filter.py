@@ -58,9 +58,21 @@ logger = logging.getLogger(__name__)
 DIRECT_PREFIX = "DIRECT:"
 FINAL_ANSWER_MARKER = "FINAL ANSWER:"
 MCP_FAILURE_MARKER = "[mcp_call_failed"
+FETCH_FAILURE_MARKER = "[fetch_failed:"
 RAW_TOOL_CALL_MARKER = "<tool_call>"
 # MAF's answers to a bad call: unknown tool name / unparsable arguments.
 TOOL_ERROR_MARKERS = ("Error: Requested function", "Error: Argument parsing failed")
+FetchFailedPolicy = Literal["reject_unrecovered", "reject_all", "allow"]
+_TAINTING_RECORD_REASONS = frozenset(
+    {
+        "mcp_call_failed",
+        "fetch_failed",
+        "tool_error_result",
+        "unoffered_tool_call",
+        "raw_tool_call_text",
+        "removed_invalid_calls",
+    }
+)
 _NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
 
 _DEFAULT_RUBRICS: list[RubricItem] = [
@@ -118,6 +130,9 @@ class FilterConfig(BaseModel):
     # Record rules
     max_tokens: int = 24000  # applied only where n_tokens is set
     require_numbered_plan: bool = True
+    fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered"
+    reject_trajectory_on_browser_error: bool = True
+    max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
 
     # Balancing
@@ -237,12 +252,43 @@ def trajectory_reject_reason(
     return None
 
 
+def _has_fetch_failure(record: SFTRecord) -> tuple[bool, bool]:
+    """Return ``(saw_fetch_failed, unrecovered)`` for ``record``'s tool turns.
+
+    A ``[fetch_failed: ...`` turn is considered recovered when at least one
+    subsequent ``tool`` turn in the same conversation returned non-empty,
+    non-error evidence.
+    """
+    last_fail_idx = -1
+    tool_turns: list[tuple[int, str, bool]] = []
+    for idx, m in enumerate(record.messages):
+        if m.role != "tool":
+            continue
+        content = (m.content or "").strip()
+        is_fetch_fail = FETCH_FAILURE_MARKER in content
+        is_clean = (
+            bool(content)
+            and not is_fetch_fail
+            and MCP_FAILURE_MARKER not in content
+            and not content.startswith(TOOL_ERROR_MARKERS)
+        )
+        tool_turns.append((idx, content, is_clean))
+        if is_fetch_fail:
+            last_fail_idx = idx
+    if last_fail_idx < 0:
+        return False, False
+    recovered = any(is_clean for idx, _, is_clean in tool_turns if idx > last_fail_idx)
+    return True, not recovered
+
+
 def record_reject_reasons(
     record: SFTRecord,
     *,
     direct: bool = False,
     max_tokens: int | None = None,
     require_final_answer: bool = True,
+    fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered",
+    max_removed_invalid_calls: int | None = None,
 ) -> list[str]:
     """Reasons to drop one record (empty list = keep).
 
@@ -257,6 +303,11 @@ def record_reject_reasons(
         for m in record.messages
     ):
         reasons.append("mcp_call_failed")
+    saw_fetch_failed, unrecovered_fetch = _has_fetch_failure(record)
+    if (fetch_failed_policy == "reject_all" and saw_fetch_failed) or (
+        fetch_failed_policy == "reject_unrecovered" and unrecovered_fetch
+    ):
+        reasons.append("fetch_failed")
     if any(
         m.role == "assistant" and RAW_TOOL_CALL_MARKER in (m.content or "")
         for m in record.messages
@@ -274,6 +325,10 @@ def record_reject_reasons(
         for m in record.messages
     ):
         reasons.append("tool_error_result")
+    if max_removed_invalid_calls is not None:
+        removed = record.metadata.get("removed_invalid_calls", 0)
+        if isinstance(removed, int) and removed > max_removed_invalid_calls:
+            reasons.append("removed_invalid_calls")
     if (
         require_final_answer
         and record.role == "synthesizer"
@@ -464,7 +519,9 @@ class MasDeeprJudge:
             run_id=cfg.run_id,
             phase="sft_filter",
         )
-        self._client = JudgeClient(spec=spec, settings=settings, tracker=tracker)
+        self._client = JudgeClient(
+            spec=spec, settings=settings, tracker=tracker, raise_on_parse_error=True
+        )
         self._attempts = cfg.judge_retry_attempts
 
     def _retrying(self) -> AsyncRetrying:
@@ -540,6 +597,7 @@ class FilterStats(BaseModel):
     kept_records: int = 0
     kept_questions: int = 0
     kept_direct: int = 0
+    recovered_fetch_failed: int = 0
     question_yield: float = 0.0
     by_source: dict[str, SourceStats] = Field(default_factory=dict)
     source_yield: dict[str, float] = Field(default_factory=dict)
@@ -692,7 +750,7 @@ async def filter_records(
         # 4: record-level rules on the winner
         direct = is_direct(best.trajectory)
         require_final_answer = items[question_id].kind == "short_form"
-        survivors: list[SFTRecord] = []
+        evaluated: list[tuple[SFTRecord, list[str]]] = []
         for record in best.trajectory.records:
             record = _with_tokens(record, count_tokens).model_copy(
                 update={"score": best.score}
@@ -702,19 +760,40 @@ async def filter_records(
                 direct=direct,
                 max_tokens=cfg.max_tokens,
                 require_final_answer=require_final_answer,
+                fetch_failed_policy=cfg.fetch_failed_policy,
+                max_removed_invalid_calls=cfg.max_removed_invalid_calls,
             )
             if reasons:
                 rec_rejects.update(reasons)
-            else:
-                survivors.append(record)
-        if survivors:
-            kept.extend(survivors)
-            kept_scores[best.trajectory.source].append(best.score)
+            evaluated.append((record, reasons))
+
+        tainted = False
+        if not direct:
+            synth_rejected = any(r.role == "synthesizer" and rs for r, rs in evaluated)
+            browser_tainted = cfg.reject_trajectory_on_browser_error and any(
+                r.role == "browser" and bool(set(rs) & _TAINTING_RECORD_REASONS)
+                for r, rs in evaluated
+            )
+            if synth_rejected or browser_tainted:
+                tainted = True
+
+        if tainted:
+            traj_rejects["tainted_trajectory"] += 1
+        else:
+            survivors = [r for r, rs in evaluated if not rs]
+            if survivors:
+                kept.extend(survivors)
+                kept_scores[best.trajectory.source].append(best.score)
 
     # Rewrites carry no trajectory to grade: record rules only.
     for record in rewrites:
         record = _with_tokens(record, count_tokens)
-        reasons = record_reject_reasons(record, max_tokens=cfg.max_tokens)
+        reasons = record_reject_reasons(
+            record,
+            max_tokens=cfg.max_tokens,
+            fetch_failed_policy=cfg.fetch_failed_policy,
+            max_removed_invalid_calls=cfg.max_removed_invalid_calls,
+        )
         if reasons:
             rec_rejects.update(f"rewrite:{r}" for r in reasons)
         else:
@@ -740,6 +819,9 @@ async def filter_records(
     kept_regen = [r for r in kept if r.origin == "regen"]
     stats.kept_questions = len({r.question_id for r in kept_regen})
     stats.kept_direct = sum(1 for r in kept if is_direct_record(r))
+    stats.recovered_fetch_failed = sum(
+        1 for r in kept if _has_fetch_failure(r) == (True, False)
+    )
     stats.question_yield = (
         stats.kept_questions / stats.input_questions if stats.input_questions else 0.0
     )

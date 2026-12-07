@@ -389,12 +389,21 @@ async def test_filter_drops_bad_records_but_keeps_trajectory(tmp_path: Path) -> 
         )
     )
     records.append(_rec("q1", "browser", "no search", index=8))
-    result = await filter_records(records, {"q1": _item("q1")}, cfg=_cfg(tmp_path))
-    assert len(result.records) == 3
-    assert result.stats.record_rejects == {
+    # Default rejects whole trajectory when a Browser hit a tainting error.
+    strict = await filter_records(records, {"q1": _item("q1")}, cfg=_cfg(tmp_path))
+    assert strict.records == []
+    assert strict.stats.trajectory_rejects == {"tainted_trajectory": 1}
+    assert strict.stats.record_rejects == {
         "mcp_call_failed": 1,
         "browser_no_tool_calls": 1,
     }
+    # With reject_trajectory_on_browser_error=False, clean records still survive.
+    permissive = await filter_records(
+        records,
+        {"q1": _item("q1")},
+        cfg=_cfg(tmp_path, reject_trajectory_on_browser_error=False),
+    )
+    assert len(permissive.records) == 3
 
 
 async def test_filter_long_form_uses_judge(tmp_path: Path) -> None:
@@ -583,3 +592,75 @@ def test_hf_token_counter_counts_real_tokens() -> None:
         pytest.skip(f"tokenizer unavailable: {type(exc).__name__}")
     record = _rec("q", "manager", "one two three four five six seven eight")
     assert count(record) > 10  # was 2: len() of a 2-key BatchEncoding
+
+
+async def test_fetch_failed_policies_and_tainted_synthesizer(tmp_path: Path) -> None:
+    # Unrecovered [fetch_failed:] -> rejected by default, taints whole trajectory.
+    unrec = [
+        _rec("q1", "manager", "1. Search"),
+        _rec(
+            "q1",
+            "browser",
+            "could not fetch",
+            middle=[_call("fetch_page"), _tool("[fetch_failed: 403 Forbidden]")],
+        ),
+        _rec("q1", "synthesizer", "Because.\nFINAL ANSWER: Paris"),
+    ]
+    # Recovered [fetch_failed:] -> followed by clean search result -> kept!
+    recov = [
+        _rec("q2", "manager", "1. Search"),
+        _rec(
+            "q2",
+            "browser",
+            "found via wiki",
+            middle=[
+                _call("fetch_page"),
+                _tool("[fetch_failed: TimeoutError]"),
+                _call("wikipedia_search"),
+                _tool('[{"title": "Paris", "url": "u", "snippet": "capital"}]'),
+            ],
+        ),
+        _rec("q2", "synthesizer", "Verified.\nFINAL ANSWER: Paris"),
+    ]
+    items = {"q1": _item("q1"), "q2": _item("q2")}
+    res = await filter_records([*unrec, *recov], items, cfg=_cfg(tmp_path))
+    assert {r.question_id for r in res.records} == {"q2"}
+    assert res.stats.trajectory_rejects == {"tainted_trajectory": 1}
+    assert res.stats.record_rejects == {"fetch_failed": 1}
+    assert res.stats.recovered_fetch_failed == 1
+
+    # Reject-all drops even recovered [fetch_failed:] trajectories.
+    strict = await filter_records(
+        recov, {"q2": _item("q2")}, cfg=_cfg(tmp_path, fetch_failed_policy="reject_all")
+    )
+    assert strict.records == []
+    assert strict.stats.trajectory_rejects == {"tainted_trajectory": 1}
+
+
+async def test_removed_invalid_calls_and_rejected_synthesizer(tmp_path: Path) -> None:
+    surg = _trajectory("q1", n_browsers=1)
+    surg[1] = surg[1].model_copy(
+        update={"metadata": {"sample_index": 0, "removed_invalid_calls": 2}}
+    )
+    # Strict default rejects any record with mid-history surgery + taints trajectory.
+    res_strict = await filter_records(surg, {"q1": _item("q1")}, cfg=_cfg(tmp_path))
+    assert res_strict.records == []
+    assert res_strict.stats.record_rejects == {"removed_invalid_calls": 1}
+    assert res_strict.stats.trajectory_rejects == {"tainted_trajectory": 1}
+
+    # Permissive (None) allows salvaged gpt-oss surgery traces.
+    res_allow = await filter_records(
+        surg,
+        {"q1": _item("q1")},
+        cfg=_cfg(tmp_path, max_removed_invalid_calls=None),
+    )
+    assert len(res_allow.records) == 3
+
+    # Rejected synthesizer (e.g. over token budget) taints the whole trajectory.
+    overlong_synth = _trajectory("q2", n_browsers=1)
+    overlong_synth[-1] = overlong_synth[-1].model_copy(update={"n_tokens": 30000})
+    res_synth = await filter_records(
+        overlong_synth, {"q2": _item("q2")}, cfg=_cfg(tmp_path, max_tokens=24000)
+    )
+    assert res_synth.records == []
+    assert res_synth.stats.trajectory_rejects == {"tainted_trajectory": 1}

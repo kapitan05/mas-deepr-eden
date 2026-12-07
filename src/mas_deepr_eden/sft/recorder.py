@@ -50,6 +50,16 @@ _CHAT_PATH_SUFFIX = "/chat/completions"
 _EXT_T0 = "sft_recorder_t0"
 _EXT_QID = "sft_recorder_question_id"
 _EXT_SEQ = "sft_recorder_seq"
+_EXT_CLEAN_BODY = "sft_recorder_clean_body"
+_UNTRUSTED_ROLES = frozenset({"tool", "user"})
+_QWEN_TAG_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("<tool_call>", "< tool_call >"),
+    ("</tool_call>", "< /tool_call >"),
+    ("<tool_response>", "< tool_response >"),
+    ("</tool_response>", "< /tool_response >"),
+    ("<think>", "< think >"),
+    ("</think>", "< /think >"),
+)
 
 
 class WireMessage(BaseModel):
@@ -114,34 +124,96 @@ def normalize_message(message: WireMessage) -> ChatMessage:
 
 
 def neutralize_special_tokens(text: str) -> str:
-    """``<|end|>`` -> ``< |end| >``: web pages that contain chat-template tokens
-    crash gpt-oss's harmony renderer (HarmonyError) and would be tokenized as
-    real special tokens when training Qwen. Applied to the wire body, so the
-    recorded text equals what the teacher saw."""
-    return text.replace("<|", "< |").replace("|>", "| >")
+    """Escape chat/tool template tags inside untrusted message text.
+
+    Rewrites ``<|...>`` Harmony tokens (which crash gpt-oss's renderer) and
+    Qwen structural tags (``<tool_call>``, ``</tool_call>``,
+    ``<tool_response>``, ``</tool_response>``, ``<think>``, ``</think>``)
+    so scraped pages cannot inject fake template structure into SFT/GRPO.
+    """
+    out = text.replace("<|", "< |").replace("|>", "| >")
+    for raw_tag, safe_tag in _QWEN_TAG_REPLACEMENTS:
+        out = out.replace(raw_tag, safe_tag)
+    return out
 
 
-def _neutralize_json(node: object) -> tuple[object, bool]:
-    if isinstance(node, str):
-        new = neutralize_special_tokens(node)
-        return new, new != node
-    if isinstance(node, list):
-        items = [_neutralize_json(x) for x in node]
-        return [v for v, _ in items], any(c for _, c in items)
-    if isinstance(node, dict):
-        out = {k: _neutralize_json(v) for k, v in node.items()}
-        return {k: v for k, (v, _) in out.items()}, any(c for _, c in out.values())
-    return node, False
+def _sanitize_content(content: object) -> tuple[object, bool]:
+    if isinstance(content, str):
+        new = neutralize_special_tokens(content)
+        return new, new != content
+    if isinstance(content, list):
+        changed = False
+        out: list[object] = []
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                clean_text = neutralize_special_tokens(part["text"])
+                if clean_text != part["text"]:
+                    changed = True
+                    part = {**part, "text": clean_text}
+            out.append(part)
+        return out, changed
+    return content, False
 
 
 def sanitize_chat_body(raw: bytes) -> bytes:
-    """Neutralize special-token strings in every string of a chat request."""
+    """Neutralize template tags only inside untrusted ``tool``/``user`` contents.
+
+    Never mutates ``system``, ``assistant``, ``tools``, or top-level request
+    fields so prompt matching and JSON schemas stay byte-identical.
+    """
     try:
         data = json.loads(raw)
     except ValueError:
         return raw
-    clean, changed = _neutralize_json(data)
-    return json.dumps(clean, ensure_ascii=False).encode() if changed else raw
+    if not isinstance(data, dict):
+        return raw
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return raw
+    changed = False
+    new_messages: list[object] = []
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") in _UNTRUSTED_ROLES:
+            new_content, msg_changed = _sanitize_content(msg.get("content"))
+            if msg_changed:
+                changed = True
+                msg = {**msg, "content": new_content}
+        new_messages.append(msg)
+    if not changed:
+        return raw
+    clean_data = {**data, "messages": new_messages}
+    return json.dumps(clean_data, ensure_ascii=False).encode()
+
+
+class _SanitizingTransport(httpx.AsyncBaseTransport):
+    """Sanitizes chat request bodies via public ``httpx.Request`` rebuilding."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith(_CHAT_PATH_SUFFIX):
+            raw = await request.aread()
+            clean = sanitize_chat_body(raw)
+            request.extensions[_EXT_CLEAN_BODY] = clean
+            if clean is not raw:
+                headers = request.headers.copy()
+                headers["Content-Length"] = str(len(clean))
+                request = httpx.Request(
+                    method=request.method,
+                    url=request.url,
+                    headers=headers,
+                    content=clean,
+                    extensions=dict(request.extensions),
+                )
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 class ExchangeSink(Protocol):
@@ -223,8 +295,15 @@ class ExchangeRecorder:
         self, *, transport: httpx.AsyncBaseTransport | None = None
     ) -> httpx.AsyncClient:
         """An httpx client with the SDK's defaults plus the recording hooks."""
+        inner = (
+            transport
+            if transport is not None
+            else httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100)
+            )
+        )
         return DefaultAsyncHttpxClient(
-            transport=transport,
+            transport=_SanitizingTransport(inner),
             event_hooks={
                 "request": [self._on_request],
                 "response": [self._on_response],
@@ -264,11 +343,6 @@ class ExchangeRecorder:
     async def _on_request(self, request: httpx.Request) -> None:
         if request.method != "POST" or not request.url.path.endswith(_CHAT_PATH_SUFFIX):
             return
-        clean = sanitize_chat_body(request.content)
-        if clean is not request.content:
-            request._content = clean
-            request.stream = httpx.ByteStream(clean)
-            request.headers["Content-Length"] = str(len(clean))
         with self._lock:
             seq = next(self._seq)
         request.extensions[_EXT_SEQ] = seq
@@ -309,7 +383,9 @@ class ExchangeRecorder:
         if response.status_code != 200:
             self._skip(f"status {response.status_code}")
             return None
-        body = _WireRequest.model_validate_json(request.content)
+        raw_body = request.extensions.get(_EXT_CLEAN_BODY)
+        req_bytes = raw_body if isinstance(raw_body, bytes) else request.content
+        body = _WireRequest.model_validate_json(req_bytes)
         if body.stream:
             # aread() here would defeat streaming; mas-deepr never streams.
             self._skip("streaming")

@@ -14,11 +14,11 @@
 | 2 | 1 — Showstoppers | Resolve Semantic Scholar `0/60 OK` outage + academic fallback | `mas-deepr` | `[x]` |
 | 3 | 1 — Showstoppers | Unify tool-budget termination contract (SFT / GRPO / eval) | `mas-deepr`, `mas-deepr-eden` | `[x]` |
 | 4 | 1 — Showstoppers | Fix unsandboxed `run_python` default & prompt mismatch | `mas-deepr`, `mas-deepr-eden` | `[x]` |
-| 5 | 2 — Correctness & Data | Reject `[fetch_failed:` & enforce trajectory-level SFT consistency | `mas-deepr-eden` | `[ ]` |
+| 5 | 2 — Correctness & Data | Reject `[fetch_failed:` & enforce trajectory-level SFT consistency | `mas-deepr-eden` | `[x]` |
 | 6 | 2 — Correctness & Data | Fix SFT trajectory surgery, teacher A/B & harden `recorder.py` | `mas-deepr-eden` | `[ ]` |
-| 7 | 2 — Correctness & Data | Fix SQLite cache-key poisoning (`api_key`/`rate_per_sec`/`timeout_s`) | `mas-deepr` | `[ ]` |
-| 8 | 2 — Correctness & Data | Fix `JudgeClient` sampling, silent `0.0` errors & greedy regexes | `mas-deepr` | `[ ]` |
-| 9 | 2 — Correctness & Data | Separate `gemini-2.5-flash` vs `gemini-2.5-pro` in `models.py` | `mas-deepr` | `[ ]` |
+| 7 | 2 — Correctness & Data | Fix SQLite cache-key poisoning (`api_key`/`rate_per_sec`/`timeout_s`) | `mas-deepr` | `[x]` |
+| 8 | 2 — Correctness & Data | Fix `JudgeClient` sampling, silent `0.0` errors & greedy regexes | `mas-deepr` | `[x]` |
+| 9 | 2 — Correctness & Data | Separate `gemini-2.5-flash` vs `gemini-2.5-pro` in `models.py` | `mas-deepr` | `[x]` |
 | 10 | 3 — Arch & Training | Harden multi-agent GRPO (`folding`, KL `beta`, credit diagnostics, prompt split) | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
 | 11 | 3 — Arch & Training | Fix tool & pipeline performance bottlenecks (parallelism, Crawl4AI, SQLite, HTTP, RE-TRAC) | `mas-deepr` | `[ ]` |
 | 12 | 3 — Arch & Training | Clean up dead RL code, rubric weight scaling & pin environments | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
@@ -72,49 +72,46 @@
 
 ## Phase 2 — Silent Correctness & Data-Quality Bugs
 
-### - [ ] 5. Reject `[fetch_failed:` in SFT filter and enforce trajectory-level consistency
+### - [x] 5. Reject `[fetch_failed:` in SFT filter and enforce trajectory-level consistency
 - **Repo & files:**
   - `mas-deepr-eden`: `src/mas_deepr_eden/sft/filter.py`, `tests/sft/test_filter.py`
-- **Problem:** `mas-deepr` marks failed page fetches with `[fetch_failed: ...]` in `crawl4ai_fetch.py` and `tool_telemetry.py`, but `sft/filter.py` only checks `[mcp_call_failed` and `TOOL_ERROR_MARKERS`. Also, `filter_records()` applies `record_reject_reasons` per record *after* trajectory selection: if a Browser record is dropped for tool failure or token length, downstream `folding` Browser records and the `synthesizer` record that consumed its broken finding are still kept.
-- **Fix:** Add `"[fetch_failed:"` to `record_reject_reasons()`, and treat any `regen` trajectory with a rejected Browser record (due to tool/MCP/fetch failure or missing evidence) as trajectory-invalid—or explicitly re-verify whether downstream records remain clean—so corrupted multi-agent chains are not partially exported.
-- **Done when:** Unit tests confirm `[fetch_failed:` records are rejected and a Synthesizer record from a broken-Browser trajectory is not leaked into `filtered.jsonl`.
+- **Problem:** `mas-deepr` marks failed page fetches with `[fetch_failed: ...]` in `crawl4ai_fetch.py` and `tool_telemetry.py`, but `sft/filter.py` only checked `[mcp_call_failed` and `TOOL_ERROR_MARKERS`. Also, `filter_records()` applied `record_reject_reasons` per record *after* trajectory selection: if a Browser record was dropped for tool failure or Synthesizer was dropped, downstream/sibling records were still kept.
+- **Fix:**
+  - Added `FETCH_FAILURE_MARKER = "[fetch_failed:"` and `FilterConfig.fetch_failed_policy` defaulting to `"reject_unrecovered"` (rejects unrecovered `[fetch_failed:` Browser turns while preserving clean recovery trajectories as training signal; `"reject_all"` / `"allow"` also supported) and tracked `FilterStats.recovered_fetch_failed`.
+  - Added trajectory-level tainting in `filter_records()` (`reject_trajectory_on_browser_error=True`): if a `synthesizer` record is rejected or any `browser` record fails a tainting rule (`mcp_call_failed`, `fetch_failed`, `tool_error_result`, `unoffered_tool_call`, `raw_tool_call_text`, `removed_invalid_calls`), the entire non-DIRECT trajectory is dropped (`tainted_trajectory`).
+- **Done when:** Unit tests confirm unrecovered `[fetch_failed:` and `mcp_call_failed` taint the trajectory (never leaking Synthesizer), recovered fetches pass under default policy and fail under `reject_all`, and rejected Synthesizer drops the trajectory.
 
 ### - [ ] 6. Fix SFT trajectory surgery incoherence, A/B test teacher model, and harden `recorder.py`
+- **Status note:** Code fixes complete (`filter.py` + `recorder.py` + unit tests); remaining `[ ]` pending the 50-question live teacher A/B on Eden.
 - **Repo & files:**
-  - `mas-deepr-eden`: `src/mas_deepr_eden/sft/assemble.py`, `src/mas_deepr_eden/sft/recorder.py`, `tests/sft/test_assemble.py`, `tests/sft/test_recorder.py`
+  - `mas-deepr-eden`: `src/mas_deepr_eden/sft/{assemble,filter,recorder}.py`, `tests/sft/{test_assemble,test_filter,test_recorder}.py`
 - **Problem:**
   1. `drop_invalid_tool_calls()` deletes assistant turns with invented tool calls and their error results mid-history; subsequent turns reacting to those deleted failures become contextually incoherent.
   2. `gpt-oss-120b` invents its built-in browser tools (`web_search`/`find`/`search`) on ~31% of Browser calls because its Harmony prior conflicts with Hermes/OpenAI tool definitions.
-  3. `recorder.py` mutates private `httpx.Request._content`, sanitizes `<|` / `|>` across all JSON fields (including prompts/schemas), and does not neutralize `<tool_call>`, `</tool_call>`, `<tool_response>`, or `<think>` inside scraped web page results.
+  3. `recorder.py` mutated private `httpx.Request._content`, sanitized `<|` / `|>` across all JSON fields (including prompts/schemas), and did not neutralize `<tool_call>`, `</tool_call>`, `<tool_response>`, or `<think>` inside scraped web page results.
 - **Fix:**
-  1. Flag or reject trajectories where mid-conversation invalid-call surgery breaks coherence (or track `removed_invalid_calls > 0` in `filter.py` once a cleaner teacher is chosen).
-  2. Run the 50-question teacher A/B (`gpt-oss-120b` vs a Hermes-native Qwen-family teacher such as `Qwen3-Next-80B-A3B-Instruct` or `Qwen3-32B`) measuring invalid-call rate, trajectory yield, and downstream SFT quality before full generation.
-  3. In `recorder.py`, use a clean `httpx` transport/request reconstruction rather than mutating `_content`, and sanitize only `tool` (and `user`) message contents for both `<|`/`|>` and Qwen structural tags (`<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`, `<think>`, `</think>`).
-- **Done when:** 50-question A/B results are logged in `ledger.md`, `recorder.py` tests cover Qwen tag neutralization in tool results without touching system/tool schemas, and fresh generation with `exchanges_path` proves end-to-end cleanliness.
+  1. **Done (code):** Added `FilterConfig.max_removed_invalid_calls: int | None = 0` so records requiring mid-history surgery (`removed_invalid_calls > 0`) are rejected by default (`removed_invalid_calls`) and taint the trajectory (override with `None` if salvaging `gpt-oss-120b` traces).
+  2. **Pending live run:** Run the 50-question teacher A/B (`gpt-oss-120b` vs a Hermes-native Qwen-family teacher such as `Qwen3-Next-80B-A3B-Instruct-FP8` or `Qwen3-32B`) on Eden before full SFT generation.
+  3. **Done (code):** Replaced `request._content` mutation in `recorder.py` with public `_SanitizingTransport` + `httpx.Request` reconstruction (recording sanitized bytes via `request.extensions`), restricted `sanitize_chat_body` to `tool` and `user` contents only, and neutralized Qwen tags (`<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`, `<think>`, `</think>`).
+- **Done when:** 50-question A/B results are logged in `ledger.md` and fresh generation with `exchanges_path` confirms end-to-end cleanliness (code + unit tests already passing).
 
-### - [ ] 7. Fix SQLite cache-key poisoning in `mcp_backend`
+### - [x] 7. Fix SQLite cache-key poisoning in `mcp_backend`
 - **Repo & files:**
   - `mas-deepr`: `src/mas_deepr/mcp_backend/cache.py`, `src/mas_deepr/mcp_backend/server.py`, `tests/test_mcp_cache.py`
-- **Problem:** `cached()` uses `inspect.signature(func)` on `functools.partial(...)` wrappers in `server.py` (`api_key`, `rate_per_sec`, `base_url`, `timeout_s`), hashing operational secrets/config into the SQLite cache key. Changing an API key, toggling keyed/unkeyed, or tuning `rate_per_sec` causes complete cache misses.
-- **Fix:** Exclude operational/secret parameters (`api_key`, `rate_per_sec`, `base_url`, `timeout_s`) from cache key computation (either via an explicit `ignore_params` set on `cached()` or by passing config outside the cached function signature). Note: never store raw `api_key` values or hashes tied to them in cache keys.
-- **Done when:** Unit test proves changing `api_key`, `rate_per_sec`, `base_url`, or `timeout_s` hits the same cache entry for identical `(query, max_results)` / `(url, max_chars)`.
+- **Fix (`mas-deepr` PR #45, `5a105f9`):** Added explicit `key_params` allowlist to `@cached` (handling `**kwargs` test doubles cleanly) and restricted cache keys in `build_server()` to semantic params (`("query", "max_results")` for search/S2/PubMed/Wikipedia/Tavily and `("url", "max_chars")` for fetch), excluding `api_key`, `openalex_api_key`, `rate_per_sec`, `attempts`, `fallback`, `base_url`, and `timeout_s`.
+- **Done when:** Unit tests verify changing keys, rate limits, URLs, or timeouts hits the same cache entry while unknown `key_params` fail fast on strict signatures.
 
-### - [ ] 8. Fix `JudgeClient` sampling, silent `0.0` failures, and greedy regexes
+### - [x] 8. Fix `JudgeClient` sampling, silent `0.0` failures, and greedy regexes
 - **Repo & files:**
-  - `mas-deepr`: `src/mas_deepr/evals/judge.py`, `tests/test_judge_parsing.py`
-- **Problem:**
-  1. `JudgeClient._run` ignores `Settings.llm_temperature` / `top_p` / `seed`, causing non-deterministic evaluation/reward grading.
-  2. `_parse_rubric_verdicts` returns all `False` (`0.0`) on unparseable output without logging a warning or raising/marking a parse failure, silently depressing scores.
-  3. `_parse_rubric_verdicts`, `_parse_evolving_rubrics`, and `_parse_hallucination_verdict` use greedy `re.search(r"\[.*\]", ...)` / `r"\{.*\}"`, which breaks if prose contains brackets or braces.
-- **Fix:** Pass explicit deterministic sampling options (`temperature=0.0`, optional `seed`) on `JudgeClient._agent.run(...)`; replace greedy regexes with robust JSON extraction (e.g., `json.JSONDecoder().raw_decode` scanning from `[`/`{` or markdown fence extraction); log warnings + expose/count parse failures so eval runs can distinguish judge formatting errors from model 0s.
-- **Done when:** Unit tests verify deterministic sampling options are forwarded, prose with `[1]`/`{foo}` around valid JSON parses correctly, and unparseable responses emit telemetry/warnings or error status as designed.
+  - `mas-deepr`: `src/mas_deepr/config/settings.py`, `src/mas_deepr/evals/{judge.py,__init__.py}`, `tests/test_judge_parsing.py`
+- **Fix (`mas-deepr` PR #45, `5a105f9`):** Added `Settings.judge_temperature = 0.0` and `judge_seed` forwarded via `Agent.run(..., options=...)`; replaced greedy `re.search(r"\[.*\]")` / `r"\{.*\}"` with `_extract_json_value` (`JSONDecoder.raw_decode` + code-fence handling); added warning logs + `JudgeClient.parse_failures` counter + opt-in `raise_on_parse_error` (`JudgeParseError`, enabled in `sft/filter.py::MasDeeprJudge`).
+- **Done when:** Unit tests verify deterministic sampling options are forwarded, bracketed/braced prose around JSON parses cleanly, and unparseable responses log warnings / increment counters / raise in strict mode.
 
-### - [ ] 9. Separate `gemini-2.5-flash` and `gemini-2.5-pro` in `models.py`
+### - [x] 9. Separate `gemini-2.5-flash` and `gemini-2.5-pro` in `models.py`
 - **Repo & files:**
-  - `mas-deepr`: `src/mas_deepr/config/models.py`, `tests/`
-- **Problem:** `MODEL_REGISTRY["gemini-2.5-pro"]` sets `model_id="gemini-2.5-flash"` while keeping `gemini-2.5-pro` pricing (`$1.25 / $10.00` per MTok), corrupting model identity and inflating reported costs by ~10x.
-- **Fix:** Give `gemini-2.5-flash` its own registry entry with accurate verified pricing; restore/update `gemini-2.5-pro` (or current Pro model ID) with verified pricing and verify tool-calling works (or fail loudly if unavailable instead of aliasing to Flash).
-- **Done when:** Every `ModelSpec` in `MODEL_REGISTRY` has `key` matching `model_id` and verified rate-card pricing; checked with a test or config audit.
+  - `mas-deepr`: `src/mas_deepr/config/models.py`, `tests/test_llm_factory.py`
+- **Fix (`mas-deepr` PR #45, `5a105f9`):** Restored `gemini-2.5-pro` to `model_id="gemini-2.5-pro"` (`$1.25 / $10.00`) and registered separate `gemini-2.5-flash` (`model_id="gemini-2.5-flash"`, `$0.30 / $2.50`).
+- **Done when:** Unit test verifies both specs match their model IDs and Flash pricing is strictly lower than Pro pricing.
 
 ---
 
