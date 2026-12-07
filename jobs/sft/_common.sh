@@ -1,10 +1,13 @@
 # Sourced by jobs/sft/*.sbatch. Node-local scratch + shared helpers.
-export PATH=$HOME/.local/bin:$PATH
+export PATH=/usr/local/slurm/current/bin:$HOME/.local/bin:$PATH
 export REPO=$HOME/mas-deepr-eden
 export LOCAL=/tmp/$USER-${SLURM_JOB_ID:-manual}
 mkdir -p "$LOCAL" "$REPO/logs" "$REPO/runs"
 export UV_CACHE_DIR=$LOCAL/uv-cache      # many small files -> node-local disk
 export HF_HOME=$HOME/hf                  # weights persist on Lustre
+export WANDB_DIR=$REPO/runs/wandb; mkdir -p "$WANDB_DIR"   # W&B local files (gitignored runs/)
+export PLAYWRIGHT_BROWSERS_PATH=$HOME/pw-browsers   # crawl4ai Chromium (fetch_page)
+export LD_LIBRARY_PATH=$HOME/chromium-libs/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}   # Chromium libs (no root)
 # Secrets (WANDB_API_KEY, HF_TOKEN, ...) come from $REPO/.env, chmod 600.
 if [ -f "$REPO/.env" ]; then set -a; . "$REPO/.env"; set +a; fi
 # Smoke 2025-11-17: vllm 0.34.0 + torch 2.14 imports on sm_120 ONLY with
