@@ -1,0 +1,11 @@
+# Defaults for GenerateConfig; jobs/sft/generate.sbatch overrides endpoints
+# and paths via --set. prompts/out_dir are required fields (set by the job).
+prompts: runs/data/prompts.jsonl
+out_dir: runs/gen/v1
+mode: pipeline
+tool_scope: wiki_paper
+memory: folding
+prefer_compiled: false       # compiled browser prompt embeds a wiki dump
+samples_per_question: 2      # rejection sampling in filter.py
+temperature: 0.7
+concurrency: 24

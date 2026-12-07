@@ -1,0 +1,76 @@
+#!/bin/bash
+# Colocated teacher generation: the 2-GPU cap means teacher and training can't
+# overlap, so one job does: 2x teacher replica (1 per GPU) + MCP tool server
+# + generate.py + filter.py (judge = teacher). Resumable: on SIGUSR1/TERM
+# generate.py exits 3 and this script resubmits itself.
+#SBATCH -A 22-stud-2627-z
+#SBATCH -p student
+#SBATCH --gres=gpu:rtx6000:2
+#SBATCH -c 32
+#SBATCH --mem=200G
+#SBATCH -t 23:30:00
+#SBATCH --signal=B:USR1@300
+#SBATCH -J sft-generate
+#SBATCH -o /home2/faculty/mrazantsau/mas-deepr-eden/logs/%x-%j.out
+set -uo pipefail
+. "$HOME/mas-deepr-eden/jobs/sft/_common.sh"
+TEACHER=${TEACHER:-openai/gpt-oss-120b}
+PROMPTS=${PROMPTS:-$REPO/runs/data/prompts.jsonl}
+OUT=${OUT:-$REPO/runs/gen/v1}
+CFG=${CFG:-$REPO/sft/configs/generate.yaml}
+MAS_DEEPR_REV=${MAS_DEEPR_REV:-main}
+mkdir -p "$OUT"
+
+# -- project env (node-local venv) + mas-deepr checkout (for the MCP script)
+export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
+(cd "$REPO" && uv sync --frozen) || exit 1
+[ -d "$HOME/mas-deepr" ] || git clone https://github.com/kapitan05/mas-deepr.git "$HOME/mas-deepr"
+(cd "$HOME/mas-deepr" && git fetch -q && git checkout -q "$MAS_DEEPR_REV")
+
+PIDS=(); URLS=()
+trap 'cleanup_pids "${PIDS[@]}"' EXIT
+for g in 0 1; do
+  P=$(free_port)
+  CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" \
+    vllm serve "$TEACHER" --port "$P" --max-model-len 32768 \
+    --gpu-memory-utilization 0.92 \
+    --enable-auto-tool-choice --tool-call-parser openai \
+    > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log" 2>&1 &
+  PIDS+=($!); URLS+=("http://localhost:$P/v1")
+  wait_http "http://localhost:$P/health" "${PIDS[-1]}" 1500 \
+    || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log"; exit 1; }
+done
+TEACHER_URLS=$(IFS=,; echo "${URLS[*]}")
+
+# -- MCP tool server (wiki_paper scope needs no SearXNG; fetch_page needs
+#    crawl4ai's Chromium: crawl4ai-setup. UNVERIFIED on Eden nodes).
+MCP_PORT=$(free_port)
+(cd "$HOME/mas-deepr" && uv run --project "$REPO" python scripts/run_mcp_server.py \
+   --transport http --host 127.0.0.1 --port "$MCP_PORT") \
+   > "$REPO/logs/mcp-$SLURM_JOB_ID.log" 2>&1 &
+PIDS+=($!)
+sleep 20; kill -0 "${PIDS[-1]}" || { echo "MCP server died"; tail -30 "$REPO/logs/mcp-$SLURM_JOB_ID.log"; exit 1; }
+
+# -- generate (resumable); SIGUSR1 is forwarded by generate.py's handler
+cd "$REPO"
+uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
+  --set prompts="$PROMPTS" --set out_dir="$OUT" \
+  --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \
+  --set mcp_server_url="http://127.0.0.1:$MCP_PORT/mcp" &
+GPID=$!
+trap 'kill -USR1 $GPID 2>/dev/null' USR1
+wait $GPID; RC=$?
+while [ $RC -eq 138 ] || [ $RC -eq 158 ]; do wait $GPID; RC=$?; done  # signal-interrupted wait
+
+if [ $RC -eq 3 ]; then
+  echo "interrupted with work left -> resubmitting"; sbatch "$0"; exit 0
+fi
+[ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
+
+# -- filter (judge = teacher replica 0); then export for LLaMA-Factory
+uv run python -m mas_deepr_eden.sft.filter --config "$REPO/sft/configs/filter.yaml" \
+  --set records="[$OUT]" --set prompts="$PROMPTS" --set out="$OUT/filtered.jsonl" \
+  --set judge_base_url="${URLS[0]}" --set judge_model="$TEACHER" || exit 1
+uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT/filtered.jsonl" \
+  --out-dir "$REPO/runs/data/sft" --max-tokens 24576 || exit 1
+echo "generation + filter + export done -> $REPO/runs/data/sft"

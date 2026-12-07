@@ -1,0 +1,5 @@
+# FilterConfig defaults; generate.sbatch overrides records/prompts/out/judge.
+records: [runs/gen/v1]
+prompts: runs/data/prompts.jsonl
+out: runs/gen/v1/filtered.jsonl
+tokenizer: Qwen/Qwen3-4B-Instruct-2507
