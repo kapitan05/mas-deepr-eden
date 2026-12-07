@@ -110,6 +110,7 @@ class MasRolloutLoop(AsyncRolloutLoop):
             family="qwen3",
             self_hosted=True,
             supports_code_exec=False,  # run_python is not sandboxed (ledger R3)
+            final_turn_keeps_tools=True,  # one training row per Browser run
         )
         tracker = TelemetryTracker(state / "telemetry.jsonl", run_id="grpo", phase="rl")
         self.pipeline = build_pipeline(spec=spec, settings=settings, tracker=tracker)

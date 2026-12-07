@@ -1,8 +1,9 @@
 """Before/after on already-assembled records (no raw exchanges were kept).
 
 Applies the assemble fixes at record level (tools from same-role records of
-the run, guard nudge removal, invalid-call removal) and reports export and
-filter outcomes. Usage: replay_records.py RECORDS.jsonl. Prints counts only.
+the run, guard nudge folded into the last tool result, invalid-call removal)
+and reports export and filter outcomes.
+Usage: replay_records.py RECORDS.jsonl. Prints counts only.
 """
 
 import json
@@ -11,8 +12,8 @@ from collections import Counter
 
 from mas_deepr_eden.sft.assemble import (
     drop_invalid_tool_calls,
+    fold_forced_final,
     read_jsonl,
-    strip_forced_final,
 )
 from mas_deepr_eden.sft.export_llamafactory import ExportError, to_sharegpt
 from mas_deepr_eden.sft.filter import record_reject_reasons
@@ -54,7 +55,7 @@ def fixed(records: list[SFTRecord]) -> list[SFTRecord]:
     for record in records:
         tools = record.tools or role_tools.get(record.role, [])
         offered = {str(t.function.get("name")) for t in tools}
-        messages, _ = strip_forced_final(record.messages)
+        messages, _ = fold_forced_final(record.messages)
         messages, _ = drop_invalid_tool_calls(messages, offered)
         out.append(record.model_copy(update={"tools": tools, "messages": messages}))
     return out

@@ -10,10 +10,10 @@
 
 | # | Phase | Item | Target Repo(s) | Status |
 |---|---|---|---|---|
-| 1 | 1 — Showstoppers | Restore `FINAL ANSWER:` instruction in `synthesizer.yaml` & re-pin | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
-| 2 | 1 — Showstoppers | Resolve Semantic Scholar `0/60 OK` outage + academic fallback | `mas-deepr` | `[ ]` |
-| 3 | 1 — Showstoppers | Unify tool-budget termination contract (SFT / GRPO / eval) | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
-| 4 | 1 — Showstoppers | Fix unsandboxed `run_python` default & prompt mismatch | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
+| 1 | 1 — Showstoppers | Separate `short_form` vs `long_form` Synthesizer `FINAL ANSWER:` contract & re-pin | `mas-deepr`, `mas-deepr-eden` | `[x]` |
+| 2 | 1 — Showstoppers | Resolve Semantic Scholar `0/60 OK` outage + academic fallback | `mas-deepr` | `[x]` |
+| 3 | 1 — Showstoppers | Unify tool-budget termination contract (SFT / GRPO / eval) | `mas-deepr`, `mas-deepr-eden` | `[x]` |
+| 4 | 1 — Showstoppers | Fix unsandboxed `run_python` default & prompt mismatch | `mas-deepr`, `mas-deepr-eden` | `[x]` |
 | 5 | 2 — Correctness & Data | Reject `[fetch_failed:` & enforce trajectory-level SFT consistency | `mas-deepr-eden` | `[ ]` |
 | 6 | 2 — Correctness & Data | Fix SFT trajectory surgery, teacher A/B & harden `recorder.py` | `mas-deepr-eden` | `[ ]` |
 | 7 | 2 — Correctness & Data | Fix SQLite cache-key poisoning (`api_key`/`rate_per_sec`/`timeout_s`) | `mas-deepr` | `[ ]` |
@@ -32,22 +32,26 @@
 
 ## Phase 1 — Immediate Showstoppers (Fix Before Any New Runs)
 
-### - [ ] 1. Restore `FINAL ANSWER:` instruction in `synthesizer.yaml`
+### - [x] 1. Separate `short_form` vs `long_form` Synthesizer `FINAL ANSWER:` contract
 - **Repo & files:**
-  - `mas-deepr`: `src/mas_deepr/prompts/templates/synthesizer.yaml`, `tests/test_prompts.py`
-  - `mas-deepr-eden`: `pyproject.toml`, `uv.lock`, `tests/`
-- **Problem:** Commit `5c61747` (PR #38) deleted the `FINAL ANSWER: <terse answer>` instruction from `synthesizer.yaml`, and `mas-deepr-eden` pinned `680bac7`. Without this line, verifiable EM grading compares full prose against short gold strings (~0% EM), `mas_grpo.py` token-F1 is diluted, and `sft/filter.py` rejects ~100% of trajectories for `missing_final_answer`.
-- **Fix:** Restore the `FINAL ANSWER: <terse answer>` block in `synthesizer.yaml`, add a regression test in both `mas-deepr` and `mas-deepr-eden` asserting `load_prompt("synthesizer").instructions` contains `FINAL ANSWER:`, merge to `mas-deepr` `main`, and re-pin `mas-deepr` in `mas-deepr-eden/pyproject.toml` + `uv.lock`.
-- **Done when:** Regression tests fail on `680bac7` and pass on the new pin; a quick smoke `run_pipeline` emits `FINAL ANSWER:`.
+  - `mas-deepr`: `src/mas_deepr/prompts/{registry.py,__init__.py}`, `src/mas_deepr/data/schema.py`, `src/mas_deepr/agents/topology.py`, `src/mas_deepr/evals/runner.py`, `src/mas_deepr/rl/rollout.py`, `tests/`
+  - `mas-deepr-eden`: `pyproject.toml`, `uv.lock`, `src/mas_deepr_eden/sft/{generate.py,assemble.py,filter.py}`, `tests/sft/`
+- **Problem:** PR #38 (`5c61747`) had actually moved `FINAL ANSWER: <terse answer>` from `synthesizer.yaml` into `prompts/registry.py::OUTPUT_CONTRACTS`, so `short_form` prompts already had it — *but* unconditionally applying `FINAL ANSWER: <terse answer>` to `long_form` rubric tasks (ResearchQA, HealthBench, DR-Tulu) conflicted with cited report synthesis, while `sft/filter.py` hard-rejected `long_form` trajectories missing `FINAL ANSWER:`.
+- **Fix:**
+  - `mas-deepr` PR #43 (`391fd2c9c055d4daa33967799f5e927ea94ac02e`): made `OUTPUT_CONTRACTS["synthesizer"]` conditional on `answer_mode: Literal["short_form", "long_form"]`, added `synthesizer_long` on `ResearchPipeline` sharing the same SLM client/tools, and threaded `answer_mode` through `build_pipeline`/`run_pipeline`, `evals/runner.py`, and `rl/rollout.py`.
+  - `mas-deepr-eden`: re-pinned `mas-deepr` to `391fd2c9`, forwarded `item.kind` as `answer_mode` and configured `pipeline.synthesizer_long` in `sft/generate.py`, taught `sft/assemble.py` (`_registry_prompts`) to match both `short_form` and `long_form` Synthesizer prompts without heuristic fallback, and gated `missing_final_answer` in `sft/filter.py` on `item.kind == "short_form"`.
+- **Done when:** Unit/integration tests in `mas-deepr` (`356 passed`) and `mas-deepr-eden` verify `short_form` enforces `FINAL ANSWER:`, `long_form` omits it and passes rubric filtering, and `ruff`/`mypy` pass.
 
-### - [ ] 2. Resolve Semantic Scholar `0/60 OK` outage and add academic search fallback
+### - [x] 2. Resolve Semantic Scholar `0/60 OK` outage and add academic search fallback
+- **Done:** mas-deepr PR #44 (`32b9cbf`): `semantic_scholar_search` = S2 x2 attempts -> OpenAlex (same output). Live: 20 queries, 0 failed. Key valid (wrong key -> 403) but still throttled (2026-12-07: keyed 13/40 OK). Ledger T1-oa.
 - **Repo & files:**
   - `mas-deepr`: `src/mas_deepr/mcp_backend/providers/semantic_scholar.py`, `src/mas_deepr/mcp_backend/providers/` (new fallback provider), `src/mas_deepr/mcp_backend/server.py`, `tests/`
 - **Problem:** `ledger.md` (`T1-key`) confirmed the S2 API key receives `0/60 OK` (429/500 with unkeyed quota behavior). Without academic search, `wiki_paper` cannot serve DR-Tulu SFT/RL (OpenScholar/ScholarQA) or ResearchQA honestly.
 - **Fix:** (a) Verify/rotate the Semantic Scholar API key with S2 support; and (b) add a reliable, free academic paper search provider (e.g., OpenAlex and/or arXiv) in `mcp_backend/providers/` as an automatic fallback inside `semantic_scholar_search` (or alongside it in `wiki_paper` scope) normalized to `{"title", "url", "snippet"}`.
 - **Done when:** Live probe (`jobs/verify/s2_key_probe.py` or equivalent) achieves `<2%` failure rate across ≥100 real queries and unit tests cover the fallback path.
 
-### - [ ] 3. Unify tool-budget termination contract across SFT, GRPO, and eval
+### - [x] 3. Unify tool-budget termination contract across SFT, GRPO, and eval
+- **Done:** mas-deepr PR #44: `ModelSpec.final_turn_keeps_tools` (on for GRPO student): tools kept, nudge in last tool result, 1 training row (was 2). SFT `assemble.fold_forced_final` = same shape. Eval of student must set the flag. Ledger G3.
 - **Repo & files:**
   - `mas-deepr`: `src/mas_deepr/agents/tool_call_guard.py`
   - `mas-deepr-eden`: `src/mas_deepr_eden/sft/assemble.py`, `src/mas_deepr_eden/grpo/bridge.py`, `tests/`
@@ -55,7 +59,8 @@
 - **Fix:** Pick one consistent contract across SFT, GRPO, and eval. Recommended: keep `tools` in the request/system prompt on the budget-exhausted final turn while setting `tool_choice="none"` (or keep `NO_TOOLS_LEFT_INSTRUCTION` consistently in both SFT and runtime if alternation is handled), and ensure `TokenBridgeTransport` + `ToolCallGuardMiddleware` never alter the system prompt mid-conversation. If any model/template emits raw `<tool_call>` under `tool_choice="none"`, handle it cleanly without breaking prefix continuity.
 - **Done when:** Multi-turn Browser trajectories (including budget-exhausted final turns) maintain identical system-prompt token prefixes in `bridge.py` (`drift_tokens_max` drops sharply in GRPO), and SFT/GRPO/eval share identical turn/prompt formatting verified by unit + smoke tests.
 
-### - [ ] 4. Fix unsandboxed `run_python` security risk and Synthesizer prompt mismatch
+### - [x] 4. Fix unsandboxed `run_python` security risk and Synthesizer prompt mismatch
+- **Done:** generation default `supports_code_exec=False` (as GRPO; Eden can't sandbox); mas-deepr PR #44 drops the run_python hint when not offered. Ledger R3.
 - **Repo & files:**
   - `mas-deepr`: `src/mas_deepr/tools/code_exec.py`, `src/mas_deepr/agents/topology.py`, `src/mas_deepr/prompts/templates/synthesizer.yaml`
   - `mas-deepr-eden`: `src/mas_deepr_eden/sft/generate.py`

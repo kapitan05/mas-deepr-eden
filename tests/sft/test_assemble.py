@@ -258,6 +258,12 @@ def test_identify_role_variants_and_heuristics() -> None:
     )
     compiled = load_prompt("synthesizer", prefer_compiled=True)
     assert identify_role(compiled.instructions) == ("synthesizer", compiled.source)
+    short_synth = load_prompt("synthesizer", answer_mode="short_form")
+    long_synth = load_prompt("synthesizer", answer_mode="long_form")
+    assert "FINAL ANSWER:" in short_synth.instructions
+    assert "FINAL ANSWER:" not in long_synth.instructions
+    assert identify_role(short_synth.instructions) == ("synthesizer", "hand_written")
+    assert identify_role(long_synth.instructions) == ("synthesizer", "hand_written")
     assert identify_role(BROWSER + "\nExtra data-gen rule.") == (
         "browser",
         "hand_written",
@@ -298,9 +304,10 @@ def test_assemble_exchanges_groups_by_question_and_cli(tmp_path: Path) -> None:
     assert len(list(read_jsonl(out_path, SFTRecord))) == 5
 
 
-def test_guard_final_turn_keeps_tools_and_drops_injected_message() -> None:
-    """Budget used up: guard sends the last call with no tools + a user nudge
-    (shape seen in 49/57 browser records of the ctx-test run)."""
+def test_old_guard_final_turn_keeps_tools_and_folds_nudge() -> None:
+    """Old guard: last call with no tools + a user nudge (shape seen in 49/57
+    browser records of the ctx-test run) -> nudge folded into the last tool
+    result, the shape the current guard sends."""
     from mas_deepr.agents.tool_call_guard import (  # type: ignore[import-untyped, unused-ignore]
         NO_TOOLS_LEFT_INSTRUCTION,
     )
@@ -324,6 +331,29 @@ def test_guard_final_turn_keeps_tools_and_drops_injected_message() -> None:
         "tool",
         "assistant",
     ]
+    assert record.messages[3].content == f"[hits]\n\n{NO_TOOLS_LEFT_INSTRUCTION}"
+    assert record.metadata["forced_final"] is True
+
+
+def test_new_guard_final_turn_is_kept_as_is() -> None:
+    """Current guard: tools kept, nudge already inside the last tool result."""
+    from mas_deepr.agents.tool_call_guard import (  # type: ignore[import-untyped, unused-ignore]
+        NO_TOOLS_LEFT_INSTRUCTION,
+    )
+
+    tape = _Tape()
+    chain = tape.add(
+        [_msg("system", BROWSER), _msg("user", "Who wrote X?")],
+        _assistant(None, _call("a1", "wikipedia_search", query="X")),
+        tools=SEARCH_TOOLS,
+    )
+    chain = [*chain, _tool("a1", f"[hits]\n\n{NO_TOOLS_LEFT_INSTRUCTION}")]
+    tape.add(chain, _assistant("Jane Doe. Source: https://e.org/x"), tools=SEARCH_TOOLS)
+
+    [record], stats = assemble_question(tape.exchanges, question_id="q", source="s")
+    assert stats.dropped == {}
+    assert [m.role for m in record.messages][-2:] == ["tool", "assistant"]
+    assert (record.messages[-2].content or "").endswith(NO_TOOLS_LEFT_INSTRUCTION)
     assert record.metadata["forced_final"] is True
 
 

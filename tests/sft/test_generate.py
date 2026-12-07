@@ -26,7 +26,13 @@ from mas_deepr_eden.sft.generate import (
     read_prompt_items,
     sample_id_for,
 )
-from mas_deepr_eden.sft.schema import ChatMessage, Exchange, PromptItem, SFTRecord
+from mas_deepr_eden.sft.schema import (
+    AnswerKind,
+    ChatMessage,
+    Exchange,
+    PromptItem,
+    SFTRecord,
+)
 
 
 def _item(i: int) -> PromptItem:
@@ -339,9 +345,11 @@ async def test_teacher_runner_buckets_and_discards_failed_attempts() -> None:
     teed: list[Exchange] = []
     sink = BucketSink(teed.append)
     attempts = {"n": 0}
+    modes: list[AnswerKind] = []
 
-    async def pipeline(prompt: str, sample_id: str) -> None:
+    async def pipeline(prompt: str, sample_id: str, answer_mode: AnswerKind) -> None:
         attempts["n"] += 1
+        modes.append(answer_mode)
         sink.write(_exchange(sample_id, attempts["n"]))
         sink.write(_exchange("other", 100 + attempts["n"]))
         sink.write(_exchange(None, 200))
@@ -360,10 +368,18 @@ async def test_teacher_runner_buckets_and_discards_failed_attempts() -> None:
     with pytest.raises(ConnectionError):
         await runner(_item(0), "q0")
     result = await runner(_item(0), "q0")
-    assert seen == [(1, "q0", "musique")]  # only the second attempt's exchange
+    long_item = PromptItem(
+        question_id="q1",
+        source="dr_tulu_sft",
+        prompt="long question",
+        kind="long_form",
+    )
+    await runner(long_item, "q1")
+    assert modes == ["short_form", "short_form", "long_form"]
+    assert seen == [(1, "q0", "musique"), (1, "q1", "dr_tulu_sft")]
     assert (result.prompt_tokens, result.completion_tokens, result.n_calls) == (7, 3, 1)
-    assert len(sink.pop("other")) == 2
-    assert len(teed) == 6
+    assert len(sink.pop("other")) == 3
+    assert len(teed) == 9
 
 
 async def test_rewrite_runner_adapter() -> None:

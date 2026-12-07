@@ -248,6 +248,10 @@ def test_raw_tool_call_text_rejected() -> None:
 def test_synthesizer_needs_final_answer() -> None:
     record = _rec("q", "synthesizer", "The answer is Paris.")
     assert record_reject_reasons(record) == ["missing_final_answer"]
+    assert record_reject_reasons(record, require_final_answer=False) == []
+    traj = _traj([_rec("q", "manager", "1. a?"), record])
+    assert trajectory_reject_reason(traj) == "missing_final_answer"
+    assert trajectory_reject_reason(traj, require_final_answer=False) is None
 
 
 def test_browser_without_tool_calls() -> None:
@@ -417,6 +421,50 @@ async def test_filter_long_form_uses_judge(tmp_path: Path) -> None:
     assert ("l3", len(cfg.default_rubrics)) in judge.rubric_calls
     assert result.stats.score_methods == {"rubrics": 1, "default_rubrics": 1}
     assert result.stats.by_source["dr_tulu_sft"].mean_kept_score == pytest.approx(0.85)
+
+
+async def test_filter_long_form_allows_missing_final_answer(tmp_path: Path) -> None:
+    rubrics = [RubricItem(criterion="covers X", weight=1.0)]
+    long_prose = [
+        _rec("l1", "manager", "1. Search X", source="dr_tulu_sft"),
+        _rec(
+            "l1",
+            "browser",
+            "finding",
+            middle=[_call(), _tool()],
+            source="dr_tulu_sft",
+        ),
+        _rec(
+            "l1",
+            "synthesizer",
+            "Detailed report covering X with citation [1](https://example.com).",
+            source="dr_tulu_sft",
+        ),
+    ]
+    short_prose = [
+        _rec("s1", "manager", "1. Who?", source="musique"),
+        _rec(
+            "s1",
+            "browser",
+            "finding",
+            middle=[_call(), _tool()],
+            source="musique",
+        ),
+        _rec("s1", "synthesizer", "The answer is Paris.", source="musique"),
+    ]
+    items = {
+        "l1": _item("l1", None, rubrics=rubrics, source="dr_tulu_sft"),
+        "s1": _item("s1", "Paris", source="musique"),
+    }
+    judge = FakeJudge({"l1": [0.9]})
+    result = await filter_records(
+        [*long_prose, *short_prose],
+        items,
+        cfg=_cfg(tmp_path, long_score_threshold=0.5),
+        judge=judge,
+    )
+    assert {r.question_id for r in result.records} == {"l1"}
+    assert result.stats.trajectory_rejects == {"missing_final_answer": 1}
 
 
 async def test_ungraded_policies_and_missing_judge(tmp_path: Path) -> None:

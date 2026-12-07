@@ -3,7 +3,7 @@
 Records are grouped into trajectories (one pipeline run = one sample of one
 question). Per trajectory:
 
-    1. structural checks   manager plan present, synthesizer ends in FINAL ANSWER
+    1. structural checks   manager plan present; short-form ends in FINAL ANSWER
     2. score               short-form: EM / token-F1 on the FINAL ANSWER line
                            long-form:  rubric judge (self-hosted gpt-oss)
     3. selection           best trajectory per question, score >= threshold
@@ -213,7 +213,10 @@ def final_answer_text(trajectory: Trajectory) -> str:
 
 
 def trajectory_reject_reason(
-    trajectory: Trajectory, *, require_numbered_plan: bool = True
+    trajectory: Trajectory,
+    *,
+    require_numbered_plan: bool = True,
+    require_final_answer: bool = True,
 ) -> str | None:
     """Structural reason to discard a whole trajectory, or ``None``."""
     managers = trajectory.by_role("manager")
@@ -229,13 +232,17 @@ def trajectory_reject_reason(
     synthesizers = trajectory.by_role("synthesizer")
     if not synthesizers:
         return "no_synthesizer"
-    if FINAL_ANSWER_MARKER not in final_text(synthesizers[-1]):
+    if require_final_answer and FINAL_ANSWER_MARKER not in final_text(synthesizers[-1]):
         return "missing_final_answer"
     return None
 
 
 def record_reject_reasons(
-    record: SFTRecord, *, direct: bool = False, max_tokens: int | None = None
+    record: SFTRecord,
+    *,
+    direct: bool = False,
+    max_tokens: int | None = None,
+    require_final_answer: bool = True,
 ) -> list[str]:
     """Reasons to drop one record (empty list = keep).
 
@@ -267,7 +274,11 @@ def record_reject_reasons(
         for m in record.messages
     ):
         reasons.append("tool_error_result")
-    if record.role == "synthesizer" and FINAL_ANSWER_MARKER not in final_text(record):
+    if (
+        require_final_answer
+        and record.role == "synthesizer"
+        and FINAL_ANSWER_MARKER not in final_text(record)
+    ):
         reasons.append("missing_final_answer")
     if record.role == "browser" and n_tool_calls(record) == 0 and not direct:
         reasons.append("browser_no_tool_calls")
@@ -633,16 +644,17 @@ async def filter_records(
     semaphore = asyncio.Semaphore(cfg.judge_concurrency)
 
     async def _score(trajectory: Trajectory) -> Scored | str:
+        item = items[trajectory.question_id]
         reason = trajectory_reject_reason(
-            trajectory, require_numbered_plan=cfg.require_numbered_plan
+            trajectory,
+            require_numbered_plan=cfg.require_numbered_plan,
+            require_final_answer=item.kind == "short_form",
         )
         if reason is not None:
             return reason
         async with semaphore:
             try:
-                return await score_trajectory(
-                    trajectory, items[trajectory.question_id], cfg=cfg, judge=judge
-                )
+                return await score_trajectory(trajectory, item, cfg=cfg, judge=judge)
             except Exception as exc:
                 logger.warning(
                     "grading failed trajectory=%s error=%s",
@@ -679,13 +691,17 @@ async def filter_records(
         methods[best.method] += 1
         # 4: record-level rules on the winner
         direct = is_direct(best.trajectory)
+        require_final_answer = items[question_id].kind == "short_form"
         survivors: list[SFTRecord] = []
         for record in best.trajectory.records:
             record = _with_tokens(record, count_tokens).model_copy(
                 update={"score": best.score}
             )
             reasons = record_reject_reasons(
-                record, direct=direct, max_tokens=cfg.max_tokens
+                record,
+                direct=direct,
+                max_tokens=cfg.max_tokens,
+                require_final_answer=require_final_answer,
             )
             if reasons:
                 rec_rejects.update(reasons)
