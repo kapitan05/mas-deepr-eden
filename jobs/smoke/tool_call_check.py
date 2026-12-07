@@ -5,7 +5,7 @@ import os
 import urllib.request
 
 req = {
-    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "model": os.environ.get("MODEL", "Qwen/Qwen3-4B-Instruct-2507"),
     "messages": [
         {
             "role": "user",
