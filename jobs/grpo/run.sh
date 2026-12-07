@@ -57,8 +57,8 @@ python "$HOME/mas-deepr/scripts/run_mcp_server.py" --transport http --host 127.0
 PIDS+=($!)
 sleep 20; kill -0 "${PIDS[-1]}" || { say "MCP died"; tail -20 "$LOG-mcp.log"; touch "$RDV/fail"; exit 1; }
 export MAS_MCP_SERVER_URL="http://127.0.0.1:$MCP_PORT/mcp" MAS_MCP_TRANSPORT=http
-# S2 excluded: key gets the public 429 pool since 2026-12-03 (ledger T1-key); MuSiQue/HotpotQA are Wikipedia questions.
-export MAS_MCP_ENABLED_TOOLS=${MAS_MCP_ENABLED_TOOLS:-wikipedia_search,fetch_page,pubmed_search}
+# wiki_paper scope; semantic_scholar_search falls back to OpenAlex when S2 429s
+export MAS_MCP_ENABLED_TOOLS=${MAS_MCP_ENABLED_TOOLS:-wikipedia_search,fetch_page,semantic_scholar_search,pubmed_search}
 export MAS_CONTEXT_WINDOW_TOKENS=$MAX_LEN
 
 wait_file "$RDV/url" 1500 || { say "no vllm url"; exit 1; }

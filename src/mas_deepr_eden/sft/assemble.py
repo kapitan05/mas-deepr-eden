@@ -38,6 +38,7 @@ from mas_deepr.prompts.registry import (  # type: ignore[import-untyped, unused-
 from pydantic import BaseModel, Field
 
 from mas_deepr_eden.sft.schema import (
+    AnswerKind,
     ChatMessage,
     Exchange,
     Origin,
@@ -164,16 +165,23 @@ def _squash(text: str) -> str:
 @lru_cache(maxsize=1)
 def _registry_prompts() -> tuple[tuple[Role, str, str], ...]:
     """(role, variant, whitespace-squashed instructions), longest first."""
-    prompts: dict[tuple[Role, str], str] = {}
+    entries: dict[tuple[Role, str, str], None] = {}
     for role in _ALL_ROLES:
+        modes: tuple[AnswerKind, ...] = (
+            ("short_form", "long_form") if role == "synthesizer" else ("short_form",)
+        )
         for prefer_compiled in (False, True):
-            try:
-                template = load_prompt(role, prefer_compiled=prefer_compiled)
-            except FileNotFoundError:
-                continue
-            prompts[(role, template.source)] = _squash(template.instructions)
-    ordered = sorted(prompts.items(), key=lambda item: len(item[1]), reverse=True)
-    return tuple((role, variant, text) for (role, variant), text in ordered)
+            for answer_mode in modes:
+                try:
+                    template = load_prompt(
+                        role,
+                        prefer_compiled=prefer_compiled,
+                        answer_mode=answer_mode,
+                    )
+                except FileNotFoundError:
+                    continue
+                entries[(role, template.source, _squash(template.instructions))] = None
+    return tuple(sorted(entries, key=lambda item: len(item[2]), reverse=True))
 
 
 def identify_role(
@@ -242,21 +250,34 @@ def conversation_tools(
     return _union_tools(same_role)
 
 
-def strip_forced_final(messages: list[ChatMessage]) -> tuple[list[ChatMessage], bool]:
-    """Remove the guard's injected "no tool calls left" user turn.
+def fold_forced_final(messages: list[ChatMessage]) -> tuple[list[ChatMessage], bool]:
+    """Put the guard's "no tool calls left" nudge where the runtime puts it.
 
-    The guard appends it to the final request only, right after the last
-    tool results. Kept, it breaks user/assistant alternation for export and
-    teaches the student to wait for an external stop signal; removed, the
-    sample is "read the results, then answer" (flagged ``forced_final``).
+    Current mas-deepr (guard keeps tools on the budget-exhausted final call)
+    appends the nudge to the last tool result: already the training shape,
+    only flagged. Older runs (and the guard's leak fallback) sent it as a
+    separate user turn after the tool results; that turn is folded into the
+    last tool result, so records keep observation -> assistant alternation
+    and match what the student sees at inference. Flag: ``forced_final``.
     """
+    nudge = NO_TOOLS_LEFT_INSTRUCTION.strip()
     if (
         len(messages) >= 3
         and messages[-2].role == "user"
         and messages[-3].role == "tool"
-        and (messages[-2].content or "").strip() == NO_TOOLS_LEFT_INSTRUCTION.strip()
+        and (messages[-2].content or "").strip() == nudge
     ):
-        return [*messages[:-2], messages[-1]], True
+        tool = messages[-3]
+        folded = tool.model_copy(
+            update={"content": f"{tool.content or ''}\n\n{NO_TOOLS_LEFT_INSTRUCTION}"}
+        )
+        return [*messages[:-3], folded, messages[-1]], True
+    if (
+        len(messages) >= 2
+        and messages[-2].role == "tool"
+        and (messages[-2].content or "").rstrip().endswith(nudge)
+    ):
+        return messages, True
     return messages, False
 
 
@@ -351,7 +372,7 @@ def assemble_question(
         if role not in roles:
             dropped["role_filtered"] += 1
             continue
-        messages, forced_final = strip_forced_final(conversation.messages())
+        messages, forced_final = fold_forced_final(conversation.messages())
         messages, removed_calls = drop_invalid_tool_calls(messages, offered)
         records.append(
             SFTRecord(

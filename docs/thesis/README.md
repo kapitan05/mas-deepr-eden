@@ -78,6 +78,30 @@ that fails on the old code passes on the new code.
   agent call when set. Default behaviour unchanged. Never set a seed for GRPO
   groups (identical rollouts).
 
+### 8. Paper search returned errors most of the time (mas-deepr PR #44)
+- **What:** S2 rate-limits our keyed traffic (12/40 OK even at 1 query / 3 s).
+- **Fix:** `semantic_scholar_search` tries S2 twice, then OpenAlex (free, no
+  key, same output: title, URL, abstract).
+- **Proof:** live, 20 logged queries: 0 failed (was ~70%); in pipeline 0 errors.
+
+### 9. Budget-exhausted final turn forked GRPO sequences (PR #44 + `assemble.py`)
+- **What:** the guard removed tools on the Browser's last call; that changes
+  the system prompt, so GRPO re-sent the whole Browser context as a new
+  training row (most Browser runs end this way), and SFT records had an extra
+  user turn the student never sees in that position.
+- **Fix:** per-model `final_turn_keeps_tools` (on for the GRPO student): tools
+  kept, nudge appended to the last tool result; a leaked call or endpoint
+  error retries the old way. Off by default because gpt-oss (teacher)
+  ignores `tool_choice="none"`. SFT assembly folds old-style nudges into the
+  last tool result, so training data = student runtime.
+- **Proof:** test with real MAF + guard + bridge: 2 rows / 164 re-sent tokens
+  -> 1 row / 0. Live teacher path: 6/6 questions clean.
+
+### 10. `run_python` unsandboxed and named in prompts when not offered
+- **Fix:** off in SFT generation (as in GRPO; Eden can't sandbox: no bwrap,
+  user namespaces blocked); prompt hint dropped when the tool isn't offered.
+- **Proof:** live: no tool, no mention in the Synthesizer prompt.
+
 ## Checked, no fix needed
 - **LLaMA-Factory** (its own code, commit 885a4ca): rendered text == Qwen chat
   template; only assistant turns trained; tool results never trained.

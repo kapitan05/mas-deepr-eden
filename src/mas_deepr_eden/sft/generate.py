@@ -53,7 +53,13 @@ from tenacity import (
 )
 
 from mas_deepr_eden.obs.live import LiveRun, project_name
-from mas_deepr_eden.sft.schema import Exchange, PromptItem, Role, SFTRecord
+from mas_deepr_eden.sft.schema import (
+    AnswerKind,
+    Exchange,
+    PromptItem,
+    Role,
+    SFTRecord,
+)
 
 if TYPE_CHECKING:
     from mas_deepr_eden.data.drtulu_sft import DrTuluTrace
@@ -99,7 +105,11 @@ class GenerateConfig(BaseModel):
     teacher_base_urls: list[str] = Field(
         default_factory=lambda: ["http://localhost:8000/v1"], min_length=1
     )
-    supports_code_exec: bool = True
+    # run_python off by default: mas-deepr's code_exec has no filesystem or
+    # network isolation and Eden can't sandbox it (no bwrap; AppArmor blocks
+    # user namespaces, probe job 2057487). GRPO runs without it too, so the
+    # student is trained and evaluated with the same tool set.
+    supports_code_exec: bool = False
     llm_request_timeout_s: float = 600.0
     llm_max_retries: int = 3
 
@@ -674,8 +684,8 @@ class BucketSink:
 
 # (exchanges, sample_id, source) -> records. Adapter over sft.assemble.
 AssembleFn = Callable[[Sequence[Exchange], str, str], list[SFTRecord]]
-# (prompt, sample_id) -> None; runs one mas-deepr pipeline pass.
-PipelineFn = Callable[[str, str], Awaitable[None]]
+# (prompt, sample_id, answer_mode) -> None; runs one mas-deepr pipeline pass.
+PipelineFn = Callable[[str, str, AnswerKind], Awaitable[None]]
 
 
 class TeacherRunner:
@@ -694,7 +704,7 @@ class TeacherRunner:
         self._sink.pop(sample_id)  # leftovers of a failed earlier attempt
         run = next(self._pipelines)
         try:
-            await run(item.prompt, sample_id)
+            await run(item.prompt, sample_id, item.kind)
         except BaseException:
             self._sink.pop(sample_id)
             raise
@@ -776,7 +786,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
     )
 
     def _make(pipeline: ResearchPipeline) -> PipelineFn:
-        async def _run(prompt: str, sample_id: str) -> None:
+        async def _run(prompt: str, sample_id: str, answer_mode: AnswerKind) -> None:
             await run_pipeline(
                 pipeline,
                 prompt,
@@ -784,6 +794,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
                 max_sub_queries=cfg.max_sub_queries,
                 max_tool_calls_per_query=cfg.max_tool_calls_per_query,
                 memory=get_memory_strategy(cfg.memory),
+                answer_mode=answer_mode,
             )
 
         return _run
@@ -818,6 +829,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
                     pipeline.manager,
                     pipeline.browser,
                     pipeline.synthesizer,
+                    pipeline.synthesizer_long,
                     pipeline.compressor,
                 )
                 for agent in agents:

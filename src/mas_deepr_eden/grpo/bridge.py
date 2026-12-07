@@ -112,10 +112,14 @@ def to_template_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, A
 
 
 def render_prompt(tokenizer: ChatTokenizer, body: dict[str, Any]) -> list[int]:
-    """Prompt token ids for one chat request, with its tools (if any)."""
+    """Prompt token ids for one chat request, with its tools (if any).
+
+    Tools are rendered even with ``tool_choice="none"`` (vLLM's default,
+    unless ``--exclude-tools-when-tool-choice-none``): mas-deepr's guard
+    keeps them on the budget-exhausted final turn so the system prompt, and
+    with it the token prefix, stays the same.
+    """
     tools = body.get("tools") or None
-    if body.get("tool_choice") == "none":
-        tools = None
     ids = tokenizer.apply_chat_template(
         to_template_messages(body["messages"]),
         tools=tools,
