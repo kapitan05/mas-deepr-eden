@@ -1,0 +1,507 @@
+"""Rule functions and the end-to-end policy of sft.filter (no network)."""
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from mas_deepr_eden.sft.filter import (
+    FilterConfig,
+    Scored,
+    Trajectory,
+    balance_roles,
+    cap_direct,
+    cap_rewrites,
+    filter_records,
+    final_answer_text,
+    group_trajectories,
+    is_direct,
+    needs_judge,
+    read_records,
+    record_reject_reasons,
+    run_filter,
+    score_short_form,
+    select_best,
+    trajectory_reject_reason,
+)
+from mas_deepr_eden.sft.schema import PromptItem, RubricItem, SFTRecord
+
+Msg = dict[str, object]
+
+
+def _call(name: str = "wikipedia_search") -> Msg:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "c1", "function": {"name": name, "arguments": '{"query": "x"}'}}
+        ],
+    }
+
+
+def _tool(content: str = '[{"title": "t", "url": "u", "snippet": "s"}]') -> Msg:
+    return {"role": "tool", "content": content, "tool_call_id": "c1"}
+
+
+def _rec(
+    qid: str,
+    role: str,
+    final: str | None,
+    *,
+    middle: Sequence[Msg] = (),
+    sample: int = 0,
+    index: int = 0,
+    origin: str = "regen",
+    source: str = "musique",
+    n_tokens: int | None = None,
+) -> SFTRecord:
+    messages: list[Msg] = [
+        {"role": "system", "content": f"{role} system"},
+        {"role": "user", "content": "input"},
+        *middle,
+        {"role": "assistant", "content": final},
+    ]
+    return SFTRecord.model_validate(
+        {
+            "record_id": f"{qid}#s{sample}:{origin}:{role}:{index}",
+            "question_id": qid,
+            "source": source,
+            "role": role,
+            "origin": origin,
+            "messages": messages,
+            "teacher_model": "fake",
+            "n_tokens": n_tokens,
+            "metadata": {"sample_index": sample},
+        }
+    )
+
+
+def _trajectory(
+    qid: str,
+    answer: str = "Paris",
+    *,
+    sample: int = 0,
+    n_browsers: int = 2,
+    source: str = "musique",
+) -> list[SFTRecord]:
+    records = [_rec(qid, "manager", "1. first?\n2. second?", sample=sample)]
+    records += [
+        _rec(
+            qid,
+            "browser",
+            "finding",
+            middle=[_call(), _tool()],
+            sample=sample,
+            index=i,
+        )
+        for i in range(n_browsers)
+    ]
+    records.append(
+        _rec(qid, "synthesizer", f"Because.\nFINAL ANSWER: {answer}", sample=sample)
+    )
+    return [r.model_copy(update={"source": source}) for r in records]
+
+
+def _direct(qid: str, answer: str = "4") -> list[SFTRecord]:
+    return [_rec(qid, "manager", f"DIRECT: {answer}")]
+
+
+def _item(
+    qid: str,
+    answer: str | None = "Paris",
+    *,
+    rubrics: list[RubricItem] | None = None,
+    source: str = "musique",
+) -> PromptItem:
+    return PromptItem(
+        question_id=qid,
+        source=source,
+        prompt="q",
+        kind="short_form" if answer is not None else "long_form",
+        answer=answer,
+        rubrics=rubrics,
+    )
+
+
+def _cfg(tmp_path: Path, **overrides: object) -> FilterConfig:
+    base: dict[str, object] = {
+        "records": [tmp_path / "records"],
+        "prompts": tmp_path / "prompts.jsonl",
+        "out": tmp_path / "kept.jsonl",
+        "max_role_fraction": {},
+    }
+    return FilterConfig.model_validate({**base, **overrides})
+
+
+class FakeJudge:
+    def __init__(self, scores: dict[str, list[float]], correct: bool = False) -> None:
+        self.scores = scores
+        self.correct = correct
+        self.rubric_calls: list[tuple[str, int]] = []
+        self.short_calls = 0
+
+    async def grade_rubrics(
+        self,
+        *,
+        prompt: str,
+        rubrics: Sequence[RubricItem],
+        response: str,
+        question_id: str,
+    ) -> float:
+        self.rubric_calls.append((question_id, len(rubrics)))
+        return self.scores[question_id].pop(0)
+
+    async def grade_short(
+        self, *, question: str, gold: str, response: str, question_id: str
+    ) -> bool:
+        self.short_calls += 1
+        return self.correct
+
+
+# -- trajectory helpers -------------------------------------------------------
+
+
+def test_group_and_final_answer() -> None:
+    records = _trajectory("q1") + _trajectory("q1", "Rome", sample=1) + _direct("q2")
+    trajectories = group_trajectories(records)
+    assert [t.key for t in trajectories] == ["q1#0", "q1#1", "q2#0"]
+    assert final_answer_text(trajectories[1]).endswith("FINAL ANSWER: Rome")
+    assert not is_direct(trajectories[0])
+    assert is_direct(trajectories[2])
+    assert final_answer_text(trajectories[2]) == "4"
+
+
+# -- trajectory rules ---------------------------------------------------------
+
+
+def _traj(records: list[SFTRecord]) -> Trajectory:
+    return group_trajectories(records)[0]
+
+
+def test_trajectory_ok_and_direct_ok() -> None:
+    assert trajectory_reject_reason(_traj(_trajectory("q"))) is None
+    assert trajectory_reject_reason(_traj(_direct("q"))) is None
+
+
+@pytest.mark.parametrize(
+    ("records", "reason"),
+    [
+        ([_rec("q", "synthesizer", "FINAL ANSWER: x")], "no_manager"),
+        ([_rec("q", "manager", "  ")], "empty_manager_plan"),
+        ([_rec("q", "manager", None)], "empty_manager_plan"),
+        ([_rec("q", "manager", "DIRECT:   ")], "empty_manager_plan"),
+        (
+            [_rec("q", "manager", "I think we should search.")],
+            "unparsable_manager_plan",
+        ),
+        ([_rec("q", "manager", "1. a?")], "no_synthesizer"),
+        (
+            [_rec("q", "manager", "1. a?"), _rec("q", "synthesizer", "It is Paris.")],
+            "missing_final_answer",
+        ),
+    ],
+)
+def test_trajectory_reject_reasons(records: list[SFTRecord], reason: str) -> None:
+    assert trajectory_reject_reason(_traj(records)) == reason
+
+
+def test_unnumbered_plan_allowed_when_not_required() -> None:
+    records = [
+        _rec("q", "manager", "What is the capital?"),
+        _rec("q", "synthesizer", "FINAL ANSWER: Paris"),
+    ]
+    assert trajectory_reject_reason(_traj(records), require_numbered_plan=False) is None
+
+
+# -- record rules -------------------------------------------------------------
+
+
+def test_clean_records_pass() -> None:
+    for record in _trajectory("q") + _direct("d"):
+        assert record_reject_reasons(record, max_tokens=24000) == []
+
+
+def test_mcp_failure_rejected() -> None:
+    failed = _tool("[mcp_call_failed: timeout]")
+    record = _rec("q", "browser", "finding", middle=[_call(), failed])
+    assert record_reject_reasons(record) == ["mcp_call_failed"]
+
+
+def test_raw_tool_call_text_rejected() -> None:
+    leak = '<tool_call>{"name": "wikipedia_search"}</tool_call>'
+    in_final = _rec("q", "browser", leak, middle=[_call(), _tool()])
+    assert record_reject_reasons(in_final) == ["raw_tool_call_text"]
+    mid: Msg = {"role": "assistant", "content": f"let me search {leak}"}
+    in_middle = _rec("q", "browser", "ok", middle=[_call(), _tool(), mid])
+    assert record_reject_reasons(in_middle) == ["raw_tool_call_text"]
+    # a tool *result* quoting the tag is not a leak
+    quoted = _rec("q", "browser", "ok", middle=[_call(), _tool("<tool_call> docs")])
+    assert record_reject_reasons(quoted) == []
+
+
+def test_synthesizer_needs_final_answer() -> None:
+    record = _rec("q", "synthesizer", "The answer is Paris.")
+    assert record_reject_reasons(record) == ["missing_final_answer"]
+
+
+def test_browser_without_tool_calls() -> None:
+    record = _rec("q", "browser", "I already know this.")
+    assert record_reject_reasons(record) == ["browser_no_tool_calls"]
+    assert record_reject_reasons(record, direct=True) == []
+
+
+def test_token_limit_only_when_set() -> None:
+    long = _rec("q", "manager", "1. a?", n_tokens=30000)
+    unknown = _rec("q", "manager", "1. a?")
+    assert record_reject_reasons(long, max_tokens=24000) == ["too_many_tokens"]
+    assert record_reject_reasons(long, max_tokens=None) == []
+    assert record_reject_reasons(unknown, max_tokens=24000) == []
+
+
+def test_empty_final_assistant() -> None:
+    record = _rec("q", "browser", "", middle=[_call(), _tool()])
+    assert "empty_final_assistant" in record_reject_reasons(record)
+
+
+# -- scoring / selection ------------------------------------------------------
+
+
+def test_score_short_form() -> None:
+    text = "Long explanation about London.\nFINAL ANSWER: the Paris"
+    assert score_short_form(text, "Paris") == 1.0
+    assert score_short_form(text, "Lutetia", ["paris"]) == 1.0
+    assert score_short_form("FINAL ANSWER: Paris, France", "Paris") == pytest.approx(
+        2 / 3
+    )
+    assert score_short_form("FINAL ANSWER: Rome", "Paris") == 0.0
+
+
+def test_select_best() -> None:
+    def scored(sample: int, score: float) -> Scored:
+        return Scored(Trajectory("q", sample), score, "em_f1")
+
+    candidates = [scored(0, 0.7), scored(1, 0.9), scored(2, 0.9)]
+    best = select_best(candidates, threshold=0.6)
+    assert best is not None and best.trajectory.sample_index == 1
+    assert select_best(candidates, threshold=0.95) is None
+    assert select_best([], threshold=0.0) is None
+
+
+# -- balancing ----------------------------------------------------------------
+
+
+def test_cap_direct_keeps_about_ten_percent() -> None:
+    records = [_rec(f"p{i}", "manager", "1. a?") for i in range(18)]
+    records += [r for i in range(10) for r in _direct(f"d{i}")]
+    kept, dropped = cap_direct(records, fraction=0.10, seed=0)
+    directs = [r for r in kept if (r.messages[-1].content or "").startswith("DIRECT:")]
+    assert len(directs) == 2 and dropped == 8  # 2 / (2 + 18) = 10%
+    assert len([r for r in kept if r not in directs]) == 18
+    again, _ = cap_direct(list(reversed(records)), fraction=0.10, seed=0)
+    assert {r.record_id for r in again} == {r.record_id for r in kept}
+    other_seed, _ = cap_direct(records, fraction=0.10, seed=1)
+    assert len(other_seed) == len(kept)
+
+
+def test_cap_direct_noop_under_cap() -> None:
+    records = [_rec(f"p{i}", "manager", "1. a?") for i in range(20)] + _direct("d")
+    kept, dropped = cap_direct(records, fraction=0.10)
+    assert dropped == 0 and kept == records
+
+
+def test_cap_rewrites() -> None:
+    browser = [_call(), _tool()]
+    regen = [_rec(f"g{i}", "browser", "f", middle=browser) for i in range(7)]
+    rewrites = [
+        _rec(f"w{i}", "browser", "f", middle=browser, origin="rewrite")
+        for i in range(10)
+    ]
+    others = [_rec(f"m{i}", "manager", "1. a?") for i in range(50)]
+    kept, dropped = cap_rewrites([*regen, *rewrites, *others], fraction=0.30)
+    assert dropped == 7  # 3 / (3 + 7) = 30% of Browser records
+    assert sum(1 for r in kept if r.origin == "rewrite") == 3
+    assert sum(1 for r in kept if r.role == "manager") == 50
+
+
+def test_balance_roles() -> None:
+    records = [r for i in range(10) for r in _trajectory(f"q{i}", n_browsers=4)]
+    kept, dropped = balance_roles(records, max_fraction={"browser": 0.5})
+    assert dropped == {"browser": 20}
+    assert sum(1 for r in kept if r.role == "browser") == 20
+    assert sum(1 for r in kept if r.role != "browser") == 20
+    same, none = balance_roles(records, max_fraction={})
+    assert same == records and none == {}
+
+
+# -- whole policy -------------------------------------------------------------
+
+
+async def test_filter_short_form_best_per_question(tmp_path: Path) -> None:
+    records = (
+        _trajectory("q1", "Rome")  # wrong
+        + _trajectory("q1", "Paris", sample=1)  # right -> kept
+        + _trajectory("q2", "Rome")  # wrong, only sample -> question lost
+        + _trajectory("q3", "Paris")
+        + _trajectory("q3", "Paris", sample=1)  # tie -> sample 0 wins
+        + _trajectory("q4", "Paris")  # no PromptItem
+    )
+    items = {q: _item(q) for q in ("q1", "q2", "q3")}
+    result = await filter_records(records, items, cfg=_cfg(tmp_path))
+
+    kept = result.records
+    assert {r.question_id for r in kept} == {"q1", "q3"}
+    assert {r.metadata["sample_index"] for r in kept if r.question_id == "q1"} == {1}
+    assert {r.metadata["sample_index"] for r in kept if r.question_id == "q3"} == {0}
+    assert all(r.score == 1.0 for r in kept)
+    stats = result.stats
+    assert stats.input_questions == 4 and stats.kept_questions == 2
+    assert stats.question_yield == 0.5
+    assert stats.trajectory_rejects == {
+        "no_prompt_item": 1,
+        "below_threshold": 2,
+        "not_best": 1,
+    }
+    assert stats.kept_by_role == {"manager": 2, "browser": 4, "synthesizer": 2}
+    assert stats.by_source["musique"].kept_questions == 2
+    assert stats.source_yield == {"musique": 0.5}
+    assert stats.score_methods == {"em_f1": 2}
+
+
+async def test_filter_drops_bad_records_but_keeps_trajectory(tmp_path: Path) -> None:
+    records = _trajectory("q1", n_browsers=1)
+    records.append(
+        _rec(
+            "q1",
+            "browser",
+            "finding",
+            middle=[_call(), _tool("[mcp_call_failed: 503]")],
+            index=7,
+        )
+    )
+    records.append(_rec("q1", "browser", "no search", index=8))
+    result = await filter_records(records, {"q1": _item("q1")}, cfg=_cfg(tmp_path))
+    assert len(result.records) == 3
+    assert result.stats.record_rejects == {
+        "mcp_call_failed": 1,
+        "browser_no_tool_calls": 1,
+    }
+
+
+async def test_filter_long_form_uses_judge(tmp_path: Path) -> None:
+    rubrics = [RubricItem(criterion="covers X", weight=1.0)]
+    records = (
+        _trajectory("l1", "a", source="dr_tulu_sft")
+        + _trajectory("l1", "b", sample=1, source="dr_tulu_sft")
+        + _trajectory("l2", "c", source="dr_tulu_sft")
+        + _trajectory("l3", "d", source="dr_tulu_sft")
+    )
+    items = {
+        "l1": _item("l1", None, rubrics=rubrics, source="dr_tulu_sft"),
+        "l2": _item("l2", None, rubrics=rubrics, source="dr_tulu_sft"),
+        "l3": _item("l3", None, source="dr_tulu_sft"),  # no rubrics -> defaults
+    }
+    judge = FakeJudge({"l1": [0.4, 0.8], "l2": [0.3], "l3": [0.9]})
+    cfg = _cfg(tmp_path, long_score_threshold=0.5)
+    result = await filter_records(records, items, cfg=cfg, judge=judge)
+
+    assert {r.question_id for r in result.records} == {"l1", "l3"}
+    l1 = [r for r in result.records if r.question_id == "l1"]
+    assert {r.metadata["sample_index"] for r in l1} == {1}
+    assert all(r.score == 0.8 for r in l1)
+    assert ("l3", len(cfg.default_rubrics)) in judge.rubric_calls
+    assert result.stats.score_methods == {"rubrics": 1, "default_rubrics": 1}
+    assert result.stats.by_source["dr_tulu_sft"].mean_kept_score == pytest.approx(0.85)
+
+
+async def test_ungraded_policies_and_missing_judge(tmp_path: Path) -> None:
+    records = _trajectory("l1", "a")
+    items = {"l1": _item("l1", None)}
+    keep = await filter_records(
+        records, items, cfg=_cfg(tmp_path, ungraded_policy="keep")
+    )
+    assert len(keep.records) == 4 and keep.stats.score_methods == {"ungraded": 1}
+    drop = await filter_records(
+        records, items, cfg=_cfg(tmp_path, ungraded_policy="drop")
+    )
+    assert drop.records == [] and drop.stats.trajectory_rejects == {"ungraded": 1}
+    no_judge = await filter_records(records, items, cfg=_cfg(tmp_path))
+    assert no_judge.stats.trajectory_rejects == {"no_judge": 1}
+
+
+async def test_short_judge_fallback(tmp_path: Path) -> None:
+    records = _trajectory("q1", "City of Light")
+    items = {"q1": _item("q1")}
+    judge = FakeJudge({}, correct=True)
+    off = await filter_records(records, items, cfg=_cfg(tmp_path), judge=judge)
+    assert off.records == [] and judge.short_calls == 0
+    cfg = _cfg(tmp_path, short_judge_fallback=True)
+    on = await filter_records(records, items, cfg=cfg, judge=judge)
+    assert len(on.records) == 4 and on.stats.score_methods == {"judge_short": 1}
+
+
+async def test_judge_error_rejects_only_that_trajectory(tmp_path: Path) -> None:
+    rubrics = [RubricItem(criterion="c", weight=1.0)]
+    records = _trajectory("l1") + _trajectory("l2")
+    items = {q: _item(q, None, rubrics=rubrics) for q in ("l1", "l2")}
+    judge = FakeJudge({"l1": [], "l2": [1.0]})  # l1 -> IndexError
+    result = await filter_records(records, items, cfg=_cfg(tmp_path), judge=judge)
+    assert {r.question_id for r in result.records} == {"l2"}
+    assert result.stats.trajectory_rejects == {"grading_error": 1}
+
+
+async def test_direct_and_role_balance_in_policy(tmp_path: Path) -> None:
+    records = [r for i in range(9) for r in _trajectory(f"q{i}", n_browsers=4)]
+    records += [r for i in range(5) for r in _direct(f"d{i}", "Paris")]
+    items = {r.question_id: _item(r.question_id) for r in records}
+    cfg = _cfg(tmp_path, direct_fraction=0.10, max_role_fraction={"browser": 0.5})
+    result = await filter_records(records, items, cfg=cfg)
+    stats = result.stats
+    assert stats.kept_direct == 1  # 1 / (1 + 9) managers
+    assert stats.balance_drops == {"manager_direct": 4, "role:browser": 17}
+    assert stats.kept_by_role == {"manager": 10, "browser": 19, "synthesizer": 9}
+
+
+async def test_token_counter_fills_n_tokens(tmp_path: Path) -> None:
+    records = _trajectory("q1", n_browsers=1)
+
+    def count(record: SFTRecord) -> int:
+        return 30000 if record.role == "browser" else 100
+
+    result = await filter_records(
+        records, {"q1": _item("q1")}, cfg=_cfg(tmp_path), count_tokens=count
+    )
+    assert [r.role for r in result.records] == ["manager", "synthesizer"]
+    assert all(r.n_tokens == 100 for r in result.records)
+    assert result.stats.record_rejects == {"too_many_tokens": 1}
+
+
+def test_needs_judge(tmp_path: Path) -> None:
+    short, long = _item("s"), _item("l", None)
+    assert not needs_judge([short], _cfg(tmp_path))
+    assert needs_judge([short], _cfg(tmp_path, short_judge_fallback=True))
+    assert needs_judge([long], _cfg(tmp_path))
+    assert not needs_judge([long], _cfg(tmp_path, ungraded_policy="keep"))
+
+
+async def test_run_filter_io(tmp_path: Path) -> None:
+    shard_dir = tmp_path / "records"
+    shard_dir.mkdir()
+    good, bad = _trajectory("q1"), _trajectory("q2", "Rome")
+    (shard_dir / "records-00000.jsonl").write_text(
+        "".join(r.model_dump_json() + "\n" for r in good)
+    )
+    (shard_dir / "records-00001.jsonl").write_text(
+        "".join(r.model_dump_json() + "\n" for r in [*bad, good[0]])
+    )
+    (tmp_path / "prompts.jsonl").write_text(
+        "".join(_item(q).model_dump_json() + "\n" for q in ("q1", "q2"))
+    )
+    cfg = _cfg(tmp_path)
+    assert len(read_records(cfg.records)) == 8  # duplicate record_id collapsed
+    stats = await run_filter(cfg)
+    kept = [SFTRecord.model_validate_json(x) for x in cfg.out.read_text().splitlines()]
+    assert {r.question_id for r in kept} == {"q1"} and len(kept) == 4
+    on_disk = json.loads(cfg.stats_path().read_text())
+    assert on_disk["kept_records"] == stats.kept_records == 4
+    assert on_disk["by_source"]["musique"]["questions"] == 2

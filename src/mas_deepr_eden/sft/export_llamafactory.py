@@ -1,0 +1,486 @@
+"""``SFTRecord`` -> LLaMA-Factory sharegpt dataset (+ chat-template check).
+
+Conventions, read from upstream LLaMA-Factory ``main`` (data/README.md,
+data/converter.py, data/formatter.py, data/tool_utils.py, data/template.py):
+
+* Row: ``{"conversations": [{"from", "value"}...], "tools": "<json list>"}``.
+  A leading ``from: system`` turn is taken as the system prompt.
+* After the system turn, turns must alternate strictly
+  ``human|observation`` -> ``gpt|function_call`` and end on the latter;
+  only ``gpt``/``function_call`` turns get loss (observations are masked).
+* ``function_call`` value is JSON ``{"name", "arguments": {..}}`` or a list
+  of those for parallel calls. Text before the call is kept by wrapping the
+  JSON as ``text\\n<tool_call>JSON</tool_call>`` (``FunctionFormatter``
+  splits on the template's ``tool_call_words``).
+* ``tools`` is a JSON list of function schemas; ``QwenToolUtils`` wraps
+  each as ``{"type": "function", "function": ...}``.
+* Strict alternation leaves room for one observation per round, so the
+  results of parallel calls are merged into a single observation joined by
+  ``_OBSERVATION_JOIN`` -- which makes template ``qwen3_nothink`` emit the
+  same bytes as Qwen3's own chat template does for consecutive tool turns.
+
+``render_qwen3_nothink`` re-implements that template in a few lines so
+``chat_template_check`` can assert LLaMA-Factory's training text equals the
+tokenizer's ``apply_chat_template`` output (what vLLM serves) without
+installing LLaMA-Factory here.
+"""
+
+import argparse
+import json
+import logging
+import re
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Literal, Protocol, TypedDict, cast
+
+from pydantic import BaseModel, Field
+
+from mas_deepr_eden.sft.schema import ChatMessage, SFTRecord, ToolCall
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TOKENIZER = "Qwen/Qwen3-4B-Instruct-2507"
+DEFAULT_DATASET_NAME = "mas_deepr_sft"
+DEFAULT_MAX_TOKENS = 24576
+
+ShareGPTFrom = Literal["system", "human", "gpt", "function_call", "observation"]
+
+_ASSISTANT_TAGS: tuple[ShareGPTFrom, ...] = ("gpt", "function_call")
+_OBSERVATION_JOIN = "\n</tool_response>\n<tool_response>\n"
+_TOOL_CALL_WORDS = ("<tool_call>", "</tool_call>")
+# LLaMA-Factory tool_utils.QWEN_TOOL_PROMPT, with {tool_text} = "\n<json>" per tool.
+_QWEN_TOOL_PROMPT = (
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user "
+    "query.\n\nYou are provided with function signatures within <tools></tools> "
+    "XML tags:\n<tools>{tool_text}\n</tools>\n\nFor each function call, return a "
+    "json object with function name and arguments within <tool_call></tool_call> "
+    'XML tags:\n<tool_call>\n{{"name": <function-name>, "arguments": '
+    "<args-json-object>}}\n</tool_call>"
+)
+_RENDERED_CALL_RE = re.compile(
+    r'<tool_call>\n\{"name": "[^"\n]+", "arguments": \{.*?\}\}\n</tool_call>',
+    re.DOTALL,
+)
+
+
+# "from" is a keyword, hence the functional form.
+ShareGPTMessage = TypedDict("ShareGPTMessage", {"from": ShareGPTFrom, "value": str})
+
+
+class ShareGPTRow(TypedDict):
+    conversations: list[ShareGPTMessage]
+    tools: str
+
+
+class ExportError(ValueError):
+    """The record cannot be expressed as a valid sharegpt row."""
+
+
+class TemplateMismatchError(AssertionError):
+    """Rendered text is not what the hermes tool parser / Qwen3 template expects."""
+
+
+class TemplateCheck(BaseModel):
+    record_id: str
+    n_tokens: int
+    over_limit: bool
+    errors: list[str] = Field(default_factory=list)
+
+
+class ChatTokenizer(Protocol):
+    """The slice of a HF tokenizer we use."""
+
+    def apply_chat_template(
+        self,
+        conversation: list[dict[str, object]],
+        *,
+        tools: list[dict[str, object]] | None = ...,
+        tokenize: bool = ...,
+        add_generation_prompt: bool = ...,
+    ) -> str: ...
+
+    def encode(self, text: str, *, add_special_tokens: bool = ...) -> list[int]: ...
+
+
+# -- SFTRecord -> sharegpt ----------------------------------------------
+
+
+def _parsed_arguments(call: ToolCall) -> dict[str, object]:
+    try:
+        arguments = json.loads(call.function.arguments or "{}")
+    except json.JSONDecodeError as exc:
+        raise ExportError(f"tool call {call.function.name!r}: invalid JSON") from exc
+    if not isinstance(arguments, dict):
+        raise ExportError(f"tool call {call.function.name!r}: arguments not an object")
+    return cast(dict[str, object], arguments)
+
+
+def _function_call_value(message: ChatMessage) -> str:
+    calls = [
+        {"name": call.function.name, "arguments": _parsed_arguments(call)}
+        for call in message.tool_calls or []
+    ]
+    payload = json.dumps(calls[0] if len(calls) == 1 else calls, ensure_ascii=False)
+    content = message.content or ""
+    if not content:
+        return payload
+    if any(word in content for word in _TOOL_CALL_WORDS):
+        raise ExportError("assistant text contains raw <tool_call> markup")
+    return f"{content}\n{_TOOL_CALL_WORDS[0]}{payload}{_TOOL_CALL_WORDS[1]}"
+
+
+def to_sharegpt(record: SFTRecord) -> ShareGPTRow:
+    """Convert one record; raises ``ExportError`` if it can't train as-is."""
+    turns: list[ShareGPTMessage] = []
+    messages = list(record.messages)
+    if messages and messages[0].role == "system":
+        turns.append({"from": "system", "value": messages[0].content or ""})
+        messages = messages[1:]
+
+    body: list[ShareGPTMessage] = []
+    for message in messages:
+        if message.role == "user":
+            body.append({"from": "human", "value": message.content or ""})
+        elif message.role == "assistant":
+            if message.tool_calls:
+                value = _function_call_value(message)
+                body.append({"from": "function_call", "value": value})
+            else:
+                body.append({"from": "gpt", "value": message.content or ""})
+        elif message.role == "tool":
+            content = message.content or ""
+            if body and body[-1]["from"] == "observation":
+                body[-1]["value"] += _OBSERVATION_JOIN + content
+            else:
+                body.append({"from": "observation", "value": content})
+        else:
+            raise ExportError(f"unexpected {message.role!r} turn after the first")
+
+    if not body or len(body) % 2 != 0:
+        raise ExportError("conversation must be non-empty and end on an assistant turn")
+    for index, turn in enumerate(body):
+        tag = turn["from"]
+        previous = body[index - 1]["from"] if index > 0 else None
+        if index % 2 == 1:
+            if tag not in _ASSISTANT_TAGS:
+                raise ExportError(f"turn {index} is {tag!r}, breaks alternation")
+            continue
+        # A tool round must be answered by its results, and only by them.
+        expected = "observation" if previous == "function_call" else "human"
+        if tag != expected:
+            raise ExportError(f"turn {index} is {tag!r}, expected {expected!r}")
+    if not body[-1]["value"].strip():
+        raise ExportError("final assistant turn is empty")
+
+    tools = [tool.function for tool in record.tools]
+    return {
+        "conversations": turns + body,
+        "tools": json.dumps(tools, ensure_ascii=False),
+    }
+
+
+def dataset_info_entry(file_name: str) -> dict[str, object]:
+    """The ``dataset_info.json`` value for a file written by this module."""
+    return {
+        "file_name": file_name,
+        "formatting": "sharegpt",
+        "columns": {"messages": "conversations", "tools": "tools"},
+        "tags": {
+            "role_tag": "from",
+            "content_tag": "value",
+            "user_tag": "human",
+            "assistant_tag": "gpt",
+            "observation_tag": "observation",
+            "function_tag": "function_call",
+            "system_tag": "system",
+        },
+    }
+
+
+# -- LLaMA-Factory `qwen3_nothink` emulation ------------------------------
+
+
+def _format_function(value: str) -> str:
+    """``FunctionFormatter.apply`` + ``QwenToolUtils.function_formatter``."""
+    match = re.search(
+        rf"{re.escape(_TOOL_CALL_WORDS[0])}(.*?){re.escape(_TOOL_CALL_WORDS[1])}",
+        value,
+        re.DOTALL,
+    )
+    prefix, payload = "", value
+    if match is not None:
+        prefix, payload = value.replace(match.group(0), ""), match.group(1)
+    calls = json.loads(payload)
+    if not isinstance(calls, list):
+        calls = [calls]
+    rendered = [
+        json.dumps(
+            {"name": call["name"], "arguments": call["arguments"]}, ensure_ascii=False
+        )
+        for call in calls
+    ]
+    return prefix + "\n".join(f"<tool_call>\n{text}\n</tool_call>" for text in rendered)
+
+
+def render_qwen3_nothink(row: ShareGPTRow) -> str:
+    """Text LLaMA-Factory trains on for ``row`` with template ``qwen3_nothink``."""
+    turns = list(row["conversations"])
+    system = ""
+    if turns and turns[0]["from"] == "system":
+        system = turns[0]["value"]
+        turns = turns[1:]
+    tools = json.loads(row["tools"]) if row["tools"] else []
+    tool_text = ""
+    if tools:
+        listed = "".join(
+            "\n"
+            + json.dumps(
+                tool
+                if tool.get("type") == "function"
+                else {"type": "function", "function": tool},
+                ensure_ascii=False,
+            )
+            for tool in tools
+        )
+        tool_text = _QWEN_TOOL_PROMPT.format(tool_text=listed)
+        if not system:
+            tool_text = tool_text.lstrip("\n")
+
+    out: list[str] = []
+    if system or tool_text:
+        out.append(f"<|im_start|>system\n{system}{tool_text}<|im_end|>\n")
+    for turn in turns:
+        value = turn["value"]
+        if turn["from"] == "human":
+            out.append(f"<|im_start|>user\n{value}<|im_end|>\n<|im_start|>assistant\n")
+        elif turn["from"] == "observation":
+            out.append(
+                f"<|im_start|>user\n<tool_response>\n{value}\n</tool_response>"
+                "<|im_end|>\n<|im_start|>assistant\n"
+            )
+        elif turn["from"] == "function_call":
+            out.append(f"{_format_function(value)}<|im_end|>\n")
+        else:
+            out.append(f"{value}<|im_end|>\n")
+    return "".join(out)
+
+
+# -- chat-template check ------------------------------------------------
+
+
+def _hf_messages(record: SFTRecord) -> list[dict[str, object]]:
+    """OpenAI messages for ``apply_chat_template`` (arguments as objects)."""
+    messages: list[dict[str, object]] = []
+    for message in record.messages:
+        item: dict[str, object] = {
+            "role": message.role,
+            "content": message.content or "",
+        }
+        if message.tool_calls:
+            item["tool_calls"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": _parsed_arguments(call),
+                    },
+                }
+                for call in message.tool_calls
+            ]
+        messages.append(item)
+    return messages
+
+
+def load_tokenizer(tokenizer_name: str = DEFAULT_TOKENIZER) -> ChatTokenizer:
+    """Tokenizer only -- no torch needed."""
+    from transformers import AutoTokenizer
+
+    return cast(ChatTokenizer, AutoTokenizer.from_pretrained(tokenizer_name))
+
+
+def check_record(
+    record: SFTRecord, tokenizer: ChatTokenizer, *, max_tokens: int = DEFAULT_MAX_TOKENS
+) -> TemplateCheck:
+    """Render one record both ways and collect any format problems."""
+    errors: list[str] = []
+    try:
+        row = to_sharegpt(record)
+        trained = render_qwen3_nothink(row)
+        served = tokenizer.apply_chat_template(
+            _hf_messages(record),
+            tools=[tool.model_dump() for tool in record.tools] or None,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+    except ExportError as exc:
+        return TemplateCheck(
+            record_id=record.record_id, n_tokens=0, over_limit=False, errors=[str(exc)]
+        )
+
+    if trained != served:
+        errors.append("LLaMA-Factory qwen3_nothink text != tokenizer chat template")
+    n_calls = sum(len(m.tool_calls or []) for m in record.messages)
+    n_results = sum(1 for m in record.messages if m.role == "tool")
+    # Count in the conversation part only: the system block's tool
+    # instructions contain a literal <tool_call> example.
+    conversation = (
+        served.split("<|im_end|>\n", 1)[1] if "<|im_end|>\n" in served else ""
+    )
+    if len(_RENDERED_CALL_RE.findall(conversation)) != n_calls:
+        errors.append(
+            f"expected {n_calls} hermes <tool_call> blocks "
+            f"(found {len(_RENDERED_CALL_RE.findall(conversation))})"
+        )
+    if conversation.count("<tool_call>") != n_calls:
+        errors.append("stray <tool_call> markup outside rendered tool calls")
+    n_rendered_results = conversation.count("\n<tool_response>\n")
+    if n_rendered_results < n_results or (
+        conversation.count("</tool_response>") < n_results
+    ):
+        errors.append(f"expected {n_results} <tool_response> blocks")
+    for message in record.messages:
+        if message.role == "tool" and (
+            f"<tool_response>\n{message.content or ''}\n</tool_response>"
+            not in conversation
+        ):
+            errors.append("a tool result is not wrapped in <tool_response>")
+            break
+
+    n_tokens = len(tokenizer.encode(served, add_special_tokens=False))
+    return TemplateCheck(
+        record_id=record.record_id,
+        n_tokens=n_tokens,
+        over_limit=n_tokens > max_tokens,
+        errors=errors,
+    )
+
+
+def chat_template_check(
+    records: Iterable[SFTRecord],
+    tokenizer_name: str = DEFAULT_TOKENIZER,
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    strict: bool = True,
+    tokenizer: ChatTokenizer | None = None,
+) -> list[TemplateCheck]:
+    """Render records with the policy tokenizer's chat template and verify.
+
+    Asserts per record that assistant tool calls render as
+    ``<tool_call>\\n{"name": ..., "arguments": ...}\\n</tool_call>``, tool
+    results sit inside ``<tool_response>``, and the text LLaMA-Factory
+    would train on is identical. Fills ``n_tokens`` and flags records over
+    ``max_tokens``. With ``strict`` any error raises
+    ``TemplateMismatchError`` (ids only, no contents); otherwise errors are
+    returned on the ``TemplateCheck``s.
+    """
+    tok = tokenizer or load_tokenizer(tokenizer_name)
+    checks = [check_record(record, tok, max_tokens=max_tokens) for record in records]
+    failed = [check for check in checks if check.errors]
+    if strict and failed:
+        first = failed[0]
+        raise TemplateMismatchError(
+            f"{len(failed)}/{len(checks)} records fail the template check; "
+            f"first: {first.record_id}: {first.errors}"
+        )
+    return checks
+
+
+# -- CLI ----------------------------------------------------------------
+
+
+def export_records(
+    records: Sequence[SFTRecord],
+    out_dir: Path,
+    *,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    tokenizer_name: str = DEFAULT_TOKENIZER,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    template_check: bool = True,
+    tokenizer: ChatTokenizer | None = None,
+) -> dict[str, int]:
+    """Write ``<dataset_name>.jsonl`` + ``dataset_info.json`` into ``out_dir``.
+
+    Records that fail conversion / the template check, or exceed
+    ``max_tokens``, are left out. Also writes the kept records (with
+    ``n_tokens`` filled) to ``<dataset_name>.records.jsonl``. Returns counts.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    counts = {"total": len(records), "kept": 0, "invalid": 0, "over_max_tokens": 0}
+    tok = tokenizer
+    if template_check and tok is None:
+        tok = load_tokenizer(tokenizer_name)
+
+    data_file = f"{dataset_name}.jsonl"
+    rows_path = out_dir / data_file
+    records_path = out_dir / f"{dataset_name}.records.jsonl"
+    with (
+        rows_path.open("w", encoding="utf-8") as rows_out,
+        records_path.open("w", encoding="utf-8") as records_out,
+    ):
+        for record in records:
+            kept = record
+            if tok is not None:
+                check = check_record(record, tok, max_tokens=max_tokens)
+                if check.errors:
+                    counts["invalid"] += 1
+                    logger.warning(
+                        "skip %s: %s", record.record_id, "; ".join(check.errors)
+                    )
+                    continue
+                if check.over_limit:
+                    counts["over_max_tokens"] += 1
+                    continue
+                kept = record.model_copy(update={"n_tokens": check.n_tokens})
+            try:
+                row = to_sharegpt(kept)
+            except ExportError as exc:
+                counts["invalid"] += 1
+                logger.warning("skip %s: %s", record.record_id, exc)
+                continue
+            rows_out.write(json.dumps(row, ensure_ascii=False) + "\n")
+            records_out.write(kept.model_dump_json() + "\n")
+            counts["kept"] += 1
+
+    info_path = out_dir / "dataset_info.json"
+    info: dict[str, object] = {}
+    if info_path.exists():
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+    info[dataset_name] = dataset_info_entry(data_file)
+    info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    return counts
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--records", type=Path, nargs="+", required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    parser.add_argument("--dataset-name", default=DEFAULT_DATASET_NAME)
+    parser.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
+    parser.add_argument(
+        "--skip-template-check",
+        action="store_true",
+        help="no tokenizer: skips the render check AND the --max-tokens filter",
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+
+    records: list[SFTRecord] = []
+    for path in args.records:
+        with path.open(encoding="utf-8") as handle:
+            records.extend(
+                SFTRecord.model_validate_json(line) for line in handle if line.strip()
+            )
+    counts = export_records(
+        records,
+        args.out_dir,
+        dataset_name=args.dataset_name,
+        tokenizer_name=args.tokenizer,
+        max_tokens=args.max_tokens,
+        template_check=not args.skip_template_check,
+    )
+    logger.info("exported %s -> %s", json.dumps(counts), args.out_dir)
+
+
+if __name__ == "__main__":
+    main()
