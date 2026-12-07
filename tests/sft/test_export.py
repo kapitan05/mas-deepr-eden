@@ -1,0 +1,340 @@
+"""export_llamafactory: sharegpt shape + Qwen3 chat-template agreement."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from mas_deepr_eden.sft.export_llamafactory import (
+    DEFAULT_TOKENIZER,
+    ChatTokenizer,
+    ExportError,
+    TemplateMismatchError,
+    chat_template_check,
+    dataset_info_entry,
+    export_records,
+    load_tokenizer,
+    main,
+    render_qwen3_nothink,
+    to_sharegpt,
+)
+from mas_deepr_eden.sft.schema import (
+    ChatMessage,
+    SFTRecord,
+    ToolCall,
+    ToolCallFunction,
+    ToolSpec,
+)
+
+TOOLS = [
+    ToolSpec(
+        function={
+            "name": "wikipedia_search",
+            "description": "Search Wikipedia — returns titles.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "title": "Query"}},
+                "required": ["query"],
+            },
+        }
+    ),
+    ToolSpec(
+        function={
+            "name": "fetch_page",
+            "description": "Fetch a URL as markdown.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        }
+    ),
+]
+
+
+def _call(call_id: str, name: str, arguments: str) -> ToolCall:
+    return ToolCall(
+        id=call_id, function=ToolCallFunction(name=name, arguments=arguments)
+    )
+
+
+def _record(
+    messages: list[ChatMessage],
+    *,
+    record_id: str = "q1:browser:0",
+    tools: list[ToolSpec] | None = None,
+) -> SFTRecord:
+    return SFTRecord(
+        record_id=record_id,
+        question_id="q1",
+        source="musique",
+        role="browser",
+        origin="regen",
+        messages=messages,
+        tools=TOOLS if tools is None else tools,
+        teacher_model="gpt-oss-120b",
+    )
+
+
+def _browser_record() -> SFTRecord:
+    """Text + parallel calls, then a content-less single call, then an answer."""
+    return _record(
+        [
+            ChatMessage(role="system", content="You are the Browser agent."),
+            ChatMessage(role="user", content="Who wrote “X”?"),
+            ChatMessage(
+                role="assistant",
+                content="Let me search.",
+                tool_calls=[
+                    # Compact + unicode-escaped on the wire: export canonicalizes.
+                    _call("a1", "wikipedia_search", '{"query":"X caf\\u00e9"}'),
+                    _call("a2", "wikipedia_search", '{"query": "X author"}'),
+                ],
+            ),
+            ChatMessage(role="tool", content='[{"title": "X"}]', tool_call_id="a1"),
+            ChatMessage(role="tool", content="[]", tool_call_id="a2"),
+            ChatMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[_call("a3", "fetch_page", '{"url": "https://e.org/x"}')],
+            ),
+            ChatMessage(role="tool", content="# X\nby Jane Doe", tool_call_id="a3"),
+            ChatMessage(role="assistant", content="Jane Doe. https://e.org/x"),
+        ]
+    )
+
+
+def _manager_record() -> SFTRecord:
+    return _record(
+        [
+            ChatMessage(role="system", content="You are the Manager agent."),
+            ChatMessage(role="user", content="Who wrote X and when?"),
+            ChatMessage(role="assistant", content="1. Who wrote X?\n2. When?"),
+        ],
+        record_id="q1:manager:0",
+        tools=[],
+    )
+
+
+def test_sharegpt_shape() -> None:
+    row = to_sharegpt(_browser_record())
+    assert set(row) == {"conversations", "tools"}
+    assert [turn["from"] for turn in row["conversations"]] == [
+        "system",
+        "human",
+        "function_call",
+        "observation",
+        "function_call",
+        "observation",
+        "gpt",
+    ]
+    assert all(isinstance(turn["value"], str) for turn in row["conversations"])
+
+    tools = json.loads(row["tools"])
+    assert [tool["name"] for tool in tools] == ["wikipedia_search", "fetch_page"]
+
+    parallel = row["conversations"][2]["value"]
+    assert parallel.startswith("Let me search.\n<tool_call>[")
+    assert parallel.endswith("]</tool_call>")
+    calls = json.loads(parallel.split("<tool_call>")[1].removesuffix("</tool_call>"))
+    assert calls == [
+        {"name": "wikipedia_search", "arguments": {"query": "X café"}},
+        {"name": "wikipedia_search", "arguments": {"query": "X author"}},
+    ]
+    # Parallel results merge into the one observation slot.
+    assert row["conversations"][3]["value"] == (
+        '[{"title": "X"}]\n</tool_response>\n<tool_response>\n[]'
+    )
+    assert json.loads(row["conversations"][4]["value"]) == {
+        "name": "fetch_page",
+        "arguments": {"url": "https://e.org/x"},
+    }
+    assert row["conversations"][-1] == {
+        "from": "gpt",
+        "value": "Jane Doe. https://e.org/x",
+    }
+
+
+def test_sharegpt_no_tools_and_dataset_info() -> None:
+    row = to_sharegpt(_manager_record())
+    assert [turn["from"] for turn in row["conversations"]] == ["system", "human", "gpt"]
+    assert row["tools"] == "[]"
+
+    entry = dataset_info_entry("mas_deepr_sft.jsonl")
+    assert entry["file_name"] == "mas_deepr_sft.jsonl"
+    assert entry["formatting"] == "sharegpt"
+    assert entry["columns"] == {"messages": "conversations", "tools": "tools"}
+    tags = entry["tags"]
+    assert isinstance(tags, dict)
+    assert tags["function_tag"] == "function_call"
+    assert tags["observation_tag"] == "observation"
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        # ends on a tool result
+        [
+            ChatMessage(role="user", content="q"),
+            ChatMessage(
+                role="assistant", tool_calls=[_call("c", "fetch_page", '{"url": "u"}')]
+            ),
+            ChatMessage(role="tool", content="r", tool_call_id="c"),
+        ],
+        # two assistant turns in a row
+        [
+            ChatMessage(role="user", content="q"),
+            ChatMessage(role="assistant", content="a"),
+            ChatMessage(role="assistant", content="b"),
+            ChatMessage(role="user", content="q"),
+        ],
+        # tool call never answered
+        [
+            ChatMessage(role="user", content="q"),
+            ChatMessage(
+                role="assistant", tool_calls=[_call("c", "fetch_page", '{"url": "u"}')]
+            ),
+            ChatMessage(role="user", content="q2"),
+            ChatMessage(role="assistant", content="a"),
+        ],
+        # unparsable arguments
+        [
+            ChatMessage(role="user", content="q"),
+            ChatMessage(
+                role="assistant", tool_calls=[_call("c", "fetch_page", '{"url": ')]
+            ),
+            ChatMessage(role="tool", content="r", tool_call_id="c"),
+            ChatMessage(role="assistant", content="a"),
+        ],
+        # raw markup leaked into assistant text next to a real call
+        [
+            ChatMessage(role="user", content="q"),
+            ChatMessage(
+                role="assistant",
+                content="<tool_call>{}</tool_call>",
+                tool_calls=[_call("c", "fetch_page", '{"url": "u"}')],
+            ),
+            ChatMessage(role="tool", content="r", tool_call_id="c"),
+            ChatMessage(role="assistant", content="a"),
+        ],
+        # empty final answer
+        [
+            ChatMessage(role="user", content="q"),
+            ChatMessage(role="assistant", content=" "),
+        ],
+        [],
+    ],
+)
+def test_invalid_records_raise(messages: list[ChatMessage]) -> None:
+    with pytest.raises(ExportError):
+        to_sharegpt(_record(messages))
+
+
+def test_render_qwen3_nothink_text() -> None:
+    text = render_qwen3_nothink(to_sharegpt(_browser_record()))
+    assert text.startswith(
+        "<|im_start|>system\nYou are the Browser agent.\n\n# Tools\n"
+    )
+    assert (
+        "<|im_start|>assistant\nLet me search.\n"
+        '<tool_call>\n{"name": "wikipedia_search", "arguments": {"query": "X café"}}\n'
+        "</tool_call>\n"
+        '<tool_call>\n{"name": "wikipedia_search", "arguments": {"query": "X author"}}'
+        "\n</tool_call><|im_end|>\n"
+    ) in text
+    assert (
+        '<|im_start|>user\n<tool_response>\n[{"title": "X"}]\n</tool_response>\n'
+        "<tool_response>\n[]\n</tool_response><|im_end|>\n"
+    ) in text
+    assert text.endswith("<|im_start|>assistant\nJane Doe. https://e.org/x<|im_end|>\n")
+
+
+@pytest.fixture(scope="module")
+def tokenizer() -> ChatTokenizer:
+    try:
+        return load_tokenizer(DEFAULT_TOKENIZER)
+    except Exception as exc:  # offline / hub unavailable
+        pytest.skip(f"tokenizer {DEFAULT_TOKENIZER} unavailable: {type(exc).__name__}")
+
+
+def test_chat_template_check_matches_qwen3(tokenizer: ChatTokenizer) -> None:
+    records = [_browser_record(), _manager_record()]
+    checks = chat_template_check(records, tokenizer=tokenizer, max_tokens=24576)
+    assert [c.record_id for c in checks] == ["q1:browser:0", "q1:manager:0"]
+    assert all(c.errors == [] and not c.over_limit for c in checks)
+    assert checks[0].n_tokens > checks[1].n_tokens > 10
+
+    # Byte-for-byte: LLaMA-Factory training text == the served chat template.
+    served = tokenizer.apply_chat_template(
+        [
+            {"role": "system", "content": "You are the Manager agent."},
+            {"role": "user", "content": "Who wrote X and when?"},
+            {"role": "assistant", "content": "1. Who wrote X?\n2. When?"},
+        ],
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    assert render_qwen3_nothink(to_sharegpt(_manager_record())) == served
+
+
+def test_chat_template_check_flags_long_and_invalid(tokenizer: ChatTokenizer) -> None:
+    checks = chat_template_check(
+        [_browser_record()], tokenizer=tokenizer, max_tokens=20
+    )
+    assert checks[0].over_limit
+
+    bad = _record([ChatMessage(role="user", content="q")], record_id="bad:browser:0")
+    with pytest.raises(TemplateMismatchError, match="bad:browser:0"):
+        chat_template_check([bad], tokenizer=tokenizer)
+    lenient = chat_template_check([bad], tokenizer=tokenizer, strict=False)
+    assert lenient[0].errors
+
+
+def test_export_cli_writes_dataset(tmp_path: Path, tokenizer: ChatTokenizer) -> None:
+    del tokenizer  # only here to skip when the hub is unreachable
+    records = [
+        _browser_record(),
+        _manager_record(),
+        _record([ChatMessage(role="user", content="q")], record_id="bad:browser:0"),
+    ]
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text(
+        "".join(r.model_dump_json() + "\n" for r in records), encoding="utf-8"
+    )
+    out_dir = tmp_path / "out"
+    (out_dir).mkdir()
+    (out_dir / "dataset_info.json").write_text('{"other": {"file_name": "o.json"}}')
+
+    main(["--records", str(records_path), "--out-dir", str(out_dir)])
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "mas_deepr_sft.jsonl").read_text("utf-8").splitlines()
+    ]
+    assert len(rows) == 2
+    assert all(set(row) == {"conversations", "tools"} for row in rows)
+    info = json.loads((out_dir / "dataset_info.json").read_text("utf-8"))
+    assert set(info) == {"other", "mas_deepr_sft"}
+    assert info["mas_deepr_sft"]["file_name"] == "mas_deepr_sft.jsonl"
+    kept = [
+        SFTRecord.model_validate_json(line)
+        for line in (out_dir / "mas_deepr_sft.records.jsonl")
+        .read_text("utf-8")
+        .splitlines()
+    ]
+    assert [r.record_id for r in kept] == ["q1:browser:0", "q1:manager:0"]
+    assert all(r.n_tokens is not None and r.n_tokens > 0 for r in kept)
+
+
+def test_export_without_tokenizer_and_max_tokens(
+    tmp_path: Path, tokenizer: ChatTokenizer
+) -> None:
+    records = [_browser_record(), _manager_record()]
+    counts = export_records(records, tmp_path / "a", template_check=False)
+    assert counts == {"total": 2, "kept": 2, "invalid": 0, "over_max_tokens": 0}
+
+    manager_tokens = chat_template_check([_manager_record()], tokenizer=tokenizer)[0]
+    counts = export_records(
+        records, tmp_path / "b", tokenizer=tokenizer, max_tokens=manager_tokens.n_tokens
+    )
+    assert counts == {"total": 2, "kept": 1, "invalid": 0, "over_max_tokens": 1}

@@ -7,3 +7,4 @@ __pycache__/
 /sft/llama-factory
 /rl/open-instruct
 /agent
+wandb/

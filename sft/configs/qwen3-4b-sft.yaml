@@ -1,0 +1,49 @@
+# Full-parameter SFT, Qwen3-4B-Instruct-2507, 2x RTX PRO 6000 (ZeRO-3).
+# dataset_dir / output_dir / deepspeed are overridden on the CLI by
+# jobs/sft/train_sft.sbatch (key=value args to llamafactory-cli).
+# Key names follow LLaMA-Factory examples/train_full/*.yaml -- UNVERIFIED
+# against the HEAD installed on Eden; run a 0.6B smoke first.
+
+### model
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+trust_remote_code: true
+flash_attn: sdpa             # FA2 not built for sm_120; sdpa is fine at bs=1
+enable_liger_kernel: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: full
+deepspeed: sft/configs/ds_z3.json
+
+### dataset (tool_output/observation turns are label-masked by the template)
+dataset: mas_deepr_sft
+dataset_dir: data/sft
+template: qwen3_nothink
+cutoff_len: 24576
+overwrite_cache: true
+preprocessing_num_workers: 8
+dataloader_num_workers: 2
+
+### output
+output_dir: runs/sft/qwen3-4b
+logging_steps: 5
+save_steps: 200
+save_total_limit: 1          # ZeRO-3 ckpt incl. optimizer ~50GB; keep 1 on Lustre
+save_only_model: false       # needed to resume across 1-day jobs
+plot_loss: true
+overwrite_output_dir: false  # false => auto-resume from last checkpoint
+report_to: wandb
+run_name: mas-deepr-qwen3-4b-sft
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16   # x2 GPUs = 32 sequences / step
+learning_rate: 1.0e-5
+num_train_epochs: 3.0
+lr_scheduler_type: cosine
+warmup_steps: 0.05   # transformers 5 dropped warmup_ratio (float<1 = ratio)
+weight_decay: 0.0
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 3600

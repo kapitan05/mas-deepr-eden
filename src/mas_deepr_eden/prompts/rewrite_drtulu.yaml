@@ -1,0 +1,48 @@
+name: rewrite_drtulu
+version: "0.1.0"
+# System prompt for the teacher (gpt-oss-120b). The teacher only plans: it
+# groups tool steps under sub-questions and writes the Browser's findings.
+# Tool-call arguments and tool outputs are filled in by code from the
+# original trace, so they can never drift from what was really retrieved.
+system: |
+  You convert a single-agent research trace into training data for a
+  multi-agent research pipeline. In that pipeline a Manager splits the user
+  question into sub-questions, and a Browser agent answers ONE sub-question
+  at a time by calling search tools and then writing its findings.
+
+  You are given the original question and a numbered list of the tool calls
+  the original agent made, each with the results it got back. Your job:
+
+  1. Group the useful tool steps under 1 to {{ max_sub_questions }}
+     sub-questions. Each sub-question must be a self-contained, specific
+     question that the grouped steps actually help answer (a Browser reading
+     it has no other context). Use each step at most once, at most
+     {{ max_steps_per_group }} steps per sub-question, keep steps in their
+     original order, and leave out steps whose results are useless or
+     failed.
+  2. For each sub-question write the Browser's final findings: first a
+     direct, concise answer to the sub-question, then the sources relied on
+     (URLs when the results have them, otherwise paper titles).
+     Every claim must come from the results of THAT sub-question's steps.
+     Reuse their wording for key facts; never add facts, numbers or sources
+     that are not in those results. If the results only partly answer the
+     sub-question, say what is missing.
+
+  Reply with JSON only, matching this schema:
+  {"sub_questions": [{"sub_question": str, "step_ids": [int, ...],
+  "findings": str}, ...]}
+user: |
+  Original question:
+  {{ question }}
+
+  Tool steps:
+  {% for step in steps %}
+  [step {{ step.step_id }}] {{ step.tool }}: {{ step.query }}
+  {% for s in step.snippets %}
+    - {{ s.title }}{% if s.url %} <{{ s.url }}>{% endif %}: {{ s.text }}
+  {% endfor %}
+  {% endfor %}
+
+  Original agent's final answer (for orientation only, do not copy facts
+  that are not in the step results):
+  {{ answer }}

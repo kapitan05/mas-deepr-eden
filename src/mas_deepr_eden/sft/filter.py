@@ -1,0 +1,879 @@
+"""Grade, filter and balance SFTRecords (plan Phase 4).
+
+Records are grouped into trajectories (one pipeline run = one sample of one
+question). Per trajectory:
+
+    1. structural checks   manager plan present, synthesizer ends in FINAL ANSWER
+    2. score               short-form: EM / token-F1 on the FINAL ANSWER line
+                           long-form:  rubric judge (self-hosted gpt-oss)
+    3. selection           best trajectory per question, score >= threshold
+    4. record rules        failed MCP calls, leaked ``<tool_call>`` text,
+                           Browser without tool calls, over-long samples
+    5. balancing           ~10% Manager ``DIRECT:``, role caps, rewrite cap
+
+Everything up to the I/O section is pure (no network, no files) so the rules
+are unit-testable; the judge sits behind the ``Judge`` protocol.
+
+Usage::
+
+    python -m mas_deepr_eden.sft.filter --config filter.yaml \
+        --set judge_base_url=http://node:8000/v1
+
+Only ids, counts and scores are logged -- never prompt or answer text.
+"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import sys
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal, Protocol
+
+import yaml
+from mas_deepr.evals.graders import (  # type: ignore[import-untyped, unused-ignore]
+    best_f1,
+    exact_match,
+    extract_final_answer,
+)
+from pydantic import BaseModel, ConfigDict, Field
+from tenacity import (
+    AsyncRetrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
+
+from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
+from mas_deepr_eden.sft.schema import PromptItem, Role, RubricItem, SFTRecord
+
+logger = logging.getLogger(__name__)
+
+DIRECT_PREFIX = "DIRECT:"
+FINAL_ANSWER_MARKER = "FINAL ANSWER:"
+MCP_FAILURE_MARKER = "[mcp_call_failed"
+RAW_TOOL_CALL_MARKER = "<tool_call>"
+# MAF's answers to a bad call: unknown tool name / unparsable arguments.
+TOOL_ERROR_MARKERS = ("Error: Requested function", "Error: Argument parsing failed")
+_NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
+
+_DEFAULT_RUBRICS: list[RubricItem] = [
+    RubricItem(
+        criterion="The response directly and completely answers the question asked.",
+        weight=3.0,
+    ),
+    RubricItem(
+        criterion=(
+            "The key claims are specific and supported by cited sources (URLs) "
+            "rather than vague or unsupported assertions."
+        ),
+        weight=2.0,
+    ),
+    RubricItem(
+        criterion=(
+            "The response is internally consistent and acknowledges material "
+            "uncertainty or conflicting evidence where relevant."
+        ),
+        weight=1.0,
+    ),
+    RubricItem(
+        criterion=(
+            "The response states that it could not find the information or "
+            "refuses to answer."
+        ),
+        weight=-3.0,
+    ),
+]
+
+
+# -- config ---------------------------------------------------------------
+
+
+class FilterConfig(BaseModel):
+    """Filter settings (YAML + ``--set`` overrides). No secrets in here."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[Path]  # JSONL files and/or directories of records-*.jsonl
+    prompts: Path
+    out: Path
+    stats_out: Path | None = None  # default: <out>.stats.json
+
+    # Scoring
+    short_f1_threshold: float = 0.6
+    long_score_threshold: float = 0.5
+    short_judge_fallback: bool = False  # judge-correct verdict when F1 is low
+    # A question with neither a gold answer nor rubrics:
+    ungraded_policy: Literal["default_rubrics", "keep", "drop"] = "default_rubrics"
+    default_rubrics: list[RubricItem] = Field(
+        default_factory=lambda: list(_DEFAULT_RUBRICS)
+    )
+
+    # Record rules
+    max_tokens: int = 24000  # applied only where n_tokens is set
+    require_numbered_plan: bool = True
+    tokenizer: str | None = None  # HF id; fills n_tokens when missing
+
+    # Balancing
+    direct_fraction: float = Field(default=0.10, ge=0.0, lt=1.0)
+    max_role_fraction: dict[Role, float] = Field(
+        default_factory=lambda: dict[Role, float]({"browser": 0.6})
+    )
+    max_rewrite_browser_fraction: float = Field(default=0.30, ge=0.0, lt=1.0)
+    seed: int = 0
+
+    # Judge (OpenAI-compatible; key from MAS_SLM_API_KEY, default EMPTY)
+    judge_base_url: str = "http://localhost:8000/v1"
+    judge_model: str = "openai/gpt-oss-120b"
+    judge_concurrency: int = Field(default=8, ge=1)
+    judge_timeout_s: float = 300.0
+    judge_retry_attempts: int = Field(default=4, ge=1)
+    run_id: str = Field(default_factory=lambda: time.strftime("filter-%Y%m%d-%H%M%S"))
+
+    def stats_path(self) -> Path:
+        return self.stats_out or self.out.with_suffix(".stats.json")
+
+
+# -- trajectories ------------------------------------------------------------
+
+
+@dataclass
+class Trajectory:
+    """All regen records of one pipeline run (one sample of one question)."""
+
+    question_id: str
+    sample_index: int
+    records: list[SFTRecord] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return f"{self.question_id}#{self.sample_index}"
+
+    @property
+    def source(self) -> str:
+        return self.records[0].source if self.records else "unknown"
+
+    def by_role(self, role: Role) -> list[SFTRecord]:
+        return [r for r in self.records if r.role == role]
+
+
+def _sample_index(record: SFTRecord) -> int:
+    value = record.metadata.get("sample_index", 0)
+    return value if isinstance(value, int) else 0
+
+
+def group_trajectories(records: Iterable[SFTRecord]) -> list[Trajectory]:
+    """Group records by (question_id, sample_index), input order preserved."""
+    grouped: dict[tuple[str, int], Trajectory] = {}
+    for record in records:
+        key = (record.question_id, _sample_index(record))
+        if key not in grouped:
+            grouped[key] = Trajectory(question_id=key[0], sample_index=key[1])
+        grouped[key].records.append(record)
+    return list(grouped.values())
+
+
+def final_text(record: SFTRecord) -> str:
+    """Content of the record's last message if it is an assistant turn."""
+    if not record.messages or record.messages[-1].role != "assistant":
+        return ""
+    return (record.messages[-1].content or "").strip()
+
+
+def n_tool_calls(record: SFTRecord) -> int:
+    return sum(len(m.tool_calls or []) for m in record.messages)
+
+
+def is_direct_record(record: SFTRecord) -> bool:
+    return record.role == "manager" and final_text(record).startswith(DIRECT_PREFIX)
+
+
+def is_direct(trajectory: Trajectory) -> bool:
+    """True if the Manager answered itself (``DIRECT:`` fast path)."""
+    managers = trajectory.by_role("manager")
+    return bool(managers) and is_direct_record(managers[-1])
+
+
+def final_answer_text(trajectory: Trajectory) -> str:
+    """The trajectory's answer: DIRECT text, else the last Synthesizer output."""
+    if is_direct(trajectory):
+        text = final_text(trajectory.by_role("manager")[-1])
+        return text[len(DIRECT_PREFIX) :].strip()
+    synthesizers = trajectory.by_role("synthesizer")
+    return final_text(synthesizers[-1]) if synthesizers else ""
+
+
+# -- pure rules -------------------------------------------------------------
+
+
+def trajectory_reject_reason(
+    trajectory: Trajectory, *, require_numbered_plan: bool = True
+) -> str | None:
+    """Structural reason to discard a whole trajectory, or ``None``."""
+    managers = trajectory.by_role("manager")
+    if not managers:
+        return "no_manager"
+    plan = final_text(managers[-1])
+    if is_direct(trajectory):
+        return None if plan[len(DIRECT_PREFIX) :].strip() else "empty_manager_plan"
+    if not plan:
+        return "empty_manager_plan"
+    if require_numbered_plan and not _NUMBERED_LINE.search(plan):
+        return "unparsable_manager_plan"
+    synthesizers = trajectory.by_role("synthesizer")
+    if not synthesizers:
+        return "no_synthesizer"
+    if FINAL_ANSWER_MARKER not in final_text(synthesizers[-1]):
+        return "missing_final_answer"
+    return None
+
+
+def record_reject_reasons(
+    record: SFTRecord, *, direct: bool = False, max_tokens: int | None = None
+) -> list[str]:
+    """Reasons to drop one record (empty list = keep).
+
+    ``direct`` marks a Manager-DIRECT trajectory, the only case where a
+    Browser conversation without tool calls is tolerated.
+    """
+    reasons: list[str] = []
+    if not final_text(record):
+        reasons.append("empty_final_assistant")
+    if any(
+        m.role == "tool" and MCP_FAILURE_MARKER in (m.content or "")
+        for m in record.messages
+    ):
+        reasons.append("mcp_call_failed")
+    if any(
+        m.role == "assistant" and RAW_TOOL_CALL_MARKER in (m.content or "")
+        for m in record.messages
+    ):
+        reasons.append("raw_tool_call_text")
+    offered = {str(t.function.get("name", "")) for t in record.tools}
+    if any(
+        call.function.name not in offered
+        for m in record.messages
+        for call in m.tool_calls or []
+    ):
+        reasons.append("unoffered_tool_call")
+    if any(
+        m.role == "tool" and (m.content or "").startswith(TOOL_ERROR_MARKERS)
+        for m in record.messages
+    ):
+        reasons.append("tool_error_result")
+    if record.role == "synthesizer" and FINAL_ANSWER_MARKER not in final_text(record):
+        reasons.append("missing_final_answer")
+    if record.role == "browser" and n_tool_calls(record) == 0 and not direct:
+        reasons.append("browser_no_tool_calls")
+    if (
+        max_tokens is not None
+        and record.n_tokens is not None
+        and record.n_tokens > max_tokens
+    ):
+        reasons.append("too_many_tokens")
+    return reasons
+
+
+def score_short_form(answer_text: str, gold: str, aliases: Sequence[str] = ()) -> float:
+    """1.0 on exact match, else best token-F1, on the ``FINAL ANSWER`` line."""
+    prediction = extract_final_answer(answer_text)
+    if exact_match(prediction, gold, list(aliases)):
+        return 1.0
+    return best_f1(prediction, gold, list(aliases))
+
+
+@dataclass
+class Scored:
+    trajectory: Trajectory
+    score: float
+    method: str  # em_f1 | judge_short | rubrics | default_rubrics | ungraded
+
+
+def select_best(scored: Sequence[Scored], *, threshold: float) -> Scored | None:
+    """Highest-scoring candidate at or above ``threshold``.
+
+    Ties go to the lower sample index (deterministic, favours sample 0).
+    """
+    eligible = [s for s in scored if s.score >= threshold]
+    if not eligible:
+        return None
+    return min(eligible, key=lambda s: (-s.score, s.trajectory.sample_index))
+
+
+def _stable_rank(key: str, seed: int) -> str:
+    return hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()
+
+
+def _max_allowed(others: int, fraction: float) -> int:
+    """Largest n with n / (n + others) <= fraction."""
+    if fraction >= 1.0:
+        return sys.maxsize
+    return int(fraction / (1.0 - fraction) * others + 1e-9)
+
+
+def cap_subset(
+    records: Sequence[SFTRecord],
+    *,
+    in_subset: Callable[[SFTRecord], bool],
+    in_pool: Callable[[SFTRecord], bool],
+    fraction: float,
+    seed: int = 0,
+) -> tuple[list[SFTRecord], int]:
+    """Downsample ``in_subset`` records to at most ``fraction`` of the pool.
+
+    The pool is the records matching ``in_pool`` (subset included). Which
+    ones go is decided by a seeded hash of ``record_id`` (order-independent).
+    Returns (kept records in input order, number dropped).
+    """
+    subset = [r for r in records if in_pool(r) and in_subset(r)]
+    others = sum(1 for r in records if in_pool(r) and not in_subset(r))
+    allowed = _max_allowed(others, fraction)
+    if len(subset) <= allowed:
+        return list(records), 0
+    ranked = sorted(subset, key=lambda r: _stable_rank(r.record_id, seed))
+    dropped = {r.record_id for r in ranked[allowed:]}
+    return [r for r in records if r.record_id not in dropped], len(dropped)
+
+
+def cap_direct(
+    records: Sequence[SFTRecord], *, fraction: float, seed: int = 0
+) -> tuple[list[SFTRecord], int]:
+    """Keep Manager ``DIRECT:`` records to ~``fraction`` of Manager records."""
+    return cap_subset(
+        records,
+        in_subset=is_direct_record,
+        in_pool=lambda r: r.role == "manager",
+        fraction=fraction,
+        seed=seed,
+    )
+
+
+def cap_rewrites(
+    records: Sequence[SFTRecord], *, fraction: float, seed: int = 0
+) -> tuple[list[SFTRecord], int]:
+    """Keep rewrite-origin Browser records to ``fraction`` of Browser records."""
+    return cap_subset(
+        records,
+        in_subset=lambda r: r.origin == "rewrite",
+        in_pool=lambda r: r.role == "browser",
+        fraction=fraction,
+        seed=seed,
+    )
+
+
+def balance_roles(
+    records: Sequence[SFTRecord],
+    *,
+    max_fraction: Mapping[Role, float],
+    seed: int = 0,
+) -> tuple[list[SFTRecord], dict[str, int]]:
+    """Cap each role's share of all records; returns (kept, dropped per role).
+
+    Roles are capped one after another (a later cap sees earlier drops), so
+    with several caps the result is approximate, never above a cap by more
+    than the rounding of the last pass.
+    """
+    kept = list(records)
+    dropped: dict[str, int] = {}
+    for _ in range(4):
+        changed = False
+        for role, fraction in max_fraction.items():
+
+            def _is_role(record: SFTRecord, role: Role = role) -> bool:
+                return record.role == role
+
+            kept, n = cap_subset(
+                kept,
+                in_subset=_is_role,
+                in_pool=lambda r: True,
+                fraction=fraction,
+                seed=seed,
+            )
+            if n:
+                dropped[role] = dropped.get(role, 0) + n
+                changed = True
+        if not changed:
+            break
+    return kept, dropped
+
+
+# -- judge ------------------------------------------------------------------
+
+
+class Judge(Protocol):
+    """LLM grading used for long-form (and optional short-form fallback)."""
+
+    async def grade_rubrics(
+        self,
+        *,
+        prompt: str,
+        rubrics: Sequence[RubricItem],
+        response: str,
+        question_id: str,
+    ) -> float: ...
+
+    async def grade_short(
+        self, *, question: str, gold: str, response: str, question_id: str
+    ) -> bool: ...
+
+
+class MasDeeprJudge:
+    """``Judge`` over mas-deepr's ``JudgeClient`` on a self-hosted endpoint."""
+
+    def __init__(self, cfg: FilterConfig) -> None:
+        from mas_deepr.config import (  # type: ignore[import-untyped, unused-ignore]
+            ModelSpec,
+            Settings,
+        )
+        from mas_deepr.evals.judge import (  # type: ignore[import-untyped, unused-ignore]
+            JudgeClient,
+        )
+        from mas_deepr.telemetry import (  # type: ignore[import-untyped, unused-ignore]
+            TelemetryTracker,
+        )
+
+        spec = ModelSpec(
+            key="sft-judge",
+            model_id=cfg.judge_model,
+            family="gpt-oss",
+            self_hosted=True,  # -> Settings.slm_base_url / MAS_SLM_API_KEY
+        )
+        settings = Settings(
+            slm_base_url=cfg.judge_base_url,
+            llm_request_timeout_s=cfg.judge_timeout_s,
+        )
+        tracker = TelemetryTracker(
+            sink=cfg.out.parent / "telemetry" / "judge_calls.jsonl",
+            run_id=cfg.run_id,
+            phase="sft_filter",
+        )
+        self._client = JudgeClient(spec=spec, settings=settings, tracker=tracker)
+        self._attempts = cfg.judge_retry_attempts
+
+    def _retrying(self) -> AsyncRetrying:
+        return AsyncRetrying(
+            retry=retry_if_exception(is_transient),
+            stop=stop_after_attempt(self._attempts),
+            wait=wait_exponential_jitter(initial=2.0, max=60.0),
+            reraise=True,
+        )
+
+    async def grade_rubrics(
+        self,
+        *,
+        prompt: str,
+        rubrics: Sequence[RubricItem],
+        response: str,
+        question_id: str,
+    ) -> float:
+        from mas_deepr.data.schema import (  # type: ignore[import-untyped, unused-ignore]
+            RubricCriterion,
+        )
+
+        criteria = [
+            RubricCriterion(criterion=r.criterion, weight=r.weight, axis="general")
+            for r in rubrics
+        ]
+        async for attempt in self._retrying():
+            with attempt:
+                score, _ = await self._client.grade_research_rubrics(
+                    prompt=prompt,
+                    rubrics=criteria,
+                    response=response,
+                    question_id=question_id,
+                )
+                return min(1.0, float(score))
+        raise RuntimeError("unreachable")  # pragma: no cover
+
+    async def grade_short(
+        self, *, question: str, gold: str, response: str, question_id: str
+    ) -> bool:
+        async for attempt in self._retrying():
+            with attempt:
+                return await self._client.grade_browsecomp(
+                    question=question,
+                    correct_answer=gold,
+                    response=response,
+                    question_id=question_id,
+                )
+        raise RuntimeError("unreachable")  # pragma: no cover
+
+
+# -- stats ------------------------------------------------------------------
+
+
+class SourceStats(BaseModel):
+    questions: int = 0
+    trajectories: int = 0
+    kept_questions: int = 0
+    kept_records: int = 0
+    mean_kept_score: float | None = None
+
+    @property
+    def question_yield(self) -> float:
+        return self.kept_questions / self.questions if self.questions else 0.0
+
+
+class FilterStats(BaseModel):
+    """Yield report -- counts and scores only."""
+
+    input_records: int = 0
+    input_trajectories: int = 0
+    input_questions: int = 0
+    kept_records: int = 0
+    kept_questions: int = 0
+    kept_direct: int = 0
+    question_yield: float = 0.0
+    by_source: dict[str, SourceStats] = Field(default_factory=dict)
+    source_yield: dict[str, float] = Field(default_factory=dict)
+    input_by_role: dict[str, int] = Field(default_factory=dict)
+    kept_by_role: dict[str, int] = Field(default_factory=dict)
+    kept_by_origin: dict[str, int] = Field(default_factory=dict)
+    score_methods: dict[str, int] = Field(default_factory=dict)
+    trajectory_rejects: dict[str, int] = Field(default_factory=dict)
+    record_rejects: dict[str, int] = Field(default_factory=dict)
+    balance_drops: dict[str, int] = Field(default_factory=dict)
+
+
+class FilterResult(BaseModel):
+    records: list[SFTRecord]
+    stats: FilterStats
+
+
+# -- pipeline (pure given a Judge) -----------------------------------------
+
+
+async def score_trajectory(
+    trajectory: Trajectory,
+    item: PromptItem,
+    *,
+    cfg: FilterConfig,
+    judge: Judge | None,
+) -> Scored | str:
+    """Score one structurally valid trajectory; a ``str`` is a reject reason."""
+    answer = final_answer_text(trajectory)
+    if item.answer is not None:
+        score = score_short_form(answer, item.answer, item.answer_aliases)
+        if (
+            score < cfg.short_f1_threshold
+            and cfg.short_judge_fallback
+            and judge is not None
+        ):
+            correct = await judge.grade_short(
+                question=item.prompt,
+                gold=item.answer,
+                response=answer,
+                question_id=item.question_id,
+            )
+            if correct:
+                return Scored(trajectory, 1.0, "judge_short")
+        return Scored(trajectory, score, "em_f1")
+    rubrics: Sequence[RubricItem]
+    if item.rubrics:
+        rubrics, method = item.rubrics, "rubrics"
+    elif cfg.ungraded_policy == "keep":
+        return Scored(trajectory, 1.0, "ungraded")
+    elif cfg.ungraded_policy == "drop":
+        return "ungraded"
+    else:
+        rubrics, method = cfg.default_rubrics, "default_rubrics"
+    if judge is None:
+        return "no_judge"
+    score = await judge.grade_rubrics(
+        prompt=item.prompt,
+        rubrics=rubrics,
+        response=answer,
+        question_id=item.question_id,
+    )
+    return Scored(trajectory, score, method)
+
+
+def _threshold(item: PromptItem, cfg: FilterConfig) -> float:
+    return (
+        cfg.short_f1_threshold if item.answer is not None else cfg.long_score_threshold
+    )
+
+
+async def filter_records(
+    records: Sequence[SFTRecord],
+    items: Mapping[str, PromptItem],
+    *,
+    cfg: FilterConfig,
+    judge: Judge | None = None,
+    count_tokens: Callable[[SFTRecord], int] | None = None,
+) -> FilterResult:
+    """Run the whole Phase-4 policy on in-memory records."""
+    stats = FilterStats(input_records=len(records))
+    stats.input_by_role = dict(Counter(r.role for r in records))
+    traj_rejects: Counter[str] = Counter()
+    rec_rejects: Counter[str] = Counter()
+
+    regen = [r for r in records if r.origin == "regen"]
+    rewrites = [r for r in records if r.origin == "rewrite"]
+    trajectories = group_trajectories(regen)
+    stats.input_trajectories = len(trajectories)
+    by_question: defaultdict[str, list[Trajectory]] = defaultdict(list)
+    for trajectory in trajectories:
+        by_question[trajectory.question_id].append(trajectory)
+    stats.input_questions = len(by_question)
+    for question_id, group in by_question.items():
+        source = stats.by_source.setdefault(group[0].source, SourceStats())
+        source.questions += 1
+        source.trajectories += len(group)
+        if question_id not in items:
+            traj_rejects["no_prompt_item"] += len(group)
+
+    # 1+2: structural checks, then scoring (judge calls bounded by a semaphore)
+    semaphore = asyncio.Semaphore(cfg.judge_concurrency)
+
+    async def _score(trajectory: Trajectory) -> Scored | str:
+        reason = trajectory_reject_reason(
+            trajectory, require_numbered_plan=cfg.require_numbered_plan
+        )
+        if reason is not None:
+            return reason
+        async with semaphore:
+            try:
+                return await score_trajectory(
+                    trajectory, items[trajectory.question_id], cfg=cfg, judge=judge
+                )
+            except Exception as exc:
+                logger.warning(
+                    "grading failed trajectory=%s error=%s",
+                    trajectory.key,
+                    type(exc).__name__,
+                )
+                return "grading_error"
+
+    gradable = [t for t in trajectories if t.question_id in items]
+    outcomes = await asyncio.gather(*(_score(t) for t in gradable))
+    scored: defaultdict[str, list[Scored]] = defaultdict(list)
+    for outcome in outcomes:
+        if isinstance(outcome, str):
+            traj_rejects[outcome] += 1
+        else:
+            scored[outcome.trajectory.question_id].append(outcome)
+
+    # 3: best trajectory per question
+    kept: list[SFTRecord] = []
+    kept_scores: defaultdict[str, list[float]] = defaultdict(list)
+    methods: Counter[str] = Counter()
+    for question_id, candidates in scored.items():
+        best = select_best(candidates, threshold=_threshold(items[question_id], cfg))
+        traj_rejects["below_threshold"] += sum(
+            1 for c in candidates if c.score < _threshold(items[question_id], cfg)
+        )
+        if best is None:
+            continue
+        traj_rejects["not_best"] += sum(
+            1
+            for c in candidates
+            if c is not best and c.score >= _threshold(items[question_id], cfg)
+        )
+        methods[best.method] += 1
+        # 4: record-level rules on the winner
+        direct = is_direct(best.trajectory)
+        survivors: list[SFTRecord] = []
+        for record in best.trajectory.records:
+            record = _with_tokens(record, count_tokens).model_copy(
+                update={"score": best.score}
+            )
+            reasons = record_reject_reasons(
+                record, direct=direct, max_tokens=cfg.max_tokens
+            )
+            if reasons:
+                rec_rejects.update(reasons)
+            else:
+                survivors.append(record)
+        if survivors:
+            kept.extend(survivors)
+            kept_scores[best.trajectory.source].append(best.score)
+
+    # Rewrites carry no trajectory to grade: record rules only.
+    for record in rewrites:
+        record = _with_tokens(record, count_tokens)
+        reasons = record_reject_reasons(record, max_tokens=cfg.max_tokens)
+        if reasons:
+            rec_rejects.update(f"rewrite:{r}" for r in reasons)
+        else:
+            kept.append(record)
+
+    # 5: balancing
+    balance: dict[str, int] = {}
+    kept, n = cap_direct(kept, fraction=cfg.direct_fraction, seed=cfg.seed)
+    if n:
+        balance["manager_direct"] = n
+    kept, n = cap_rewrites(
+        kept, fraction=cfg.max_rewrite_browser_fraction, seed=cfg.seed
+    )
+    if n:
+        balance["browser_rewrite"] = n
+    kept, role_drops = balance_roles(
+        kept, max_fraction=cfg.max_role_fraction, seed=cfg.seed
+    )
+    balance.update({f"role:{role}": n for role, n in role_drops.items()})
+
+    # stats
+    stats.kept_records = len(kept)
+    kept_regen = [r for r in kept if r.origin == "regen"]
+    stats.kept_questions = len({r.question_id for r in kept_regen})
+    stats.kept_direct = sum(1 for r in kept if is_direct_record(r))
+    stats.question_yield = (
+        stats.kept_questions / stats.input_questions if stats.input_questions else 0.0
+    )
+    stats.kept_by_role = dict(Counter(r.role for r in kept))
+    stats.kept_by_origin = dict(Counter(r.origin for r in kept))
+    for source_name, source in stats.by_source.items():
+        mine = [r for r in kept_regen if r.source == source_name]
+        source.kept_questions = len({r.question_id for r in mine})
+        source.kept_records = len(mine)
+        values = kept_scores.get(source_name, [])
+        source.mean_kept_score = round(sum(values) / len(values), 4) if values else None
+        stats.source_yield[source_name] = round(source.question_yield, 4)
+    stats.score_methods = dict(methods)
+    stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
+    stats.record_rejects = dict(rec_rejects)
+    stats.balance_drops = balance
+    return FilterResult(records=kept, stats=stats)
+
+
+def _with_tokens(
+    record: SFTRecord, count_tokens: Callable[[SFTRecord], int] | None
+) -> SFTRecord:
+    if record.n_tokens is not None or count_tokens is None:
+        return record
+    return record.model_copy(update={"n_tokens": count_tokens(record)})
+
+
+# -- I/O ----------------------------------------------------------------------
+
+
+def expand_record_paths(paths: Sequence[Path]) -> list[Path]:
+    """Files as given; directories expand to their ``records-*.jsonl`` shards."""
+    files: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            files.extend(sorted(path.glob("records-*.jsonl")))
+        else:
+            files.append(path)
+    return files
+
+
+def read_records(paths: Sequence[Path]) -> list[SFTRecord]:
+    """Load records, last one wins on a duplicate ``record_id``."""
+    records: dict[str, SFTRecord] = {}
+    for path in expand_record_paths(paths):
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    record = SFTRecord.model_validate_json(line)
+                    records[record.record_id] = record
+    return list(records.values())
+
+
+def read_prompt_map(path: Path) -> dict[str, PromptItem]:
+    items: dict[str, PromptItem] = {}
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                item = PromptItem.model_validate_json(line)
+                items.setdefault(item.question_id, item)
+    return items
+
+
+def hf_token_counter(tokenizer_name: str) -> Callable[[SFTRecord], int]:
+    """Count tokens with the policy tokenizer's chat template (tools included)."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+
+    def _count(record: SFTRecord) -> int:
+        ids = tokenizer.apply_chat_template(
+            [m.model_dump(exclude_none=True) for m in record.messages],
+            tools=[t.model_dump() for t in record.tools] or None,
+            tokenize=True,
+            return_dict=False,  # transformers 5 returns a 2-key BatchEncoding
+        )
+        return len(ids)
+
+    return _count
+
+
+def load_config(path: Path | None, overrides: Sequence[str] = ()) -> FilterConfig:
+    data: dict[str, object] = {}
+    if path is not None:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{path}: config must be a YAML mapping")
+        data = {str(k): v for k, v in loaded.items()}
+    for override in overrides:
+        key, sep, raw = override.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"override {override!r} is not key=value")
+        data[key.strip().replace("-", "_")] = yaml.safe_load(raw)
+    return FilterConfig.model_validate(data)
+
+
+def needs_judge(items: Iterable[PromptItem], cfg: FilterConfig) -> bool:
+    for item in items:
+        if item.answer is not None:
+            if cfg.short_judge_fallback:
+                return True
+        elif item.rubrics or cfg.ungraded_policy == "default_rubrics":
+            return True
+    return False
+
+
+async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterStats:
+    """Load, filter, and write kept records + the stats JSON (atomically)."""
+    records = read_records(cfg.records)
+    items = read_prompt_map(cfg.prompts)
+    used = {r.question_id for r in records}
+    if judge is None and needs_judge((items[q] for q in used if q in items), cfg):
+        judge = MasDeeprJudge(cfg)
+    counter = hf_token_counter(cfg.tokenizer) if cfg.tokenizer else None
+    logger.info("filtering %d records, %d prompt items", len(records), len(items))
+    result = await filter_records(
+        records, items, cfg=cfg, judge=judge, count_tokens=counter
+    )
+    cfg.out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        cfg.out, "".join(r.model_dump_json() + "\n" for r in result.records)
+    )
+    atomic_write_text(
+        cfg.stats_path(), json.dumps(result.stats.model_dump(), indent=2) + "\n"
+    )
+    return result.stats
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--config", type=Path, help="YAML FilterConfig")
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="override a config field (YAML value); repeatable",
+    )
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=args.log_level.upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    cfg = load_config(args.config, args.overrides)
+    stats = asyncio.run(run_filter(cfg))
+    logger.info("filter done %s", stats.model_dump_json())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

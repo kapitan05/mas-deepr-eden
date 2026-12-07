@@ -1,0 +1,39 @@
+\documentclass[8.5pt]{extarticle}
+\usepackage[a4paper,margin=1.3cm]{geometry}
+\usepackage[T1]{fontenc}\usepackage{lmodern}\usepackage{enumitem,booktabs,tabularx,xcolor}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=1em}\pagestyle{empty}\setlength{\parindent}{0pt}\setlength{\parskip}{1.5pt}
+\renewcommand\section[1]{\par\vspace{3pt}{\bfseries\color{blue!40!black}#1}\par\vspace{-5pt}\rule{\linewidth}{0.4pt}\vspace{0pt}\par}
+\newcommand{\ok}{\textcolor{green!45!black}{\textbf{done}}}
+\newcommand{\wip}{\textcolor{orange!80!black}{\textbf{running}}}
+\newcommand{\todo}{\textcolor{gray}{planned}}
+\begin{document}
+{\large\bfseries Post-training a small deep-research agent: SFT $\to$ async GRPO on \texttt{mas-deepr}}\\
+{\footnotesize Technical report, 1 page \;|\; M.~Razantsau \;|\; recipe: DR~Tulu \;|\; compute: WUT Eden, 2 nodes $\times$ 2 RTX PRO 6000 Blackwell (96\,GB)}
+
+\section{Goal and system}
+Train an open \textbf{Qwen3-4B-Instruct-2507} (stretch: 8B) to run multi-step research (search $\to$ read $\to$ cited answer) in our environment \texttt{mas-deepr}: \textbf{Manager $\to$ Browser ($\le$4) $\to$ Synthesizer}, one shared policy for all three roles, native OpenAI tool calls, MCP tools (web search, Wikipedia, Semantic Scholar, PubMed, Chromium \texttt{fetch\_page}). Pipeline: \textbf{(1)} distil a strong teacher into SFT data from the live pipeline, \textbf{(2)} full-FT SFT, \textbf{(3)} GRPO with verifiable + rubric rewards, \textbf{(4)} compare base / SFT / GRPO on held-out research QA.
+
+\section{Done}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\textbf{Data pipeline} & Wire-level recorder (httpx hook on the model client) stores exact requests/responses per role; special-token sanitizer (\texttt{<|..|>} broke the teacher's Harmony renderer and would corrupt Qwen text); resumable sharded generator with concurrency control; filter (exact-match/F1 or rubric score, best-of-$n$ per question, role balancing, length cap 24k); LLaMA-Factory export with tool-output masking; DR~Tulu prompt pool (8k) with decontamination; LLM-rewrite of DR~Tulu traces as Browser augmentation. 91 unit tests, ruff + mypy clean.\\
+\textbf{Blackwell stack} & sm\_120 needs a new stack: vLLM 0.34 + torch 2.14 (cu130); gpt-oss-120b (teacher, 1 GPU/replica, MXFP4) works with \texttt{TRITON\_ATTN}; LLaMA-Factory ZeRO-3 SFT; TRL 1.18 GRPO with external vLLM server and NCCL weight sync (\textbf{one node}, 3 real steps); Chromium in user space on compute nodes.\\
+\textbf{Memory probe} & Full FT, ZeRO-3, 2 GPUs, 8k--24k tokens, peak/GPU: \textbf{4B 46\,GB, 8B 75--80\,GB}; LoRA 4B 17--25, 8B 31--42\,GB $\Rightarrow$ 8B SFT fits; 8B GRPO (ref model + logprobs) is tight, 4B is the safe target.\\
+\textbf{Generation smokes} & 20 prompts $\times$2 samples, 5 runs. Yield 18--50\% of questions kept; failures traced to: special tokens (fixed), Semantic Scholar rate limit (key added, $\sim$1\,req/s), $>$32k context (dropped by design).\\
+\textbf{Cluster facts} & Compute nodes lack \texttt{srun}/\texttt{sbatch}/inter-node SSH; 100\,Gb/s NIC between stud-2/3; IPv6 absent (breaks TCPStore by IP). $\Rightarrow$ multi-node = two independent jobs + Lustre rendezvous.\\
+\end{tabularx}
+
+\section{In progress / plan}
+\begin{tabularx}{\linewidth}{@{}l X l@{}}\toprule
+\textbf{Step} & \textbf{Content and exit criterion} & \textbf{State}\\\midrule
+Full generation & gpt-oss-120b teacher $\times$2 GPUs, 8k prompts $\times$2, $\sim$1 day, resumable; target $\ge$1.5k kept questions & \wip\\
+SFT 4B (then 8B) & full FT, ZeRO-3, lr 1e-5, 3 ep, cutoff 24k, bs 1$\times$16, \texttt{qwen3\_nothink}; model-only checkpoints (200\,GB quota) & \todo\\
+Eval harness & base vs.\ SFT on held-out research QA; report accuracy, tool-call validity, length & \todo\\
+Async GRPO infra & node A (2 GPUs): policy vLLM rollouts; node B (2 GPUs): learner; trajectories A$\to$B, weights B$\to$A every $N$ steps via NCCL, \emph{fallback:} model-only checkpoints on Lustre. Measure rollout tok/s, sync time, step time (stub judge with API-like latency) & \todo\newline{\scriptsize NCCL untested}\\
+GRPO run & start from SFT; reward = verifiable (EM/F1) first, rubric judge (Gemini Flash API) second; 3 roles per rollout; short run, reward curve $>$ SFT & \todo\\
+Write-up & base / SFT / GRPO, ablations (4B vs 8B, LoRA vs full), limits & \todo\\\bottomrule
+\end{tabularx}
+
+\section{Open risks}
+Cross-node weight sync unverified (two-node co-scheduling on a shared queue is unreliable) $\to$ Lustre fallback; 8B GRPO memory $\to$ 4B/LoRA; data yield $\to$ more prompts, lower concurrency; GRPO stability $\to$ SFT init, verifiable rewards first; judge cost $\to$ Flash-class model, capped calls per step.
+\end{document}
