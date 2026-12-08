@@ -211,7 +211,22 @@ aside.notes{display:none}
 <aside class="notes">Oleksii. Wczesny dowód koncepcji: Qwen3-14B z LoRA, GRPO przez ART, w naszym systemie. ResearchQA z 24 do 69, HealthBench z 20 do 47, FRAMES z 14 do 18. Wniosek: trening wewnątrz systemu działa, najwięcej zyskują długie odpowiedzi. Teraz: model 4B i pełny przepis SFT plus GRPO.</aside>
 </section>
 
-<!-- 7 SFT -->
+<!-- 7 IMPLEMENTATION -->
+<section class="slide" style="gap:34px">
+<p class="sec">Implementation <span class="who">Oleksii</span></p>
+<h2>Five additions to the mas-deepr pipeline</h2>
+<div class="grid3" style="flex:1;grid-template-rows:1fr 1fr;gap:28px">
+ <div class="box r"><h3>Memory folding <span class="tag t-sec">system</span></h3><p>Browser <i>k</i> starts with the notes of Browsers 1…<i>k</i>−1, so later sub-questions build on earlier findings instead of searching again.</p></div>
+ <div class="box r" style="--i:1"><h3>Reward shaping <span class="tag t-sec">reward</span></h3><p>Small penalties on top of the task reward: for every role turn beyond 3, and for claims the judge cannot find in the Browsers’ notes.</p></div>
+ <div class="box r" style="--i:2"><h3>NGU: Never Give Up <span class="tag t-sec">training</span></h3><p>If no run in a group succeeds, the question gets up to 2 extra rounds of runs, so hard questions still give a learning signal.</p></div>
+ <div class="box r" style="--i:3"><h3>Evolving rubrics <span class="tag t-sec">reward</span></h3><p>For long answers, the judge compares the runs of a group and writes up to 5 new rubric criteria, so the reward follows new failure modes.</p></div>
+ <div class="box r" style="--i:4"><h3>DSPy optimization <span class="tag t-sec">prompts</span></h3><p>MIPROv2 searches the instructions and few-shot examples of each role’s system prompt against a validation score; the weights stay unchanged.</p></div>
+ <div class="r" style="--i:5;display:flex;flex-direction:column;justify-content:center"><p class="ev"><b>Decision: each part is a separate switch.</b> Experiment arms turn them on one by one, so the effect of each can be measured.</p></div>
+</div>
+<aside class="notes">Oleksii. Pięć elementów dodanych do mas-deepr. Składanie pamięci: Browser k dostaje notatki poprzednich, więc nie szuka drugi raz tego samego. Kształtowanie nagrody: małe kary za każdą turę ponad trzy i za twierdzenia, których sędzia nie znajduje w notatkach Browserów. NGU, Never Give Up: gdy żaden przebieg w grupie się nie udał, pytanie dostaje do dwóch dodatkowych rund, żeby trudne pytania też dawały sygnał. Ewoluujące rubryki, jak w DR Tulu: sędzia porównuje przebiegi z grupy i dopisuje do pięciu nowych kryteriów. DSPy: MIPROv2 szuka instrukcji i przykładów dla promptu każdej roli, bez zmiany wag. Każdy element to osobny przełącznik, więc w eksperymentach włączamy je po kolei.</aside>
+</section>
+
+<!-- 8 SFT -->
 <section class="slide" style="gap:34px">
 <p class="sec">Training 1/2: SFT</p>
 <h2>A strong teacher runs our own system; the 4B student imitates the clean runs</h2>
@@ -252,7 +267,7 @@ aside.notes{display:none}
 <aside class="notes">Etap 1, destylacja. Nauczyciel gpt-oss-120b uruchamia nasz system na pytaniach z DR Tulu, MuSiQue, 2Wiki, BioASQ. Strata tylko na tokenach modelu, wyniki narzędzi maskowane. Zostawiamy czyste przebiegi: krótkie wg reguły DR Tulu, długie z odpowiedzią i cytatami, lepszy z dwóch. Najpierw SFT, bo RL wzmacnia tylko to, co model już czasem robi (tak samo DR Tulu i DeepSeek-R1). Gotowe ślady DR Tulu odpadają: inne narzędzia i format, czyli niezgodność treningu i testu.</aside>
 </section>
 
-<!-- 8 GRPO -->
+<!-- 9 GRPO -->
 <section class="slide" style="gap:34px">
 <p class="sec">Training 2/2: GRPO</p>
 <h2>GRPO: run each question several times, reinforce the runs that beat their group</h2>
@@ -286,7 +301,7 @@ aside.notes{display:none}
 <aside class="notes">Etap 2. Jedno pytanie, cały system uruchomiony 6 razy. Nagroda 1 za poprawną odpowiedź, 0 za błędną. Przewaga: nagroda minus średnia grupy, przez odchylenie; poprawne dostają +0,91, błędne −0,91. Aktualizacja jest przycinana, a KL trzyma model blisko startu. Równe nagrody: brak sygnału, grupa pomijana. Dlaczego nie PPO: PPO potrzebuje modelu krytyka. Bez niego 4B to ok. 46 GB na kartę, 8B 75–80 GB z 96, z krytykiem by się nie zmieściło.</aside>
 </section>
 
-<!-- 9 ASYNC ARCH -->
+<!-- 10 ASYNC ARCH -->
 <section class="slide" style="gap:30px">
 <p class="sec">Engineering <span class="who">Maksim</span></p>
 <h2>Rollouts are slow and tool-bound, so generation and learning run on separate nodes</h2>
@@ -316,7 +331,7 @@ aside.notes{display:none}
 <aside class="notes">Jeden przebieg to do kilkunastu wywołań narzędzi z czekaniem na sieć, więc rozdzielamy generowanie i uczenie. Węzeł A: vLLM z aktualnymi wagami i nasz system na wielu pytaniach naraz; mostek tokenów zapisuje każde zapytanie: tokeny, log-prawdopodobieństwa, rolę, nagrodę. Węzeł B uczy i odsyła wagi przez NCCL, odrzuca zbyt stare przebiegi. Narzędzia: open-instruct od Ai2, na nim trenowano Tülu 3 i DR Tulu, ma asynchroniczne GRPO z vLLM i narzędziami. LLaMA-Factory do SFT: gotowy szablon Qwen3, maskowanie, DeepSpeed ZeRO-3, konfiguracja w YAML. Jedna sekwencja na zapytanie, bo każda rola widzi inny prompt i uczymy się dokładnie na tym, co model widział. Działa już przebieg dwuwęzłowy z synchronizacją wag na Eden.</aside>
 </section>
 
-<!-- 10 PROOFS -->
+<!-- 11 PROOFS -->
 <section class="slide" style="gap:36px">
 <p class="sec">Evidence <span class="who">Maksim</span></p>
 <h2>Every stage measured before scaling</h2>
@@ -331,7 +346,7 @@ aside.notes{display:none}
 <aside class="notes">Zanim skalujemy, mierzymy każdy etap. Nauczyciel w 31% wywołań Browsera używał narzędzi, których nie dostał. 402 takie wywołania, teraz zero. Rekordy Browsera do treningu: 6 z 57, teraz wszystkie. Wyszukiwanie artykułów: ok. 70% błędów przez limity Semantic Scholar, z OpenAlex zero na 20 zapytaniach. W GRPO 164 tokeny wysyłane drugi raz, teraz zero. Filtr długości nigdy nie działał, naprawiony i przetestowany.</aside>
 </section>
 
-<!-- 11 PROBLEMS -->
+<!-- 12 PROBLEMS -->
 <section class="slide">
 <p class="sec">Anticipated problems</p>
 <h2>What can go wrong, and what we do about it</h2>
@@ -345,23 +360,23 @@ aside.notes{display:none}
 <aside class="notes">Przewidywane problemy. Model 4B może nie dostawać sygnału, gdy cała grupa jest zła: start od SFT i mieszanka trudności. Sędzia LLM może być stronniczy: inny model niż nauczyciel, ten sam dla wszystkich, a na krótkich odpowiedziach sprawdzamy zgodność z dokładnym dopasowaniem. Limity darmowych API: zapasowy dostawca i cache. Dwie karty i zadania do doby: model 4B i wznawianie.</aside>
 </section>
 
-<!-- 12 TEAM -->
+<!-- 13 TEAM -->
 <section class="slide">
 <p class="sec">Team</p>
 <h2>Who does what</h2>
 <div class="grid2 r" style="flex:1">
  <div class="box" style="border-top:8px solid var(--blue)"><h3>Maksim Razantsau</h3><ul class="l"><li>multi-agent system mas-deepr: roles, tools, memory</li><li>SFT data generation and filtering</li><li>GRPO training, two-node setup on Eden</li><li>observability: traces, metrics</li></ul></div>
- <div class="box" style="border-top:8px solid var(--orange)"><h3>Oleksii Vinichenko</h3><ul class="l"><li>proof of concept: 14B with LoRA + GRPO</li><li>experiments in mas-deepr</li><li>system-prompt optimization runs with DSPy</li><li>hypotheses about the number of turns</li><li>reward shaping</li></ul></div>
+ <div class="box" style="border-top:8px solid var(--orange)"><h3>Oleksii Vinichenko</h3><ul class="l"><li>proof of concept: 14B with LoRA + GRPO</li><li>memory folding, reward shaping, NGU strategy, evolving rubrics, DSPy prompt optimization</li><li>mas-deepr experiments, rounds 1 and 2</li><li>chat bot application</li></ul></div>
 </div>
 <p class="mut r" style="--i:1">Contributions documented on the faculty authorship form.</p>
-<aside class="notes">Maksim: system mas-deepr, dane SFT, trening GRPO na dwóch węzłach, obserwowalność. Oleksii: dowód koncepcji z LoRA, eksperymenty w mas-deepr, optymalizacja promptów DSPy, hipotezy o liczbie tur, kształtowanie nagrody. Wkład opisany w formularzu autorstwa.</aside>
+<aside class="notes">Maksim: system mas-deepr, dane SFT, trening GRPO na dwóch węzłach, obserwowalność. Oleksii: dowód koncepcji z LoRA, implementacja składania pamięci, kształtowania nagrody, strategii NGU, ewoluujących rubryk i optymalizacji promptów DSPy, dwie rundy eksperymentów w mas-deepr, aplikacja czatbota. Wkład opisany w formularzu autorstwa.</aside>
 </section>
 
-<!-- 13 PLAN -->
+<!-- 14 PLAN -->
 <section class="slide" style="gap:30px">
 <p class="sec">Plan</p>
 <h2>Done and next</h2>
-<svg class="r" width="1664" height="500" viewBox="0 0 1664 500" role="img" aria-label="Two timelines: Maksim and Oleksii, done and planned stages">
+<svg class="r" width="1664" height="520" viewBox="0 0 1664 520" role="img" aria-label="Two timelines: Maksim and Oleksii, done and planned stages">
  <text x="0" y="34" font-size="28" font-weight="600" fill="#1E4BD8">Maksim</text>
  <line x1="140" y1="90" x2="1520" y2="90" stroke="#C9D1E4" stroke-width="4"/>
  <line x1="140" y1="90" x2="485" y2="90" stroke="#1E4BD8" stroke-width="8"/>
@@ -375,33 +390,35 @@ aside.notes{display:none}
  <g fill="#4A5568" font-size="21" text-anchor="middle"><text x="140" y="174">done</text><text x="485" y="174">[date]</text><text x="830" y="174">[date]</text><text x="1175" y="174">[date]</text><text x="1520" y="174">[deadline]</text></g>
  <text x="0" y="274" font-size="28" font-weight="600" fill="#C2560C">Oleksii</text>
  <line x1="140" y1="330" x2="1520" y2="330" stroke="#C9D1E4" stroke-width="4"/>
- <line x1="140" y1="330" x2="416" y2="330" stroke="#C2560C" stroke-width="8"/>
+ <line x1="140" y1="330" x2="692" y2="330" stroke="#C2560C" stroke-width="8"/>
  <g fill="#14213D" font-size="23" font-weight="600" text-anchor="middle">
   <circle cx="140" cy="330" r="14" fill="#C2560C"/><text x="140" y="380">14B LoRA</text><text x="140" y="408">proof of concept</text>
-  <circle cx="416" cy="330" r="14" fill="#C2560C"/><text x="416" y="380">mas-deepr</text><text x="416" y="408">experiments</text>
-  <circle cx="692" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="692" y="380">DSPy prompt</text><text x="692" y="408">optimization</text>
-  <circle cx="968" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="968" y="380">Turn-count</text><text x="968" y="408">hypotheses</text>
-  <circle cx="1244" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="1244" y="380">Reward</text><text x="1244" y="408">shaping</text>
+  <circle cx="416" cy="330" r="14" fill="#C2560C"/><text x="416" y="380">Implementation</text>
+  <circle cx="692" cy="330" r="14" fill="#C2560C"/><text x="692" y="380">mas-deepr</text><text x="692" y="408">experiments round 1</text>
+  <circle cx="968" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="968" y="380">mas-deepr</text><text x="968" y="408">experiments round 2</text>
+  <circle cx="1244" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="1244" y="380">Chat bot</text><text x="1244" y="408">application</text>
   <circle cx="1520" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="1520" y="380">Thesis text</text>
  </g>
- <g fill="#4A5568" font-size="21" text-anchor="middle"><text x="140" y="442">done</text><text x="416" y="442">done</text><text x="692" y="442">[date]</text><text x="968" y="442">[date]</text><text x="1244" y="442">[date]</text><text x="1520" y="442">[deadline]</text></g>
+ <g fill="#14213D" font-size="20" text-anchor="middle"><text x="416" y="408">memory folding,</text><text x="416" y="432">reward shaping, NGU,</text><text x="416" y="456">evolving rubrics, DSPy</text></g>
+ <g fill="#4A5568" font-size="21" text-anchor="middle"><text x="140" y="494">done</text><text x="416" y="494">done</text><text x="692" y="494">done</text><text x="968" y="494">[date]</text><text x="1244" y="494">[date]</text><text x="1520" y="494">[deadline]</text></g>
 </svg>
 <p class="mut r" style="--i:1"><b style="color:var(--ink)">Future work:</b> 8B with LoRA, local Wikipedia index for repeatable runs, parallel Browsers with shared memory.</p>
-<aside class="notes">Maksim: potok zweryfikowany; dalej pełne generowanie danych, SFT 4B, GRPO, tekst pracy. Oleksii: dowód koncepcji 14B z LoRA i eksperymenty w mas-deepr gotowe; dalej optymalizacja promptów DSPy, hipotezy o liczbie tur, kształtowanie nagrody. Przyszłość: 8B z LoRA, lokalny indeks Wikipedii, równoległe Browsery.</aside>
+<aside class="notes">Maksim: potok zweryfikowany; dalej pełne generowanie danych, SFT 4B, GRPO, tekst pracy. Oleksii: dowód koncepcji 14B z LoRA, implementacja składania pamięci, kształtowania nagrody, strategii NGU, ewoluujących rubryk i optymalizacji promptów DSPy oraz pierwsza runda eksperymentów w mas-deepr gotowe; dalej druga runda eksperymentów, aplikacja czatbota i tekst pracy. Przyszłość: 8B z LoRA, lokalny indeks Wikipedii, równoległe Browsery.</aside>
 </section>
 
-<!-- 14 QUESTIONS -->
+<!-- 15 QUESTIONS -->
 <section class="slide dark" style="justify-content:center">
 <h1 class="r">Questions</h1>
 <p class="r" style="--i:1;font-size:32px;color:var(--dsoft)">Maksim Razantsau, Oleksii Vinichenko</p>
 <aside class="notes">Dziękujemy, chętnie odpowiemy na pytania.</aside>
 </section>
 
-<!-- 15 REFERENCES -->
+<!-- 16 REFERENCES -->
 <section class="slide" style="gap:26px">
 <p class="sec">References</p>
 <ol class="l" style="columns:2;column-gap:64px;display:block">
 <li style="font-size:21px;margin-bottom:9px">R. Shao, A. Asai et al. DR Tulu: Reinforcement learning with evolving rubrics for deep research. ICML, 2026.</li>
+<li style="font-size:21px;margin-bottom:9px">M. Noukhovitch, H. Ivison, N. Lambert, A. Courville. Learning to solve hard problems in RL for LLMs by never giving up. arXiv:2609.13443, 2026.</li>
 <li style="font-size:21px;margin-bottom:9px">Z. Shao et al. DeepSeekMath: Pushing the limits of mathematical reasoning in open language models. arXiv:2402.03300, 2024.</li>
 <li style="font-size:21px;margin-bottom:9px">DeepSeek-AI. DeepSeek-R1 incentivizes reasoning in LLMs through reinforcement learning. Nature 645, 2025.</li>
 <li style="font-size:21px;margin-bottom:9px">B. Jin et al. Search-R1: Training LLMs to reason and leverage search engines with reinforcement learning. COLM, 2025.</li>
