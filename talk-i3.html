@@ -5,7 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Small Models, Many Agents</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Public+Sans:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
 <style>
+.tex .katex-display{margin:0;text-align:left}
+.tex .katex-display>.katex{text-align:left}
+.sym{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:8px 18px;align-items:baseline;font-size:22px;color:var(--soft)}
+.sym .s{color:var(--ink);font-size:24px}
 :root{--ink:#14213D;--soft:#4A5568;--paper:#F7F8FB;--panel:#E8ECF6;--rule:#C9D1E4;--dark:#0F1830;--dsoft:#BFC9E0;--blue:#1E4BD8;--blue2:#D7E1FF;--orange:#C2560C;--orange2:#FCE6D4;--grey:#AEB8CF}
 *{box-sizing:border-box;margin:0}
 html,body{height:100%;background:#0b1022;overflow:hidden}
@@ -147,10 +153,7 @@ aside.notes{display:none}
 <div class="grid3">
  <div class="box r" style="--i:1"><h3>Browser loop (ReAct)</h3><p><b>think → call a tool → read the result</b>, repeated until the call budget is used; then it answers.</p></div>
  <div class="box r" style="--i:2"><h3>Folding memory</h3><p>Browser <i>k</i> starts with the notes of Browsers 1…<i>k</i>−1.</p></div>
- <div class="r" style="--i:3;display:flex;flex-direction:column;gap:18px;justify-content:center">
-  <p class="ev"><b>Why multi-agent:</b> MATPO trained planner and worker roles in one LLM with RL: +18% relative over a single agent (FRAMES, GAIA, WebWalkerQA).</p>
-  <p class="ev">Anthropic: lead agent + subagents beat a single agent by 90% on their internal eval.</p>
- </div>
+ <div class="box r" style="--i:3;background:var(--orange2)"><h3>Decisions we made</h3><ul class="l" style="color:#4A1F03"><li>multi-agent, not a single agent</li><li>one shared model for all roles</li><li>folding memory between Browsers</li><li>free tools only, over MCP</li></ul></div>
 </div>
 <aside class="notes">Trzy role, jeden model. Menedżer dzieli pytanie, do czterech Browserów szuka, Syntezator pisze odpowiedź z cytatami. Narzędzia przez MCP, darmowe. Browser: myśl, wywołaj narzędzie, przeczytaj wynik, aż skończy się budżet. Folding: kolejny Browser dostaje notatki poprzednich. Dlaczego wiele agentów: MATPO, trening RL ról planisty i wykonawcy w jednym modelu, +18% względnie wobec jednego agenta; Anthropic +90% na wewnętrznym teście. Sami sprawdzimy to ablacją: ten sam model jako jeden agent vs nasz system.</aside>
 </section>
@@ -161,7 +164,7 @@ aside.notes{display:none}
 <h2>Related work: strengths and weaknesses</h2>
 <table class="r">
 <tr><th style="width:19%">Work</th><th style="width:27%">Setup</th><th style="width:27%">Strength</th><th style="width:27%">Weakness for our goal</th></tr>
-<tr><td><b>DR Tulu</b> 2025</td><td>one agent, 8B; SFT, then RL with evolving rubrics</td><td>open recipe for long cited answers</td><td>needs paid web search; one agent</td></tr>
+<tr><td><b>DR Tulu</b> 2026</td><td>one agent, 8B; SFT, then RL with evolving rubrics</td><td>open recipe for long cited answers</td><td>needs paid web search; one agent</td></tr>
 <tr><td><b>Search-R1</b> 2025</td><td>one agent, 3–7B; RL with a search tool</td><td>RL teaches when to search</td><td>short factual answers only</td></tr>
 <tr><td><b>ReAct</b> 2023</td><td>prompting: reason + act loop</td><td>simple, general tool loop</td><td>no training; weak with small models</td></tr>
 <tr><td><b>OpenScholar</b> 2024</td><td>8B, retrieval over a paper store</td><td>reliable scientific citations</td><td>fixed pipeline, no planning</td></tr>
@@ -173,7 +176,7 @@ aside.notes{display:none}
 
 <!-- 5 BENCHMARKS -->
 <section class="slide">
-<p class="sec">Evaluation <span class="who">Oleksii</span></p>
+<p class="sec">Evaluation</p>
 <h2>Two answer types, two grading rules</h2>
 <table class="r">
 <tr><th style="width:22%">Benchmark</th><th style="width:30%">Question type</th><th style="width:16%">Answer</th><th style="width:22%">Grading</th><th class="num" style="width:10%">Size</th></tr>
@@ -188,7 +191,7 @@ aside.notes{display:none}
 
 <!-- 6 PILOT -->
 <section class="slide">
-<p class="sec">Proof of concept <span class="who">Oleksii</span></p>
+<p class="sec">Proof of concept</p>
 <h2>Early proof of concept: 14B + LoRA + GRPO inside our pipeline</h2>
 <div class="grid2" style="grid-template-columns:1.35fr 1fr;flex:1">
  <div class="r" style="display:flex;flex-direction:column;gap:20px">
@@ -204,8 +207,8 @@ aside.notes{display:none}
   <div style="display:flex;gap:36px;font-size:22px;color:var(--soft)"><span><span style="display:inline-block;width:24px;height:16px;background:#AEB8CF;margin-right:8px"></span>base model</span><span><span style="display:inline-block;width:24px;height:16px;background:#1E4BD8;margin-right:8px"></span>best GRPO checkpoint</span></div>
  </div>
  <div class="r" style="--i:1;display:flex;flex-direction:column;gap:24px">
-  <div class="box"><h3>Setup</h3><p>Qwen3-14B with LoRA adapters, GRPO via OpenPipe ART, run inside mas-deepr. Samples: [n per benchmark].</p></div>
-  <div class="box"><h3>What it showed</h3><p>Training inside the multi-agent pipeline works. Long, rubric-graded answers gain most; short multi-hop facts gain least.</p></div>
+  <div class="box"><h3>Setup</h3><ul class="l"><li>Qwen3-14B + LoRA</li><li>GRPO, OpenPipe ART</li><li>inside mas-deepr</li></ul></div>
+  <div class="box"><h3>Result</h3><ul class="l"><li>training in the pipeline works</li><li>long answers gain most</li><li>FRAMES gains least</li></ul></div>
  </div>
 </div>
 <aside class="notes">Oleksii. Wczesny dowód koncepcji: Qwen3-14B z LoRA, GRPO przez ART, w naszym systemie. ResearchQA z 24 do 69, HealthBench z 20 do 47, FRAMES z 14 do 18. Wniosek: trening wewnątrz systemu działa, najwięcej zyskują długie odpowiedzi. Teraz: model 4B i pełny przepis SFT plus GRPO.</aside>
@@ -213,7 +216,7 @@ aside.notes{display:none}
 
 <!-- 7 IMPLEMENTATION -->
 <section class="slide" style="gap:34px">
-<p class="sec">Implementation <span class="who">Oleksii</span></p>
+<p class="sec">Implementation</p>
 <h2>Five additions to the mas-deepr pipeline</h2>
 <div class="grid3" style="flex:1;grid-template-rows:1fr 1fr;gap:28px">
  <div class="box r"><h3>Memory folding <span class="tag t-sec">system</span></h3><p>Browser <i>k</i> starts with the notes of Browsers 1…<i>k</i>−1, so later sub-questions build on earlier findings instead of searching again.</p></div>
@@ -231,7 +234,7 @@ aside.notes{display:none}
 <p class="sec">Training 1/2: SFT</p>
 <h2>A strong teacher runs our own system; the 4B student imitates the clean runs</h2>
 <div class="chips r">
- <span class="chip g">Questions: DR Tulu, MuSiQue, 2Wiki, BioASQ</span><span class="arr">→</span>
+ <span class="chip g" style="white-space:normal;line-height:1.3">Questions: DR Tulu, MuSiQue, 2Wiki, BioASQ<br>+ sub-question generation</span><span class="arr">→</span>
  <span class="chip o">teacher gpt-oss-120b in mas-deepr</span><span class="arr">→</span>
  <span class="chip">filter</span><span class="arr">→</span>
  <span class="chip">SFT: full fine-tune</span>
@@ -260,29 +263,37 @@ aside.notes{display:none}
   <p><b>All:</b> no invented tools, no tool errors.</p>
  </div>
 </div>
-<div class="grid2 r" style="--i:3">
- <p class="ev"><b>Decision: SFT first, then RL.</b> RL only reinforces what the model already does sometimes.</p>
- <p class="ev"><b>Decision: teacher runs our system.</b> DR Tulu traces use other tools and format.</p>
-</div>
+<p class="ev r" style="--i:3"><b>SFT first, then RL</b></p>
 <aside class="notes">Etap 1, destylacja. Nauczyciel gpt-oss-120b uruchamia nasz system na pytaniach z DR Tulu, MuSiQue, 2Wiki, BioASQ. Strata tylko na tokenach modelu, wyniki narzędzi maskowane. Zostawiamy czyste przebiegi: krótkie wg reguły DR Tulu, długie z odpowiedzią i cytatami, lepszy z dwóch. Najpierw SFT, bo RL wzmacnia tylko to, co model już czasem robi (tak samo DR Tulu i DeepSeek-R1). Gotowe ślady DR Tulu odpadają: inne narzędzia i format, czyli niezgodność treningu i testu.</aside>
 </section>
 
 <!-- 9 GRPO -->
-<section class="slide" style="gap:34px">
+<section class="slide" style="gap:24px">
 <p class="sec">Training 2/2: GRPO</p>
-<h2>GRPO: run each question several times, reinforce the runs that beat their group</h2>
-<div class="grid2" style="grid-template-columns:1fr 1fr;gap:64px;flex:1">
- <div class="r" style="display:flex;flex-direction:column;gap:20px">
-  <div class="box" style="background:#fff;border:2px solid var(--rule);gap:0;padding:12px 34px">
-   <div class="frow"><p class="mono" style="font-size:34px">A<sub>i</sub> = (r<sub>i</sub> − mean r) / std r</p><p class="cap" style="grid-column:1/-1">advantage: how much better run <i>i</i> is than its group</p></div>
-   <div class="frow"><p class="mono" style="font-size:25px">max E[min(ρ<sub>i</sub>A<sub>i</sub>, clip(ρ<sub>i</sub>, 1±ε)A<sub>i</sub>)] − β·KL</p><p class="cap" style="grid-column:1/-1">small, clipped step; KL keeps the model near its start</p></div>
-   <div class="frow"><p class="mono" style="font-size:25px">ρ<sub>i</sub> = π<sub>θ</sub>(run i) / π<sub>old</sub>(run i)</p><p class="cap" style="grid-column:1/-1">how much the new policy prefers this run</p></div>
+<h2>GRPO: reinforce the runs that beat their group</h2>
+<div class="box r" style="background:#fff;border:2px solid var(--rule);padding:18px 34px"><div class="tex" style="font-size:30px" data-tex="\max_{\theta}\;\mathbb{E}_{q\sim\mathcal{D},\;o_1,\dots,o_G\sim\pi_{\mathrm{old}}(\cdot\mid q)}\Bigg[\frac{1}{G}\sum_{i=1}^{G}\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}\min\Big(\rho_{i,t}(\theta)\,A_i,\;\mathrm{clip}\big(\rho_{i,t}(\theta),1-\varepsilon,1+\varepsilon\big)\,A_i\Big)\Bigg]-\beta\,\mathrm{KL}\big(\pi_\theta\,\|\,\pi_{\mathrm{ref}}\big)"></div></div>
+<div class="grid2" style="grid-template-columns:1.12fr .88fr;gap:48px;flex:1">
+ <div class="r" style="--i:1;display:flex;flex-direction:column;gap:18px">
+  <div style="display:flex;gap:56px">
+   <div class="tex" style="font-size:26px" data-tex="\rho_{i,t}(\theta)=\frac{\pi_\theta(o_{i,t}\mid q,o_{i,<t})}{\pi_{\mathrm{old}}(o_{i,t}\mid q,o_{i,<t})}"></div>
+   <div class="tex" style="font-size:26px" data-tex="A_i=\frac{r_i-\mathrm{mean}(r_{1..G})}{\mathrm{std}(r_{1..G})}"></div>
   </div>
-  <ul class="l" style="gap:10px"><li><b>Reward:</b> exact match (short), rubric judge (long)</li><li>All rewards equal → no signal, group skipped</li><li>Every role’s call in a run shares its advantage</li></ul>
+  <div class="sym">
+   <span class="s tex-i" data-tex="\theta"></span><span>model weights, maximized over</span>
+   <span class="s tex-i" data-tex="q,\ \mathcal{D}"></span><span>question, training set</span>
+   <span class="s tex-i" data-tex="o_i,\ G"></span><span>run <i>i</i> of a group of G runs</span>
+   <span class="s tex-i" data-tex="o_{i,t}"></span><span>token <i>t</i> of run <i>i</i></span>
+   <span class="s tex-i" data-tex="\pi_\theta,\ \pi_{\mathrm{old}}"></span><span>current / sampling policy</span>
+   <span class="s tex-i" data-tex="\pi_{\mathrm{ref}}"></span><span>frozen SFT model</span>
+   <span class="s tex-i" data-tex="r_i"></span><span>reward: exact match or rubric judge</span>
+   <span class="s tex-i" data-tex="A_i"></span><span>standardized advantage</span>
+   <span class="s tex-i" data-tex="\min"></span><span>per token, unclipped vs clipped</span>
+   <span class="s tex-i" data-tex="\varepsilon,\ \beta"></span><span>clip range, KL weight</span>
+  </div>
  </div>
- <div class="r" style="--i:1;display:flex;flex-direction:column;gap:14px">
-  <p class="mut" style="font-size:24px">Example: one short question, G = 6 runs, mean 0.5, std 0.55</p>
-  <svg width="760" height="400" viewBox="0 0 860 400" role="img" aria-label="Six runs; correct runs get advantage plus 0.91, wrong runs minus 0.91">
+ <div class="r" style="--i:2;display:flex;flex-direction:column;gap:10px">
+  <p class="mut" style="font-size:22px">Example: one short question, G = 6 runs, mean 0.5, std 0.55</p>
+  <svg width="700" height="326" viewBox="0 0 860 400" role="img" aria-label="Six runs; correct runs get advantage plus 0.91, wrong runs minus 0.91">
    <g font-size="22" fill="#4A5568"><text x="0" y="22">run</text><text x="120" y="22">answer</text><text x="430" y="22">reward</text><text x="560" y="22">advantage</text></g>
    <line x1="0" y1="36" x2="860" y2="36" stroke="#14213D" stroke-width="2"/>
    <g font-size="24">
@@ -297,13 +308,13 @@ aside.notes{display:none}
   </svg>
  </div>
 </div>
-<p class="ev r" style="--i:2"><b>Decision: GRPO, not PPO.</b> No critic model, so a 4B full fine-tune fits on 2 GPUs.</p>
-<aside class="notes">Etap 2. Jedno pytanie, cały system uruchomiony 6 razy. Nagroda 1 za poprawną odpowiedź, 0 za błędną. Przewaga: nagroda minus średnia grupy, przez odchylenie; poprawne dostają +0,91, błędne −0,91. Aktualizacja jest przycinana, a KL trzyma model blisko startu. Równe nagrody: brak sygnału, grupa pomijana. Dlaczego nie PPO: PPO potrzebuje modelu krytyka. Bez niego 4B to ok. 46 GB na kartę, 8B 75–80 GB z 96, z krytykiem by się nie zmieściło.</aside>
+<p class="ev r" style="--i:3"><b>GRPO, not PPO.</b> No critic model, so a 4B full fine-tune fits on 2 GPUs.</p>
+<aside class="notes">Etap 2. Maksymalizujemy po wagach θ. Dla pytania q generujemy G przebiegów starą polityką. Dla każdego tokenu liczymy stosunek ρ: nowe prawdopodobieństwo przez stare. Przewaga A to nagroda przebiegu standaryzowana w grupie; w przykładzie poprawne +0,91, błędne −0,91. Min wybiera dla każdego tokenu mniejszą z wartości: nieprzyciętą i przyciętą do 1±ε, więc krok jest mały. KL trzyma model blisko modelu SFT. Równe nagrody w grupie: brak sygnału, grupa pomijana. Wszystkie wywołania ról w przebiegu dzielą tę samą przewagę. Dlaczego nie PPO: PPO potrzebuje modelu krytyka. Bez niego 4B to ok. 46 GB na kartę, 8B 75–80 GB z 96, z krytykiem by się nie zmieściło.</aside>
 </section>
 
 <!-- 10 ASYNC ARCH -->
 <section class="slide" style="gap:30px">
-<p class="sec">Engineering <span class="who">Maksim</span></p>
+<p class="sec">Engineering</p>
 <h2>Rollouts are slow and tool-bound, so generation and learning run on separate nodes</h2>
 <svg class="r" width="1664" height="430" viewBox="0 0 1664 430" role="img" aria-label="Node A runs vLLM rollouts through mas-deepr and tools; node B trains the policy; trajectories flow to B, weights flow back to A">
  <defs><marker id="b2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1E4BD8"/></marker><marker id="o2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#C2560C"/></marker></defs>
@@ -325,42 +336,13 @@ aside.notes{display:none}
  <text x="736" y="372" font-size="22" fill="#1E4BD8" font-weight="600">weights via NCCL</text>
 </svg>
 <div class="grid2 r" style="--i:1">
- <p class="ev"><b>Decision: asynchronous, two nodes.</b> Tool waits would leave learner GPUs idle.</p>
- <p class="ev"><b>Decision: one sequence per LLM request.</b> Train on the exact tokens the model saw.</p>
+ <p class="ev"><b>Asynchronous, two nodes</b></p>
+ <p class="ev"><b>One sequence per LLM request</b></p>
 </div>
 <aside class="notes">Jeden przebieg to do kilkunastu wywołań narzędzi z czekaniem na sieć, więc rozdzielamy generowanie i uczenie. Węzeł A: vLLM z aktualnymi wagami i nasz system na wielu pytaniach naraz; mostek tokenów zapisuje każde zapytanie: tokeny, log-prawdopodobieństwa, rolę, nagrodę. Węzeł B uczy i odsyła wagi przez NCCL, odrzuca zbyt stare przebiegi. Narzędzia: open-instruct od Ai2, na nim trenowano Tülu 3 i DR Tulu, ma asynchroniczne GRPO z vLLM i narzędziami. LLaMA-Factory do SFT: gotowy szablon Qwen3, maskowanie, DeepSpeed ZeRO-3, konfiguracja w YAML. Jedna sekwencja na zapytanie, bo każda rola widzi inny prompt i uczymy się dokładnie na tym, co model widział. Działa już przebieg dwuwęzłowy z synchronizacją wag na Eden.</aside>
 </section>
 
-<!-- 11 PROOFS -->
-<section class="slide" style="gap:36px">
-<p class="sec">Evidence <span class="who">Maksim</span></p>
-<h2>Every stage measured before scaling</h2>
-<div class="grid3 r" style="flex:1;grid-template-rows:1fr 1fr;gap:28px">
- <div class="stat"><p class="k">Calls to tools that do not exist, teacher data</p><p class="v"><span class="b4">402</span><span class="to">→</span><span class="af">0</span></p><p class="f">drop invented calls, reject leftovers</p></div>
- <div class="stat"><p class="k">Browser records usable for training</p><p class="v"><span class="b4">6/57</span><span class="to">→</span><span class="af">57/57</span></p><p class="f">keep tool list in every record</p></div>
- <div class="stat"><p class="k">Paper-search failures, 20 live queries</p><p class="v"><span class="b4">70%</span><span class="to">→</span><span class="af">0%</span></p><p class="f">Semantic Scholar → OpenAlex fallback</p></div>
- <div class="stat"><p class="k">Tokens re-sent per Browser in GRPO</p><p class="v"><span class="b4">164</span><span class="to">→</span><span class="af">0</span></p><p class="f">keep tools on the forced last turn</p></div>
- <div class="stat"><p class="k">Token-length filter</p><p class="v"><span class="b4" style="font-size:44px">never fired</span><span class="to">→</span><span class="af" style="font-size:44px">works</span></p><p class="f">tokenizer API fix + unit test</p></div>
- <div class="stat dec"><p class="k">Decision: measure each stage first</p><p>31% of the teacher’s Browser calls named tools it was never given. Unfiltered, the student learns to call tools that do not exist.</p></div>
-</div>
-<aside class="notes">Zanim skalujemy, mierzymy każdy etap. Nauczyciel w 31% wywołań Browsera używał narzędzi, których nie dostał. 402 takie wywołania, teraz zero. Rekordy Browsera do treningu: 6 z 57, teraz wszystkie. Wyszukiwanie artykułów: ok. 70% błędów przez limity Semantic Scholar, z OpenAlex zero na 20 zapytaniach. W GRPO 164 tokeny wysyłane drugi raz, teraz zero. Filtr długości nigdy nie działał, naprawiony i przetestowany.</aside>
-</section>
-
-<!-- 12 PROBLEMS -->
-<section class="slide">
-<p class="sec">Anticipated problems</p>
-<h2>What can go wrong, and what we do about it</h2>
-<table class="r">
-<tr><th style="width:30%">Problem</th><th style="width:44%">Mitigation</th><th style="width:26%">Signal we watch</th></tr>
-<tr><td>4B gets no reward signal</td><td>SFT start; mix of easy and hard questions</td><td>share of skipped groups</td></tr>
-<tr><td>LLM judge is biased</td><td>judge model ≠ teacher; one judge for all systems</td><td>agreement with exact match on short answers</td></tr>
-<tr><td>Free tool APIs rate-limit us</td><td>fallback provider, cache of tool results</td><td>tool error rate</td></tr>
-<tr><td>Compute: 2 GPUs, 1-day jobs</td><td>4B target, resumable jobs, small tests first</td><td>steps per day</td></tr>
-</table>
-<aside class="notes">Przewidywane problemy. Model 4B może nie dostawać sygnału, gdy cała grupa jest zła: start od SFT i mieszanka trudności. Sędzia LLM może być stronniczy: inny model niż nauczyciel, ten sam dla wszystkich, a na krótkich odpowiedziach sprawdzamy zgodność z dokładnym dopasowaniem. Limity darmowych API: zapasowy dostawca i cache. Dwie karty i zadania do doby: model 4B i wznawianie.</aside>
-</section>
-
-<!-- 13 TEAM -->
+<!-- 11 TEAM -->
 <section class="slide">
 <p class="sec">Team</p>
 <h2>Who does what</h2>
@@ -368,26 +350,27 @@ aside.notes{display:none}
  <div class="box" style="border-top:8px solid var(--blue)"><h3>Maksim Razantsau</h3><ul class="l"><li>multi-agent system mas-deepr: roles, tools, memory</li><li>SFT data generation and filtering</li><li>GRPO training, two-node setup on Eden</li><li>observability: traces, metrics</li></ul></div>
  <div class="box" style="border-top:8px solid var(--orange)"><h3>Oleksii Vinichenko</h3><ul class="l"><li>proof of concept: 14B with LoRA + GRPO</li><li>memory folding, reward shaping, NGU strategy, evolving rubrics, DSPy prompt optimization</li><li>mas-deepr experiments, rounds 1 and 2</li><li>chat bot application</li></ul></div>
 </div>
-<p class="mut r" style="--i:1">Contributions documented on the faculty authorship form.</p>
-<aside class="notes">Maksim: system mas-deepr, dane SFT, trening GRPO na dwóch węzłach, obserwowalność. Oleksii: dowód koncepcji z LoRA, implementacja składania pamięci, kształtowania nagrody, strategii NGU, ewoluujących rubryk i optymalizacji promptów DSPy, dwie rundy eksperymentów w mas-deepr, aplikacja czatbota. Wkład opisany w formularzu autorstwa.</aside>
+<aside class="notes">Maksim: system mas-deepr, dane SFT, trening GRPO na dwóch węzłach, obserwowalność. Oleksii: dowód koncepcji z LoRA, implementacja składania pamięci, kształtowania nagrody, strategii NGU, ewoluujących rubryk i optymalizacji promptów DSPy, dwie rundy eksperymentów w mas-deepr, aplikacja czatbota.</aside>
 </section>
 
-<!-- 14 PLAN -->
+<!-- 12 PLAN -->
 <section class="slide" style="gap:30px">
 <p class="sec">Plan</p>
 <h2>Done and next</h2>
-<svg class="r" width="1664" height="520" viewBox="0 0 1664 520" role="img" aria-label="Two timelines: Maksim and Oleksii, done and planned stages">
+<svg class="r" width="1664" height="480" viewBox="0 0 1664 480" role="img" aria-label="Two timelines: Maksim and Oleksii, done and planned stages">
  <text x="0" y="34" font-size="28" font-weight="600" fill="#1E4BD8">Maksim</text>
- <line x1="140" y1="90" x2="1520" y2="90" stroke="#C9D1E4" stroke-width="4"/>
- <line x1="140" y1="90" x2="485" y2="90" stroke="#1E4BD8" stroke-width="8"/>
+ <line x1="110" y1="90" x2="1552" y2="90" stroke="#C9D1E4" stroke-width="4"/>
+ <line x1="110" y1="90" x2="728" y2="90" stroke="#1E4BD8" stroke-width="8"/>
  <g fill="#14213D" font-size="23" font-weight="600" text-anchor="middle">
-  <circle cx="140" cy="90" r="14" fill="#1E4BD8"/><text x="140" y="140">Pipeline verified</text>
-  <circle cx="485" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="485" y="140">Data regeneration</text>
-  <circle cx="830" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="830" y="140">SFT 4B</text>
-  <circle cx="1175" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="1175" y="140">GRPO 4B</text>
-  <circle cx="1520" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="1520" y="140">Thesis text</text>
+  <circle cx="110" cy="90" r="14" fill="#1E4BD8"/><text x="110" y="140">mas-deepr</text><text x="110" y="168">system built</text>
+  <circle cx="316" cy="90" r="14" fill="#1E4BD8"/><text x="316" y="140">Observability</text><text x="316" y="168">traces, metrics</text>
+  <circle cx="522" cy="90" r="14" fill="#1E4BD8"/><text x="522" y="140">Smoke run</text><text x="522" y="168">on 4 GPUs</text>
+  <circle cx="728" cy="90" r="14" fill="#1E4BD8"/><text x="728" y="140">Pipeline</text><text x="728" y="168">verified</text>
+  <circle cx="934" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="934" y="140">Data</text><text x="934" y="168">regeneration</text>
+  <circle cx="1140" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="1140" y="140">SFT 4B</text>
+  <circle cx="1346" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="1346" y="140">GRPO 4B</text>
+  <circle cx="1552" cy="90" r="14" fill="#fff" stroke="#1E4BD8" stroke-width="4"/><text x="1552" y="140">Thesis text</text>
  </g>
- <g fill="#4A5568" font-size="21" text-anchor="middle"><text x="140" y="174">done</text><text x="485" y="174">[date]</text><text x="830" y="174">[date]</text><text x="1175" y="174">[date]</text><text x="1520" y="174">[deadline]</text></g>
  <text x="0" y="274" font-size="28" font-weight="600" fill="#C2560C">Oleksii</text>
  <line x1="140" y1="330" x2="1520" y2="330" stroke="#C9D1E4" stroke-width="4"/>
  <line x1="140" y1="330" x2="692" y2="330" stroke="#C2560C" stroke-width="8"/>
@@ -400,20 +383,18 @@ aside.notes{display:none}
   <circle cx="1520" cy="330" r="14" fill="#fff" stroke="#C2560C" stroke-width="4"/><text x="1520" y="380">Thesis text</text>
  </g>
  <g fill="#14213D" font-size="20" text-anchor="middle"><text x="416" y="408">memory folding,</text><text x="416" y="432">reward shaping, NGU,</text><text x="416" y="456">evolving rubrics, DSPy</text></g>
- <g fill="#4A5568" font-size="21" text-anchor="middle"><text x="140" y="494">done</text><text x="416" y="494">done</text><text x="692" y="494">done</text><text x="968" y="494">[date]</text><text x="1244" y="494">[date]</text><text x="1520" y="494">[deadline]</text></g>
 </svg>
-<p class="mut r" style="--i:1"><b style="color:var(--ink)">Future work:</b> 8B with LoRA, local Wikipedia index for repeatable runs, parallel Browsers with shared memory.</p>
-<aside class="notes">Maksim: potok zweryfikowany; dalej pełne generowanie danych, SFT 4B, GRPO, tekst pracy. Oleksii: dowód koncepcji 14B z LoRA, implementacja składania pamięci, kształtowania nagrody, strategii NGU, ewoluujących rubryk i optymalizacji promptów DSPy oraz pierwsza runda eksperymentów w mas-deepr gotowe; dalej druga runda eksperymentów, aplikacja czatbota i tekst pracy. Przyszłość: 8B z LoRA, lokalny indeks Wikipedii, równoległe Browsery.</aside>
+<aside class="notes">Maksim: zbudowany system mas-deepr, obserwowalność, przebieg próbny na 4 kartach, potok zweryfikowany; dalej pełne generowanie danych, SFT 4B, GRPO, tekst pracy. Oleksii: dowód koncepcji 14B z LoRA, implementacja składania pamięci, kształtowania nagrody, strategii NGU, ewoluujących rubryk i optymalizacji promptów DSPy oraz pierwsza runda eksperymentów w mas-deepr gotowe; dalej druga runda eksperymentów, aplikacja czatbota i tekst pracy.</aside>
 </section>
 
-<!-- 15 QUESTIONS -->
+<!-- 13 QUESTIONS -->
 <section class="slide dark" style="justify-content:center">
 <h1 class="r">Questions</h1>
 <p class="r" style="--i:1;font-size:32px;color:var(--dsoft)">Maksim Razantsau, Oleksii Vinichenko</p>
 <aside class="notes">Dziękujemy, chętnie odpowiemy na pytania.</aside>
 </section>
 
-<!-- 16 REFERENCES -->
+<!-- 14 REFERENCES -->
 <section class="slide" style="gap:26px">
 <p class="sec">References</p>
 <ol class="l" style="columns:2;column-gap:64px;display:block">
@@ -447,6 +428,7 @@ const stage=document.getElementById('stage');
 const slides=[...document.querySelectorAll('.slide')];
 const notes=document.getElementById('notes');
 const N=slides.length;
+if(window.katex)document.querySelectorAll('[data-tex]').forEach(e=>{try{katex.render(e.dataset.tex,e,{displayMode:!e.classList.contains('tex-i'),throwOnError:false})}catch(_){}});
 slides.forEach((s,i)=>{
   const p=document.createElement('div');p.className='prog';p.style.width=((i+1)/N*100)+'%';s.appendChild(p);
   if(!s.classList.contains('dark')){const f=document.createElement('div');f.className='foot';f.innerHTML='<span>Small language models in multi-agent deep research</span><span class="pn">'+(i+1)+' / '+N+'</span>';s.appendChild(f)}
