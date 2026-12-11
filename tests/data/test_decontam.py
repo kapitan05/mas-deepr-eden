@@ -90,3 +90,30 @@ def test_load_eval_index_skips_failing_loader_and_caches(tmp_path: Path) -> None
     assert not clean.skipped
     reused = load_eval_index(settings, cache_path=cache, loaders={"gated": gated})
     assert reused.sources == {"ok": 1}
+
+
+def test_short_text_jaccard_and_strict_sources(tmp_path: Path) -> None:
+    short_eval = "What was the capital of Poland in 1900"
+    index = build_index({"frames": [short_eval]}, n=13)
+    near_dup = "What was the capital of Poland in 1900 today"
+    hit = check_text(near_dup, index)
+    assert hit.contaminated and hit.reason == "short_jaccard"
+    assert hit.source == "frames" and hit.overlap >= 0.80
+    assert not check_text("Who discovered penicillin in London?", index).contaminated
+
+    cache = tmp_path / "short.json"
+    index.save(cache)
+    raw = cache.read_text(encoding="utf-8")
+    assert "Poland" not in raw and "capital" not in raw
+    reloaded = EvalIndex.load(cache)
+    assert check_text(near_dup, reloaded).reason == "short_jaccard"
+
+    def broken(_: Settings) -> list[Question]:
+        raise RuntimeError("offline")
+
+    with pytest.raises(RuntimeError, match="frames"):
+        load_eval_index(
+            Settings(data_dir=tmp_path),
+            loaders={"frames": broken},
+            strict_sources=("frames",),
+        )

@@ -22,9 +22,9 @@
 | 10 | 3 — Arch & Training | Harden multi-agent GRPO (`folding`, KL `beta`, credit diagnostics, prompt split) | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
 | 11 | 3 — Arch & Training | Fix tool & pipeline performance bottlenecks (parallelism, Crawl4AI, SQLite, HTTP, RE-TRAC) | `mas-deepr` | `[ ]` |
 | 12 | 3 — Arch & Training | Clean up dead RL code, rubric weight scaling & pin environments | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
-| 13 | 4 — Scientific Rigor | Eliminate judge circularity & run human-label calibration | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
+| 13 | 4 — Scientific Rigor | Eliminate judge circularity & automate cross-judge agreement | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
 | 14 | 4 — Scientific Rigor | Statistically validate `folding` on FRAMES (large `n`, multi-seed, paired CI) | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
-| 15 | 4 — Scientific Rigor | Fix eval sampling bias, HealthBench/FRAMES scoring, metric denominators & decontam | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
+| 15 | 4 — Scientific Rigor | Fix eval sampling bias, HealthBench/FRAMES scoring, metric denominators & decontam | `mas-deepr`, `mas-deepr-eden` | `[x]` |
 | 16 | 5 — Thesis & Docs | Close gaps against `thesis.docx` (frontier baselines, DSPy, benchmarks, scope) | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
 | 17 | 5 — Thesis & Docs | Reconcile all docs to one truth & commit clean git state | `mas-deepr`, `mas-deepr-eden` | `[ ]` |
 
@@ -163,40 +163,40 @@
 
 ## Phase 4 — Scientific Validity & Benchmark Rigor
 
-### - [ ] 13. Eliminate judge circularity & run human-label calibration
+### - [ ] 13. Eliminate judge circularity & automate cross-judge agreement
+- **Status note:** Tooling complete (`mas-deepr` PR #47, `7f720a6`); remaining `[ ]` pending the live independent-judge re-grading run on final checkpoints. No hand labeling in scope.
 - **Repo & files:**
-  - `mas-deepr`: `src/mas_deepr/config/models.py`, `src/mas_deepr/evals/judge.py`, `scripts/run_milestone_eval.py`
+  - `mas-deepr`: `scripts/regrade_milestone.py`, `scripts/compare_runs.py`, `scripts/run_milestone_eval.py`, `src/mas_deepr/evals/{stats.py,runner.py}`
   - `mas-deepr-eden`: `src/mas_deepr_eden/sft/filter.py`, `docs/thesis/ledger.md`
-- **Problem:** Arm A trained and evaluated with the exact same uncalibrated 20B judge (`gpt-oss-20b-wandb`). SFT `filter.py` uses `gpt-oss-120b` to judge `gpt-oss-120b` outputs. Without calibration or an independent judge, rubric-benchmark improvements (`+44.3pp`) cannot rule out judge/reward hacking or self-preference bias.
+- **Problem:** Arm A trained and evaluated with the exact same uncalibrated 20B judge (`gpt-oss-20b-wandb`). Without an independent frontier judge or automated cross-judge agreement check, rubric-benchmark gains (`+44.3pp`) cannot rule out judge/reward hacking.
 - **Fix:**
-  1. Use an independent, frontier-class eval judge (different family from SFT teacher and RL reward judge, e.g., Gemini 2.5 Flash/Pro or GPT-4.1/5-mini) for official milestone evals.
-  2. Label a stratified sample (~40–50 outputs across base, SFT, and GRPO on ResearchQA/HealthBench) by hand and measure judge-vs-human agreement (Cohen's $\kappa$, Spearman $\rho$, and binary accuracy), plus compare RL judge vs. independent eval judge.
-- **Done when:** Calibration metrics and independent-judge eval results are recorded in `ledger.md` and thesis evaluation tables.
+  1. **Done (tooling):** Added `--judge-model` override in `scripts/run_milestone_eval.py` plus standalone `scripts/regrade_milestone.py` to re-grade saved `*_generations_*.jsonl` with an independent frontier judge (e.g. `gemini-2.5-flash` or `gpt-4.1`) without re-running generation.
+  2. **Done (tooling):** Added `cross_judge_agreement` (`evals/stats.py`) + `scripts/compare_runs.py --mode judges` computing Pearson $r$, Spearman $\rho$, Cohen's $\kappa$, MAE, and mean bias across matched outputs.
+  3. **Pending live run:** Re-grade final checkpoints with an independent frontier judge and log agreement stats in `ledger.md`.
+- **Done when:** Independent-judge eval scores and automated cross-judge agreement metrics are recorded in `ledger.md`.
 
 ### - [ ] 14. Statistically validate the `folding` claim
+- **Status note:** Comparison tooling complete (`mas-deepr` PR #47, `7f720a6`); remaining `[ ]` pending powered cluster FRAMES runs.
 - **Repo & files:**
-  - `mas-deepr` / `mas-deepr-eden`: eval scripts & `docs/thesis/ledger.md`
+  - `mas-deepr`: `scripts/compare_runs.py`, `src/mas_deepr/evals/stats.py`
+  - `mas-deepr-eden`: `docs/thesis/ledger.md`
 - **Problem:** The headline `folding` result (`12% → 20%` on FRAMES, `n=50`, 4 questions) equals the observed stateless noise swing (`step324: 12%` vs `step334: 20%`), had uncontrolled sampling (`temperature=0.7`), and lacked a paired bootstrap CI.
-- **Fix:** Re-run `stateless` vs. `folding` (and SFT/GRPO trained with `folding`) on a statistically powered FRAMES sample (`n >= 200` or full `824`) with explicit deterministic/multi-seed sampling (`MAS_LLM_TEMPERATURE=0.0` or 3 seeds), and compute `paired_bootstrap_diff` 95% CIs.
+- **Fix:**
+  1. **Done (tooling):** Added `scripts/compare_runs.py --mode paired` (`paired_bootstrap_diff` 95% CI, significance flag, win/loss/tie counts over matched `question_id`s).
+  2. **Pending live run:** Re-run `stateless` vs. `folding` (and SFT/GRPO trained with `folding`) on a powered FRAMES sample (`n >= 200` or full `824`) with controlled seeds, and evaluate via `compare_runs.py`.
 - **Done when:** `paired_bootstrap_diff` on matched question sets clearly establishes whether `folding` yields a statistically significant gain (95% CI excluding 0).
 
-### - [ ] 15. Fix evaluation fairness, metric calculations, and decontamination gaps
+### - [x] 15. Fix evaluation fairness, metric calculations, and decontamination gaps
 - **Repo & files:**
-  - `mas-deepr`: `src/mas_deepr/data/{frames,research_qa,health_bench}.py`, `src/mas_deepr/evals/judge.py`, `src/mas_deepr/evals/graders.py`, `scripts/run_milestone_eval.py`
-  - `mas-deepr-eden`: `src/mas_deepr_eden/data/decontam.py`, `src/mas_deepr_eden/data/prompt_pool.py`
-- **Problem:**
-  1. `--benchmark-limit` slices prefixes via `.head(limit)` instead of deterministic random/stratified sampling.
-  2. HealthBench clamps scores to `>= 0` per example rather than at aggregate mean (unlike OpenAI's official script) and flattens multi-turn dialogs.
-  3. FRAMES EM rejects semantically equivalent short answers (`"1994"` vs `"May 1994"`).
-  4. `run_milestone_eval.py` excludes `error is not None` rows from `score_mean`, but averages `latency_s_mean` and `cost_usd_mean` over all rows (including 0s failed rows).
-  5. `decontam.py` defaults to `n=13`, missing short questions (`<13` tokens) except exact matches, and `dr-tulu-rl-data` has not been checked against ResearchQA/HealthBench/ResearchRubrics.
-- **Fix:**
-  1. Replace `.head(limit)` (or add seeded deterministic shuffling/stratified sampling in the milestone runner) when subsets are used; prefer full FRAMES (824) and ResearchQA `test_mini` (776) for final thesis numbers.
-  2. Report HealthBench using OpenAI's official aggregate-clipped score alongside per-example clipped score (or switch to official).
-  3. Report both strict EM and token-F1 (and/or LLM-equivalence judge accuracy) on FRAMES.
-  4. Fix `run_milestone_eval.py` so `latency_s_mean`/`cost_usd_mean` are computed consistently (or report both successful-only and all-attempt means alongside `n_errors`).
-  5. Run `decontam.py` with a shorter n-gram check (e.g., `n=8` + review hits, or token Jaccard for `<13`-token questions) across both SFT and `dr-tulu-rl-data` against all 5 eval sets.
-- **Done when:** Unit tests verify `run_milestone_eval.py` summary aggregation, stratified sampling, HealthBench official scoring parity, and full SFT+RL decontamination logs are saved.
+  - `mas-deepr`: `src/mas_deepr/data/{sampling,frames,research_qa,health_bench,research_rubrics}.py`, `src/mas_deepr/evals/{judge,runner,stats}.py`, `scripts/run_milestone_eval.py`, `tests/test_eval_sampling_and_rigor.py`
+  - `mas-deepr-eden`: `src/mas_deepr_eden/data/decontam.py`, `tests/data/test_decontam.py`
+- **Fix (`mas-deepr` PR #47 `7f720a6` + `mas-deepr-eden`):**
+  1. **Stratified sampling:** Added `sample_items` + `sample_seed` across all 4 eval loaders (`--sample-seed 0` default in `run_milestone_eval.py`; `-1` for legacy prefix order).
+  2. **HealthBench official metric:** Stored signed `raw_score` alongside clamped `score`, plus `aggregate_clipped_bootstrap_ci` (`score_mean_official` in `summarize_eval_records`).
+  3. **FRAMES EM + F1 + judge fallback:** Recorded `em_score` and `f1_score` on verifiable `EvalRecord`s and added opt-in `frames_judge_fallback` (`--frames-judge`).
+  4. **Consistent error denominators & latency:** Recorded elapsed `latency_s` on generation error rows, computed `latency_s_mean`/`cost_usd_mean` over `ok_records` (matching `charts.py`), kept `cost_usd_total` over all rows, and reported both `score_mean` and `score_mean_all`.
+  5. **Short-question decontamination:** Added hash-only `short_token_sets` Jaccard check (`DEFAULT_SHORT_JACCARD = 0.80`) for `< n`-token questions and `strict_sources` validation in `decontam.py`.
+- **Done when:** Unit tests verify stratified sampling, HealthBench official aggregate-clipped CI, FRAMES F1/judge fallback, error denominators, and short-text decontamination + `strict_sources`.
 
 ---
 

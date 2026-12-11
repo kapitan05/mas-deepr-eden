@@ -41,6 +41,7 @@ from mas_deepr_eden.sft.schema import PromptItem
 logger = logging.getLogger(__name__)
 
 DEFAULT_NGRAM = 13
+DEFAULT_SHORT_JACCARD = 0.80
 _TOKEN_RE = re.compile(r"[^\W_]+")
 
 EvalLoader = Callable[[Settings], list[Question]]
@@ -81,11 +82,12 @@ def ngram_hashes(tokens: Sequence[str], n: int) -> set[int]:
 
 
 class EvalIndex(BaseModel):
-    """Hashed exact-match + n-gram index over a set of reference texts."""
+    """Hashed exact-match + n-gram + short-question Jaccard index."""
 
     n: int = DEFAULT_NGRAM
     exact: dict[int, str] = Field(default_factory=dict)  # text hash -> source
     ngrams: dict[int, str] = Field(default_factory=dict)  # n-gram hash -> source
+    short_token_sets: list[tuple[str, list[int]]] = Field(default_factory=list)
     sources: dict[str, int] = Field(default_factory=dict)  # source -> n texts
     skipped: dict[str, str] = Field(default_factory=dict)  # source -> reason
 
@@ -94,8 +96,13 @@ class EvalIndex(BaseModel):
         if not tokens:
             return
         self.exact.setdefault(stable_hash(" ".join(tokens)), source)
-        for h in ngram_hashes(tokens, self.n):
-            self.ngrams.setdefault(h, source)
+        if len(tokens) < self.n:
+            self.short_token_sets.append(
+                (source, sorted({stable_hash(t) for t in tokens}))
+            )
+        else:
+            for h in ngram_hashes(tokens, self.n):
+                self.ngrams.setdefault(h, source)
         self.sources[source] = self.sources.get(source, 0) + 1
 
     def save(self, path: Path) -> None:
@@ -111,7 +118,7 @@ class DecontamResult(BaseModel):
     """Outcome of checking one text against an ``EvalIndex``."""
 
     contaminated: bool
-    reason: Literal["exact", "ngram"] | None = None
+    reason: Literal["exact", "ngram", "short_jaccard"] | None = None
     source: str | None = None
     overlap: float = 0.0  # fraction of the text's n-grams found in the index
 
@@ -128,9 +135,13 @@ def build_index(
 
 
 def check_text(
-    text: str, index: EvalIndex, *, min_overlap: float = 0.0
+    text: str,
+    index: EvalIndex,
+    *,
+    min_overlap: float = 0.0,
+    short_jaccard: float | None = DEFAULT_SHORT_JACCARD,
 ) -> DecontamResult:
-    """Exact normalized match first, then n-gram overlap."""
+    """Exact normalized match first, then n-gram or short-text Jaccard."""
     tokens = tokenize(text)
     if not tokens:
         return DecontamResult(contaminated=False)
@@ -139,6 +150,31 @@ def check_text(
         return DecontamResult(
             contaminated=True, reason="exact", source=exact_source, overlap=1.0
         )
+    if len(tokens) < index.n:
+        if short_jaccard is None or not index.short_token_sets:
+            return DecontamResult(contaminated=False)
+        q_set = {stable_hash(t) for t in tokens}
+        q_len = len(q_set)
+        best_jaccard = 0.0
+        best_source: str | None = None
+        for source, ref_list in index.short_token_sets:
+            r_len = len(ref_list)
+            if not r_len or (min(q_len, r_len) / max(q_len, r_len)) < short_jaccard:
+                continue
+            inter = len(q_set & set(ref_list))
+            union = q_len + r_len - inter
+            jaccard = inter / union if union else 0.0
+            if jaccard >= short_jaccard and jaccard > best_jaccard:
+                best_jaccard = jaccard
+                best_source = source
+        if best_source is not None:
+            return DecontamResult(
+                contaminated=True,
+                reason="short_jaccard",
+                source=best_source,
+                overlap=best_jaccard,
+            )
+        return DecontamResult(contaminated=False)
     grams = ngram_hashes(tokens, index.n)
     hits = [index.ngrams[g] for g in grams if g in index.ngrams]
     if not hits:
@@ -153,13 +189,19 @@ def check_text(
 
 
 def decontaminate(
-    items: Iterable[PromptItem], index: EvalIndex, *, min_overlap: float = 0.0
+    items: Iterable[PromptItem],
+    index: EvalIndex,
+    *,
+    min_overlap: float = 0.0,
+    short_jaccard: float | None = DEFAULT_SHORT_JACCARD,
 ) -> tuple[list[PromptItem], list[tuple[PromptItem, DecontamResult]]]:
     """Split ``items`` into (clean, [(dropped item, why)])."""
     clean: list[PromptItem] = []
     dropped: list[tuple[PromptItem, DecontamResult]] = []
     for item in items:
-        result = check_text(item.prompt, index, min_overlap=min_overlap)
+        result = check_text(
+            item.prompt, index, min_overlap=min_overlap, short_jaccard=short_jaccard
+        )
         if result.contaminated:
             dropped.append((item, result))
         else:
@@ -173,28 +215,39 @@ def load_eval_index(
     n: int = DEFAULT_NGRAM,
     cache_path: Path | None = None,
     loaders: Mapping[str, EvalLoader] | None = None,
+    strict_sources: Sequence[str] = (),
 ) -> EvalIndex:
     """Build (or load from ``cache_path``) the index over all eval sets.
 
     A cached index is reused only when its ``n`` matches and no source was
     skipped when it was built.
     """
+    index: EvalIndex | None = None
     if cache_path is not None and cache_path.exists():
         cached = EvalIndex.load(cache_path)
         if cached.n == n and not cached.skipped:
-            return cached
-    index = EvalIndex(n=n)
-    for source, loader in (loaders or EVAL_LOADERS).items():
-        try:
-            questions = loader(settings)
-        except Exception as e:
-            logger.warning(
-                "decontam: skipping eval set %s (%s: %s)", source, type(e).__name__, e
-            )
-            index.skipped[source] = f"{type(e).__name__}: {e}"[:200]
-            continue
-        for q in questions:
-            index.add(source, q.prompt)
-    if cache_path is not None:
-        index.save(cache_path)
+            index = cached
+    if index is None:
+        index = EvalIndex(n=n)
+        for source, loader in (loaders or EVAL_LOADERS).items():
+            try:
+                questions = loader(settings)
+            except Exception as e:
+                logger.warning(
+                    "decontam: skipping eval set %s (%s: %s)",
+                    source,
+                    type(e).__name__,
+                    e,
+                )
+                index.skipped[source] = f"{type(e).__name__}: {e}"[:200]
+                continue
+            for q in questions:
+                index.add(source, q.prompt)
+        if cache_path is not None:
+            index.save(cache_path)
+    missing = [
+        s for s in strict_sources if s in index.skipped or s not in index.sources
+    ]
+    if missing:
+        raise RuntimeError(f"decontam: required eval sources unavailable: {missing}")
     return index
