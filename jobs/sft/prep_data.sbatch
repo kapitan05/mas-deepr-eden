@@ -1,6 +1,6 @@
 #!/bin/bash
 # CPU-only prep (no GPU slot used): pre-download model weights to ~/hf, clone
-# LLaMA-Factory, and build the decontaminated prompt pool.
+# LLaMA-Factory, and build the decontaminated SFT and RL prompt pools.
 #SBATCH -A 22-stud-2627-z
 #SBATCH -p student
 #SBATCH -c 8
@@ -35,4 +35,7 @@ echo "== prompt pool"
 mkdir -p "$REPO/runs/data"
 uv run python -m mas_deepr_eden.data.prompt_pool --out "$REPO/runs/data/prompts.jsonl" \
   --n-drtulu 5000 --n-multihop 3000 --seed 0
-wc -l "$REPO/runs/data/prompts.jsonl"; du -sh "$HF_HOME"; df -h "$HOME" | tail -1
+echo "== RL prompt pool (GRPO; disjoint from the SFT pool)"
+uv run python -m mas_deepr_eden.data.prompt_pool --out "$REPO/runs/data/rl_prompts.jsonl" \
+  --n-drtulu 0 --n-multihop 2000 --seed 1 --exclude "$REPO/runs/data/prompts.jsonl"
+wc -l "$REPO/runs/data/prompts.jsonl" "$REPO/runs/data/rl_prompts.jsonl"; du -sh "$HF_HOME"; df -h "$HOME" | tail -1
