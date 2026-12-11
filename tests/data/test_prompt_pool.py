@@ -134,3 +134,36 @@ def test_sampling_is_seeded_and_balanced() -> None:
     assert stats.sampled == {"dr_tulu_sft": 5, "hotpotqa": 1, "musique": 3}
     summary = summarize(pool_a)
     assert summary["n"].sum() == 9
+
+
+def test_exclude_makes_rl_pool_disjoint_from_sft_pool() -> None:
+    multihop = [_q(f"musique-{i}", f"m {i}?") for i in range(6)] + [
+        _q(f"hotpotqa-{i}", f"h {i}?") for i in range(6)
+    ]
+    sft, _ = build_prompt_pool(
+        drtulu_rows=[],
+        multihop_questions=multihop,
+        holdout_texts=[],
+        eval_index=None,
+        n_multihop=6,
+        seed=0,
+    )
+    # an item of another pool with the same text under another id
+    other = PromptItem(question_id="x", source="s", prompt="M 5?", kind="short_form")
+    rl, stats = build_prompt_pool(
+        drtulu_rows=[],
+        multihop_questions=multihop,
+        holdout_texts=[],
+        eval_index=None,
+        n_drtulu=0,
+        n_multihop=6,
+        seed=1,
+        exclude=[*sft, other],
+    )
+    sft_ids = {i.question_id for i in sft}
+    rl_ids = {i.question_id for i in rl}
+    assert not sft_ids & rl_ids
+    assert "musique-5" not in rl_ids  # excluded by text, whatever the SFT draw
+    excluded = 6 + ("musique-5" not in sft_ids)
+    assert sum(stats.excluded.values()) == excluded
+    assert len(rl) == 12 - excluded

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Full SFT with LLaMA-Factory HEAD on 2 GPUs. Auto-resumes from the last
+# Full SFT with LLaMA-Factory (pinned, LF_REV) on 2 GPUs. Auto-resumes from the last
 # checkpoint in OUTPUT_DIR (overwrite_output_dir=false); chains itself when
 # the 1-day limit approaches. Export first:
 #   python -m mas_deepr_eden.sft.export_llamafactory --records ... --out-dir $DATA_DIR
@@ -18,7 +18,14 @@ DATA_DIR=${DATA_DIR:-$REPO/runs/data/sft}
 OUTPUT_DIR=${OUTPUT_DIR:-$REPO/runs/sft/qwen3-4b}
 CFG=${CFG:-$REPO/sft/configs/qwen3-4b-sft.yaml}
 LF=$REPO/sft/llama-factory
-[ -d "$LF" ] || git clone --depth 1 https://github.com/hiyouga/LLaMA-Factory.git "$LF"
+# Pinned: 885a4ca is the commit whose render + loss mask was verified (ledger P1).
+LF_REV=${LF_REV:-885a4ca}
+[ -d "$LF/.git" ] || git clone -q https://github.com/hiyouga/LLaMA-Factory.git "$LF" || exit 1
+if ! git -C "$LF" cat-file -e "$LF_REV^{commit}" 2>/dev/null; then
+  git -C "$LF" fetch -q --unshallow origin 2>/dev/null || git -C "$LF" fetch -q origin
+fi
+git -C "$LF" checkout -q "$LF_REV" || { echo "cannot check out LLaMA-Factory $LF_REV"; exit 1; }
+echo "LLaMA-Factory $(git -C "$LF" rev-parse --short HEAD)"
 
 uv venv --python 3.12 "$LOCAL/venv" >/dev/null
 . "$LOCAL/venv/bin/activate"

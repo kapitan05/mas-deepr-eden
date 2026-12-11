@@ -63,7 +63,9 @@ export MAS_CONTEXT_WINDOW_TOKENS=$MAX_LEN
 
 wait_file "$RDV/url" 1500 || { say "no vllm url"; exit 1; }
 export MODEL STEPS N_LEARN=2 VLLM_URL=$(cat "$RDV/url") OUT=$LOCAL/out STATE=$RES
-export PROMPTS=$REPO/runs/data/prompts.jsonl LR=${LR:-1e-6}
+# RL pool, disjoint from the SFT pool (prep_data.sbatch builds both)
+export PROMPTS=${PROMPTS:-$REPO/runs/data/rl_prompts.jsonl} LR=${LR:-1e-6} MEMORY=${MEMORY:-folding}
+[ -s "$PROMPTS" ] || { say "missing $PROMPTS (run jobs/sft/prep_data.sbatch)"; touch "$RDV/fail"; exit 1; }
 # observability: TRL metrics -> W&B, Weave traces of 2% of rollouts
 export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} OBS_TRACE_SAMPLE=${OBS_TRACE_SAMPLE:-0.02}
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader -l 5 > "$LOG-mem.csv" &

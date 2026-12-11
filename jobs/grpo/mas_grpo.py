@@ -6,8 +6,16 @@ through ``mas_deepr_eden.grpo.bridge`` to TRL's versioned sampler, so all
 roles' tokens are trained with one reward per rollout.
 
 Reward (no judge needed): token F1 of the extracted ``FINAL ANSWER`` vs the
-gold answer (+aliases) of MuSiQue/HotpotQA prompts.
-Env: MODEL, VLLM_URL, PROMPTS, OUT, STATE, STEPS, N_LEARN, LR,
+gold answer (+aliases) of MuSiQue/HotpotQA prompts. PROMPTS must be the RL
+pool (``rl_prompts.jsonl``, built with ``--exclude prompts.jsonl``), not the
+SFT pool. Memory = MEMORY (default ``folding``, as in SFT generation), so the
+policy is trained on the same system it was distilled on and evaluated with.
+
+No KL term: TRL 1.18.2 AsyncGRPO has no ``beta`` / reference model. The
+objective is clipped-ratio GRPO only (epsilon 0.2), as in DAPO / Dr. GRPO;
+it also saves a reference-model copy on a learner already at ~81 GiB.
+Drift is bounded by the clip, lr 1e-6 and max_staleness.
+Env: MODEL, VLLM_URL, PROMPTS, OUT, STATE, STEPS, N_LEARN, LR, MEMORY,
      MAS_MCP_SERVER_URL (+ mas-deepr MAS_* settings). Stdout: numbers only.
 """
 
@@ -27,6 +35,7 @@ from mas_deepr.config import Settings
 from mas_deepr.config.models import ModelSpec
 from mas_deepr.evals.graders import best_f1, exact_match, extract_final_answer
 from mas_deepr.llm import factory
+from mas_deepr.memory import get_memory_strategy
 from mas_deepr.telemetry import TelemetryTracker
 from mas_deepr.telemetry.tracing import init_tracing, sample_rate_from_env
 from openai import AsyncOpenAI
@@ -115,6 +124,8 @@ class MasRolloutLoop(AsyncRolloutLoop):
         tracker = TelemetryTracker(state / "telemetry.jsonl", run_id="grpo", phase="rl")
         self.pipeline = build_pipeline(spec=spec, settings=settings, tracker=tracker)
         self.max_tool_calls = settings.max_tool_calls_per_query
+        self.memory = os.environ.get("MEMORY", "folding")
+        get_memory_strategy(self.memory)  # fail fast on an unknown key
         self.trace = (state / "rollouts.jsonl").open("a")
 
     async def close(self) -> None:
@@ -134,6 +145,8 @@ class MasRolloutLoop(AsyncRolloutLoop):
                 question,
                 question_id=question_id,
                 max_tool_calls_per_query=self.max_tool_calls,
+                # fresh per rollout: strategies keep per-question state
+                memory=get_memory_strategy(self.memory),
             )
         completion = [{"role": "assistant", "content": result.final_answer}]
         ids = [t for turn in turns for t in turn.output_ids]
@@ -147,6 +160,7 @@ class MasRolloutLoop(AsyncRolloutLoop):
                         (len(t.prompt_ids) for t in turns), default=0
                     ),
                     "sub_questions": len(result.sub_questions),
+                    "memory": result.memory_strategy,
                     "seconds": round(time.monotonic() - start, 1),
                     "answer": extract_final_answer(result.final_answer or ""),
                 }
@@ -189,6 +203,7 @@ def main() -> None:
         vllm_server_base_url=os.environ["VLLM_URL"],
         weight_sync_steps=1,
         max_staleness=4,
+        epsilon=0.2,  # explicit: the only regulariser (no KL, see docstring)
         max_concurrent_rollouts=16,
         learning_rate=float(os.environ.get("LR", "1e-6")),
         gradient_checkpointing=True,

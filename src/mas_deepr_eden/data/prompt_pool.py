@@ -7,6 +7,7 @@ Pipeline (each stage is a pure function over ``PromptItem`` lists):
     hold-out    drop anything matching ``rl-research/dr-tulu-rl-data``
                 (reserved for GRPO; all 4,881 rows, not just paper scope)
     decontam    drop anything matching the eval sets (``data/decontam.py``)
+    exclude     drop items of earlier pools (``--exclude``), by id or prompt
     sample      ``n_drtulu`` + ``n_multihop`` (split evenly musique/hotpotqa)
 
 DR-Tulu ``short_form`` items carry the trace's own ``\\boxed{}`` answer as
@@ -15,6 +16,11 @@ DR-Tulu ``short_form`` items carry the trace's own ``\\boxed{}`` answer as
 
     python -m mas_deepr_eden.data.prompt_pool --out prompts.jsonl \\
         --n-drtulu 6000 --n-multihop 2000 --seed 0
+
+GRPO pool, disjoint from the SFT pool (short-form multi-hop with gold answers):
+
+    python -m mas_deepr_eden.data.prompt_pool --out rl_prompts.jsonl \\
+        --n-drtulu 0 --n-multihop 2000 --seed 1 --exclude prompts.jsonl
 """
 
 import argparse
@@ -63,6 +69,7 @@ class PoolStats(BaseModel):
     duplicates: dict[str, int] = Field(default_factory=dict)
     held_out: dict[str, int] = Field(default_factory=dict)
     contaminated: dict[str, int] = Field(default_factory=dict)  # "src->eval"
+    excluded: dict[str, int] = Field(default_factory=dict)
     available: dict[str, int] = Field(default_factory=dict)
     sampled: dict[str, int] = Field(default_factory=dict)
     eval_sources: dict[str, int] = Field(default_factory=dict)
@@ -174,6 +181,31 @@ def load_rl_holdout_texts() -> list[str]:
     return rl_holdout_texts(load_dataset(DRTULU_RL_REPO_ID, split="train"))
 
 
+def exclude_items(
+    items: Iterable[PromptItem], exclude: Iterable[PromptItem]
+) -> tuple[list[PromptItem], list[PromptItem]]:
+    """(kept, dropped): drop items whose id or normalized prompt is in
+    ``exclude`` -- keeps a GRPO pool disjoint from the SFT pool."""
+    ids: set[str] = set()
+    prompts: set[str] = set()
+    for item in exclude:
+        ids.add(item.question_id)
+        prompts.add(normalize_text(item.prompt))
+    kept: list[PromptItem] = []
+    dropped: list[PromptItem] = []
+    for item in items:
+        if item.question_id in ids or normalize_text(item.prompt) in prompts:
+            dropped.append(item)
+        else:
+            kept.append(item)
+    return kept, dropped
+
+
+def read_items(path: Path) -> list[PromptItem]:
+    with path.open(encoding="utf-8") as f:
+        return [PromptItem.model_validate_json(line) for line in f if line.strip()]
+
+
 def sample_items(
     items: Sequence[PromptItem], n: int | None, rng: random.Random
 ) -> list[PromptItem]:
@@ -213,8 +245,9 @@ def build_prompt_pool(
     seed: int = 0,
     ngram_n: int = DEFAULT_NGRAM,
     min_overlap: float = 0.0,
+    exclude: Iterable[PromptItem] = (),
 ) -> tuple[list[PromptItem], PoolStats]:
-    """Run candidates -> dedupe -> hold-out -> decontam -> sample."""
+    """Run candidates -> dedupe -> hold-out -> decontam -> exclude -> sample."""
     stats = PoolStats()
     candidates = drtulu_items(drtulu_rows) + multihop_items(multihop_questions)
     stats.candidates = _by_source(candidates)
@@ -233,6 +266,8 @@ def build_prompt_pool(
         )
         stats.eval_sources = dict(eval_index.sources)
         stats.eval_skipped = dict(eval_index.skipped)
+    items, dropped = exclude_items(items, exclude)
+    stats.excluded = _by_source(dropped)
     stats.available = _by_source(items)
 
     rng = random.Random(seed)
@@ -280,6 +315,13 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--min-overlap", type=float, default=0.0)
     p.add_argument("--no-decontam", action="store_true")
     p.add_argument(
+        "--exclude",
+        type=Path,
+        action="append",
+        default=[],
+        help="prompt pool jsonl whose items must not appear (repeatable)",
+    )
+    p.add_argument(
         "--data-dir",
         type=Path,
         default=Path.home() / ".cache" / "mas_deepr_eden" / "data",
@@ -307,6 +349,7 @@ def main() -> None:
         seed=args.seed,
         ngram_n=args.ngram_n,
         min_overlap=args.min_overlap,
+        exclude=[item for path in args.exclude for item in read_items(path)],
     )
     write_jsonl(pool, args.out)
     print(stats.model_dump_json(indent=2))
