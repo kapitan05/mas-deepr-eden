@@ -21,14 +21,25 @@ GRPO pool, disjoint from the SFT pool (short-form multi-hop with gold answers):
 
     python -m mas_deepr_eden.data.prompt_pool --out rl_prompts.jsonl \\
         --n-drtulu 0 --n-multihop 2000 --seed 1 --exclude prompts.jsonl
+
+v2 recipe (``docs/plan/data-pipeline-v2.md`` Stage 1): DR-Tulu only
+``openscholar`` (long) + ``popqa_tydiqa_en`` (short), English only, MuSiQue
+3-4 hop, 2WikiMultiHopQA, BioASQ factoid/list; no HotpotQA. Sampling by
+group (``source_group``: DR-Tulu items split by sub-source):
+
+    python -m mas_deepr_eden.data.prompt_pool --recipe v2 --out probe50.jsonl \\
+        --per-source 10 --seed 0
+    python -m mas_deepr_eden.data.prompt_pool --recipe v2 --out prompts_v2.jsonl \\
+        --quota dr_tulu_sft/openscholar=2500 --quota musique=800 ...
 """
 
 import argparse
 import json
 import logging
 import random
+import re
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 
 import polars as pl
@@ -53,6 +64,7 @@ from mas_deepr_eden.data.drtulu_sft import (
     load_drtulu_rows,
     parse_trace,
 )
+from mas_deepr_eden.data.extra_sources import load_bioasq, load_twowiki
 from mas_deepr_eden.sft.schema import PromptItem
 
 logger = logging.getLogger(__name__)
@@ -60,6 +72,10 @@ logger = logging.getLogger(__name__)
 DRTULU_RL_REPO_ID = "rl-research/dr-tulu-rl-data"
 RL_HOLDOUT_SOURCE = "dr_tulu_rl_data"
 MULTIHOP_SOURCES = ("musique", "hotpotqa")
+# v2: DR-Tulu sub-sources answerable with our tools (no open-web search).
+DRTULU_V2_SUBSOURCES = ("openscholar", "popqa_tydiqa_en")
+V2_MIN_MUSIQUE_HOPS = 3
+_MUSIQUE_HOPS_RE = re.compile(r"^musique-(\d)hop")
 
 
 class PoolStats(BaseModel):
@@ -70,6 +86,7 @@ class PoolStats(BaseModel):
     held_out: dict[str, int] = Field(default_factory=dict)
     contaminated: dict[str, int] = Field(default_factory=dict)  # "src->eval"
     excluded: dict[str, int] = Field(default_factory=dict)
+    filtered: dict[str, int] = Field(default_factory=dict)  # "reason:group"
     available: dict[str, int] = Field(default_factory=dict)
     sampled: dict[str, int] = Field(default_factory=dict)
     eval_sources: dict[str, int] = Field(default_factory=dict)
@@ -78,6 +95,88 @@ class PoolStats(BaseModel):
 
 def _by_source(items: Iterable[PromptItem]) -> dict[str, int]:
     return dict(Counter(item.source for item in items))
+
+
+def source_group(item: PromptItem) -> str:
+    """Sampling/reporting group: DR-Tulu items split by sub-source.
+
+    ``dr_tulu_sft`` + ``drtulu_source=openscholar`` -> ``dr_tulu_sft/openscholar``;
+    every other item -> its ``source``.
+    """
+    if item.source == DRTULU_SOURCE:
+        sub = item.metadata.get("drtulu_source")
+        return f"{DRTULU_SOURCE}/{sub}" if sub else DRTULU_SOURCE
+    return item.source
+
+
+def _by_group(items: Iterable[PromptItem]) -> dict[str, int]:
+    return dict(Counter(source_group(item) for item in items))
+
+
+def is_english(text: str, *, min_ascii_letters: float = 0.9) -> bool:
+    """Cheap script check: share of letters that are ASCII.
+
+    Catches the non-Latin-script prompts (Chinese/Japanese WebWalker, ...);
+    accented Latin names in English prompts stay well above the bar.
+    """
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return False
+    return sum(c.isascii() for c in letters) / len(letters) >= min_ascii_letters
+
+
+def musique_hops(question_id: str) -> int | None:
+    """``musique-3hop1__...`` -> 3; ``None`` for non-MuSiQue ids."""
+    match = _MUSIQUE_HOPS_RE.match(question_id)
+    return int(match.group(1)) if match else None
+
+
+def recipe_filter(
+    items: Iterable[PromptItem],
+    *,
+    drtulu_subsources: Collection[str] | None = None,
+    min_musique_hops: int = 0,
+    english_only: bool = False,
+) -> tuple[list[PromptItem], dict[str, int]]:
+    """(kept, dropped counts as "reason:group") for the v2 source rules."""
+    kept: list[PromptItem] = []
+    dropped: Counter[str] = Counter()
+    for item in items:
+        group = source_group(item)
+        if (
+            drtulu_subsources is not None
+            and item.source == DRTULU_SOURCE
+            and item.metadata.get("drtulu_source") not in drtulu_subsources
+        ):
+            dropped[f"subsource:{group}"] += 1
+            continue
+        hops = musique_hops(item.question_id)
+        if hops is not None and hops < min_musique_hops:
+            dropped[f"hops:{group}"] += 1
+            continue
+        if english_only and not is_english(item.prompt):
+            dropped[f"non_english:{group}"] += 1
+            continue
+        kept.append(item)
+    return kept, dict(dropped)
+
+
+def sample_by_group(
+    items: Sequence[PromptItem], quotas: Mapping[str, int], rng: random.Random
+) -> list[PromptItem]:
+    """``quotas[group]`` items per ``source_group``; groups not named are skipped.
+
+    Groups are visited in sorted order so the result is seeded-deterministic.
+    """
+    picked: list[PromptItem] = []
+    for group in sorted(quotas):
+        members = [it for it in items if source_group(it) == group]
+        if len(members) < quotas[group]:
+            logger.warning(
+                "group %s: only %d of %d requested", group, len(members), quotas[group]
+            )
+        picked.extend(sample_items(members, quotas[group], rng))
+    return picked
 
 
 def drtulu_items(rows: Iterable[Row]) -> list[PromptItem]:
@@ -222,7 +321,11 @@ def _sample_multihop(
     """Split ``n`` evenly across sources; a short source's quota rolls over."""
     if n is None:
         return list(items)
-    groups = {s: [it for it in items if it.source == s] for s in MULTIHOP_SOURCES}
+    # v1 order first (keeps old seeded draws identical), then any new source
+    present = {it.source for it in items}
+    sources = [s for s in MULTIHOP_SOURCES if s in present]
+    sources += sorted(present - set(MULTIHOP_SOURCES))
+    groups = {s: [it for it in items if it.source == s] for s in sources}
     groups = {s: g for s, g in groups.items() if g}
     picked: list[PromptItem] = []
     remaining = n
@@ -246,37 +349,58 @@ def build_prompt_pool(
     ngram_n: int = DEFAULT_NGRAM,
     min_overlap: float = 0.0,
     exclude: Iterable[PromptItem] = (),
+    drtulu_subsources: Collection[str] | None = None,
+    min_musique_hops: int = 0,
+    english_only: bool = False,
+    quotas: Mapping[str, int] | None = None,
+    per_source: int | None = None,
 ) -> tuple[list[PromptItem], PoolStats]:
-    """Run candidates -> dedupe -> hold-out -> decontam -> exclude -> sample."""
+    """Run candidates -> recipe filter -> dedupe -> hold-out -> decontam ->
+    exclude -> sample.
+
+    Sampling: ``quotas`` (per ``source_group``) or ``per_source`` (same n for
+    every group present) win over ``n_drtulu``/``n_multihop``.
+    """
     stats = PoolStats()
     candidates = drtulu_items(drtulu_rows) + multihop_items(multihop_questions)
-    stats.candidates = _by_source(candidates)
+    stats.candidates = _by_group(candidates)
+    candidates, stats.filtered = recipe_filter(
+        candidates,
+        drtulu_subsources=drtulu_subsources,
+        min_musique_hops=min_musique_hops,
+        english_only=english_only,
+    )
 
     items, duplicates = dedupe(candidates)
-    stats.duplicates = _by_source(duplicates)
+    stats.duplicates = _by_group(duplicates)
 
     holdout_index = build_index({RL_HOLDOUT_SOURCE: holdout_texts}, n=ngram_n)
     items, held_out = decontaminate(items, holdout_index, min_overlap=min_overlap)
-    stats.held_out = _by_source(item for item, _ in held_out)
+    stats.held_out = _by_group(item for item, _ in held_out)
 
     if eval_index is not None:
         items, dirty = decontaminate(items, eval_index, min_overlap=min_overlap)
         stats.contaminated = dict(
-            Counter(f"{item.source}->{result.source}" for item, result in dirty)
+            Counter(f"{source_group(item)}->{result.source}" for item, result in dirty)
         )
         stats.eval_sources = dict(eval_index.sources)
         stats.eval_skipped = dict(eval_index.skipped)
     items, dropped = exclude_items(items, exclude)
-    stats.excluded = _by_source(dropped)
-    stats.available = _by_source(items)
+    stats.excluded = _by_group(dropped)
+    stats.available = _by_group(items)
 
     rng = random.Random(seed)
-    drtulu = [it for it in items if it.source == DRTULU_SOURCE]
-    multihop = [it for it in items if it.source != DRTULU_SOURCE]
-    pool = sample_items(drtulu, n_drtulu, rng) + _sample_multihop(
-        multihop, n_multihop, rng
-    )
-    stats.sampled = _by_source(pool)
+    if per_source is not None and quotas is None:
+        quotas = {group: per_source for group in stats.available}
+    if quotas is not None:
+        pool = sample_by_group(items, quotas, rng)
+    else:
+        drtulu = [it for it in items if it.source == DRTULU_SOURCE]
+        multihop = [it for it in items if it.source != DRTULU_SOURCE]
+        pool = sample_items(drtulu, n_drtulu, rng) + _sample_multihop(
+            multihop, n_multihop, rng
+        )
+    stats.sampled = _by_group(pool)
     return pool, stats
 
 
@@ -287,7 +411,7 @@ def summarize(items: Sequence[PromptItem]) -> pl.DataFrame:
     return (
         pl.DataFrame(
             {
-                "source": [it.source for it in items],
+                "source": [source_group(it) for it in items],
                 "kind": [it.kind for it in items],
                 "has_answer": [it.answer is not None for it in items],
             }
@@ -308,6 +432,20 @@ def write_jsonl(items: Iterable[PromptItem], path: Path) -> None:
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument(
+        "--recipe",
+        choices=("v1", "v2"),
+        default="v1",
+        help="v1: dr-tulu all + MuSiQue/HotpotQA; v2: see module docstring",
+    )
+    p.add_argument(
+        "--quota",
+        action="append",
+        default=[],
+        metavar="GROUP=N",
+        help="items per source_group (repeatable); overrides --n-*",
+    )
+    p.add_argument("--per-source", type=int, default=None, help="N per group")
     p.add_argument("--n-drtulu", type=int, default=None, help="default: all")
     p.add_argument("--n-multihop", type=int, default=None, help="default: all")
     p.add_argument("--seed", type=int, default=0)
@@ -331,6 +469,13 @@ def _parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _parse_quota(raw: str) -> tuple[str, int]:
+    group, sep, n = raw.rpartition("=")
+    if not sep or not group:
+        raise ValueError(f"--quota {raw!r} is not GROUP=N")
+    return group, int(n)
+
+
 def main() -> None:
     args = _parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -339,9 +484,16 @@ def main() -> None:
     if not args.no_decontam:
         cache = args.index_cache or args.data_dir / f"eval_index_n{args.ngram_n}.json"
         eval_index = load_eval_index(settings, n=args.ngram_n, cache_path=cache)
+    v2 = args.recipe == "v2"
+    multihop = load_musique(settings) + (
+        load_twowiki(settings) + load_bioasq(settings)
+        if v2
+        else load_hotpotqa(settings)
+    )
+    quotas = dict(_parse_quota(q) for q in args.quota) or None
     pool, stats = build_prompt_pool(
         drtulu_rows=load_drtulu_rows(),
-        multihop_questions=load_musique(settings) + load_hotpotqa(settings),
+        multihop_questions=multihop,
         holdout_texts=load_rl_holdout_texts(),
         eval_index=eval_index,
         n_drtulu=args.n_drtulu,
@@ -350,6 +502,11 @@ def main() -> None:
         ngram_n=args.ngram_n,
         min_overlap=args.min_overlap,
         exclude=[item for path in args.exclude for item in read_items(path)],
+        drtulu_subsources=DRTULU_V2_SUBSOURCES if v2 else None,
+        min_musique_hops=V2_MIN_MUSIQUE_HOPS if v2 else 0,
+        english_only=v2,
+        quotas=quotas,
+        per_source=args.per_source,
     )
     write_jsonl(pool, args.out)
     print(stats.model_dump_json(indent=2))

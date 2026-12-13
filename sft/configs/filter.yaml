@@ -3,3 +3,23 @@ records: [runs/gen/v1]
 prompts: runs/data/prompts.jsonl
 out: runs/gen/v1/filtered.jsonl
 tokenizer: Qwen/Qwen3-4B-Instruct-2507
+
+# v2 answer rules (docs/plan/data-pipeline-v2.md Stage 3).
+# Short: exact match, else token-F1 >= 0.9, else judge "same answer"
+# (replaces F1 >= 0.6, which kept wrong dates/people).
+short_f1_threshold: 0.9
+short_judge_fallback: true
+# Long (no item rubrics): both must-haves met (binary verdicts -> 1.0),
+# a refusal subtracts. Replaces the weighted score >= 0.5.
+long_score_threshold: 0.999
+default_rubrics:
+  - criterion: "The response directly and completely answers the question asked."
+    weight: 1.0
+  - criterion: >-
+      The key claims are supported by cited sources (URLs or paper
+      references) that the response names.
+    weight: 1.0
+  - criterion: >-
+      The response states that it could not find the information or
+      refuses to answer.
+    weight: -1.0

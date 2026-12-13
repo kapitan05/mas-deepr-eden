@@ -116,6 +116,7 @@ class FilterConfig(BaseModel):
     prompts: Path
     out: Path
     stats_out: Path | None = None  # default: <out>.stats.json
+    verdicts_out: Path | None = None  # default: <out>.verdicts.jsonl
 
     # Scoring
     short_f1_threshold: float = 0.6
@@ -146,6 +147,10 @@ class FilterConfig(BaseModel):
     # Judge (OpenAI-compatible; key from MAS_SLM_API_KEY, default EMPTY)
     judge_base_url: str = "http://localhost:8000/v1"
     judge_model: str = "openai/gpt-oss-120b"
+    # Hosted judge (e.g. W&B Inference): judge_self_hosted=false and the
+    # NAME of the env var holding its key (never the key itself).
+    judge_self_hosted: bool = True
+    judge_api_key_env: str | None = None
     judge_concurrency: int = Field(default=8, ge=1)
     judge_timeout_s: float = 300.0
     judge_retry_attempts: int = Field(default=4, ge=1)
@@ -153,6 +158,9 @@ class FilterConfig(BaseModel):
 
     def stats_path(self) -> Path:
         return self.stats_out or self.out.with_suffix(".stats.json")
+
+    def verdicts_path(self) -> Path:
+        return self.verdicts_out or self.out.with_suffix(".verdicts.jsonl")
 
 
 # -- trajectories ------------------------------------------------------------
@@ -507,8 +515,11 @@ class MasDeeprJudge:
         spec = ModelSpec(
             key="sft-judge",
             model_id=cfg.judge_model,
-            family="gpt-oss",
-            self_hosted=True,  # -> Settings.slm_base_url / MAS_SLM_API_KEY
+            family="gpt-oss" if cfg.judge_self_hosted else "frontier",
+            # self-hosted -> Settings.slm_base_url / MAS_SLM_API_KEY
+            self_hosted=cfg.judge_self_hosted,
+            api_base_url=None if cfg.judge_self_hosted else cfg.judge_base_url,
+            api_key_env=cfg.judge_api_key_env,
         )
         settings = Settings(
             slm_base_url=cfg.judge_base_url,
@@ -610,9 +621,23 @@ class FilterStats(BaseModel):
     balance_drops: dict[str, int] = Field(default_factory=dict)
 
 
+class TrajectoryVerdict(BaseModel):
+    """Why one trajectory was kept or dropped (for trace inspection)."""
+
+    question_id: str
+    sample_index: int
+    source: str
+    kept: bool
+    reason: str | None = None  # trajectory-level reject reason
+    score: float | None = None
+    method: str | None = None
+    record_rejects: dict[str, list[str]] = Field(default_factory=dict)  # id->why
+
+
 class FilterResult(BaseModel):
     records: list[SFTRecord]
     stats: FilterStats
+    verdicts: list[TrajectoryVerdict] = Field(default_factory=list)
 
 
 # -- pipeline (pure given a Judge) -----------------------------------------
@@ -721,31 +746,45 @@ async def filter_records(
                 )
                 return "grading_error"
 
+    verdicts: dict[str, TrajectoryVerdict] = {
+        t.key: TrajectoryVerdict(
+            question_id=t.question_id,
+            sample_index=t.sample_index,
+            source=t.source,
+            kept=False,
+            reason=None if t.question_id in items else "no_prompt_item",
+        )
+        for t in trajectories
+    }
     gradable = [t for t in trajectories if t.question_id in items]
     outcomes = await asyncio.gather(*(_score(t) for t in gradable))
     scored: defaultdict[str, list[Scored]] = defaultdict(list)
-    for outcome in outcomes:
+    for trajectory, outcome in zip(gradable, outcomes, strict=True):
         if isinstance(outcome, str):
             traj_rejects[outcome] += 1
+            verdicts[trajectory.key].reason = outcome
         else:
             scored[outcome.trajectory.question_id].append(outcome)
+            verdicts[trajectory.key].score = round(outcome.score, 4)
+            verdicts[trajectory.key].method = outcome.method
 
     # 3: best trajectory per question
     kept: list[SFTRecord] = []
     kept_scores: defaultdict[str, list[float]] = defaultdict(list)
     methods: Counter[str] = Counter()
     for question_id, candidates in scored.items():
-        best = select_best(candidates, threshold=_threshold(items[question_id], cfg))
-        traj_rejects["below_threshold"] += sum(
-            1 for c in candidates if c.score < _threshold(items[question_id], cfg)
-        )
+        threshold = _threshold(items[question_id], cfg)
+        best = select_best(candidates, threshold=threshold)
+        for c in candidates:
+            if c.score < threshold:
+                traj_rejects["below_threshold"] += 1
+                verdicts[c.trajectory.key].reason = "below_threshold"
+            elif c is not best:
+                traj_rejects["not_best"] += 1
+                verdicts[c.trajectory.key].reason = "not_best"
         if best is None:
             continue
-        traj_rejects["not_best"] += sum(
-            1
-            for c in candidates
-            if c is not best and c.score >= _threshold(items[question_id], cfg)
-        )
+        verdict = verdicts[best.trajectory.key]
         methods[best.method] += 1
         # 4: record-level rules on the winner
         direct = is_direct(best.trajectory)
@@ -765,6 +804,7 @@ async def filter_records(
             )
             if reasons:
                 rec_rejects.update(reasons)
+                verdict.record_rejects[record.record_id] = reasons
             evaluated.append((record, reasons))
 
         tainted = False
@@ -779,11 +819,15 @@ async def filter_records(
 
         if tainted:
             traj_rejects["tainted_trajectory"] += 1
+            verdict.reason = "tainted_trajectory"
         else:
             survivors = [r for r, rs in evaluated if not rs]
             if survivors:
                 kept.extend(survivors)
                 kept_scores[best.trajectory.source].append(best.score)
+                verdict.kept = True
+            else:
+                verdict.reason = "all_records_rejected"
 
     # Rewrites carry no trajectory to grade: record rules only.
     for record in rewrites:
@@ -838,7 +882,14 @@ async def filter_records(
     stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
     stats.record_rejects = dict(rec_rejects)
     stats.balance_drops = balance
-    return FilterResult(records=kept, stats=stats)
+    kept_ids = {r.record_id for r in kept}
+    for trajectory in trajectories:
+        verdict = verdicts[trajectory.key]
+        if verdict.kept and not any(
+            r.record_id in kept_ids for r in trajectory.records
+        ):
+            verdict.kept, verdict.reason = False, "balanced_out"
+    return FilterResult(records=kept, stats=stats, verdicts=list(verdicts.values()))
 
 
 def _with_tokens(
@@ -946,6 +997,10 @@ async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterSta
     )
     atomic_write_text(
         cfg.stats_path(), json.dumps(result.stats.model_dump(), indent=2) + "\n"
+    )
+    atomic_write_text(
+        cfg.verdicts_path(),
+        "".join(v.model_dump_json() + "\n" for v in result.verdicts),
     )
     return result.stats
 

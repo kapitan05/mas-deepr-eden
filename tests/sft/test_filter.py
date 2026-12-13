@@ -375,6 +375,12 @@ async def test_filter_short_form_best_per_question(tmp_path: Path) -> None:
     assert stats.by_source["musique"].kept_questions == 2
     assert stats.source_yield == {"musique": 0.5}
     assert stats.score_methods == {"em_f1": 2}
+    verdicts = {(v.question_id, v.sample_index): v for v in result.verdicts}
+    assert len(verdicts) == 6
+    assert verdicts[("q1", 1)].kept and verdicts[("q1", 1)].score == 1.0
+    assert verdicts[("q1", 0)].reason == "below_threshold"
+    assert verdicts[("q3", 1)].reason == "not_best"
+    assert verdicts[("q4", 0)].reason == "no_prompt_item"
 
 
 async def test_filter_drops_bad_records_but_keeps_trajectory(tmp_path: Path) -> None:
@@ -397,6 +403,12 @@ async def test_filter_drops_bad_records_but_keeps_trajectory(tmp_path: Path) -> 
         "mcp_call_failed": 1,
         "browser_no_tool_calls": 1,
     }
+    (verdict,) = strict.verdicts
+    assert not verdict.kept and verdict.reason == "tainted_trajectory"
+    assert sorted(r for rs in verdict.record_rejects.values() for r in rs) == [
+        "browser_no_tool_calls",
+        "mcp_call_failed",
+    ]
     # With reject_trajectory_on_browser_error=False, clean records still survive.
     permissive = await filter_records(
         records,
@@ -567,6 +579,11 @@ async def test_run_filter_io(tmp_path: Path) -> None:
     on_disk = json.loads(cfg.stats_path().read_text())
     assert on_disk["kept_records"] == stats.kept_records == 4
     assert on_disk["by_source"]["musique"]["questions"] == 2
+    verdict_rows = [json.loads(x) for x in cfg.verdicts_path().read_text().splitlines()]
+    assert {(v["question_id"], v["kept"]) for v in verdict_rows} == {
+        ("q1", True),
+        ("q2", False),
+    }
 
 
 def test_unoffered_tool_call_and_tool_errors_rejected() -> None:

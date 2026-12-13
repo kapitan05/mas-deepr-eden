@@ -56,7 +56,12 @@ def load_items(path: str, n: int) -> Dataset:
     with Path(path).open() as handle:
         for line in handle:
             item = json.loads(line)
-            if item.get("answer") and item["source"] in ("musique", "hotpotqa"):
+            if item.get("answer") and item["source"] in (
+                "musique",
+                "hotpotqa",
+                "2wiki",
+                "bioasq",
+            ):
                 rows.append(item)
     return Dataset.from_list(
         [

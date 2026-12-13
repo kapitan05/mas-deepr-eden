@@ -15,6 +15,16 @@
 set -uo pipefail
 . "$HOME/mas-deepr-eden/jobs/sft/_common.sh"
 TEACHER=${TEACHER:-openai/gpt-oss-120b}
+TEACHER_FAMILY=${TEACHER_FAMILY:-gpt-oss}   # gpt-oss | qwen3
+TOOL_PARSER=${TOOL_PARSER:-openai}          # openai (gpt-oss) | hermes (Qwen3)
+TP=${TP:-1}                                 # 1: one replica per GPU; 2: one TP=2 replica
+MAX_LEN=${MAX_LEN:-32768}
+VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
+# Judge for the filter: default = teacher replica 0. Hosted judge (W&B
+# Inference): JUDGE_URL + JUDGE_MODEL + JUDGE_KEY_ENV (env var NAME).
+JUDGE_URL=${JUDGE_URL:-}; JUDGE_MODEL=${JUDGE_MODEL:-}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-}
+# Weights too big for the 200G home quota go to node-local disk.
+[ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
 PROMPTS=${PROMPTS:-$REPO/runs/data/prompts.jsonl}
 OUT=${OUT:-$REPO/runs/gen/v1}
 CFG=${CFG:-$REPO/sft/configs/generate.yaml}
@@ -36,16 +46,18 @@ attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
 }
 PIDS=(); URLS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
-for g in 0 1; do
+if [ "$TP" = 2 ]; then GPU_SETS=("0,1"); else GPU_SETS=(0 1); fi
+[ "$TEACHER_FAMILY" = gpt-oss ] && ATTN=$(attn gptoss) || ATTN=""
+for g in "${GPU_SETS[@]}"; do
   P=$(free_port)
   CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
-    vllm serve "$TEACHER" --port "$P" --max-model-len 32768 \
-    --gpu-memory-utilization 0.92 \
-    --enable-auto-tool-choice --tool-call-parser openai $(attn gptoss) \
-    > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log" 2>&1 &
+    vllm serve "$TEACHER" --port "$P" --max-model-len "$MAX_LEN" \
+    --gpu-memory-utilization 0.92 --tensor-parallel-size "$TP" \
+    --enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER" $ATTN $VLLM_ARGS \
+    > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log" 2>&1 &
   PIDS+=($!); URLS+=("http://localhost:$P/v1")
-  wait_http "http://localhost:$P/health" "${PIDS[-1]}" 1500 \
-    || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log"; exit 1; }
+  wait_http "http://localhost:$P/health" "${PIDS[-1]}" ${SERVE_TIMEOUT:-1500} \
+    || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log"; exit 1; }
 done
 TEACHER_URLS=$(IFS=,; echo "${URLS[*]}")
 
@@ -62,13 +74,15 @@ sleep 20; kill -0 "${PIDS[-1]}" || { echo "MCP server died"; tail -30 "$REPO/log
 # (needs WANDB_API_KEY in .env; local JSONL telemetry is always complete)
 export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} OBS_TRACE_SAMPLE=${OBS_TRACE_SAMPLE:-0.05}
 summarize() { uv run python -m mas_deepr_eden.obs.summarize "$OUT" --wandb-project "$WANDB_PROJECT" \
-  --name "gen-$SLURM_JOB_ID" --job-type generate > "$OUT/summary.stdout" 2>&1 || echo "summary failed"; }
+  --name "${RUN_NAME:-gen}-$SLURM_JOB_ID" --job-type generate --prompts "$PROMPTS" \
+  > "$OUT/summary.stdout" 2>&1 || echo "summary failed"; }
 
 # -- generate (resumable); SIGUSR1 is forwarded by generate.py's handler
 cd "$REPO"
 uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
   --set prompts="$PROMPTS" --set out_dir="$OUT" \
   --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \
+  --set teacher_family="$TEACHER_FAMILY" ${EXCHANGES:+--set exchanges_path="$EXCHANGES"} \
   --set concurrency=${CONC:-24} --set mcp_server_url="http://127.0.0.1:$MCP_PORT/mcp" &
 GPID=$!
 trap 'kill -USR1 $GPID 2>/dev/null' USR1
@@ -81,10 +95,16 @@ if [ $RC -eq 3 ]; then
 fi
 [ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
 
-# -- filter (judge = teacher replica 0); then export for LLaMA-Factory
+# -- filter (judge = teacher replica 0 unless JUDGE_URL); then export
+if [ -n "$JUDGE_URL" ]; then
+  JUDGE_SET=(--set judge_base_url="$JUDGE_URL" --set judge_model="$JUDGE_MODEL"
+             --set judge_self_hosted=false --set judge_api_key_env="$JUDGE_KEY_ENV")
+else
+  JUDGE_SET=(--set judge_base_url="${URLS[0]}" --set judge_model="$TEACHER")
+fi
 uv run python -m mas_deepr_eden.sft.filter --config "$REPO/sft/configs/filter.yaml" \
   --set records="[$OUT]" --set prompts="$PROMPTS" --set out="$OUT/filtered.jsonl" \
-  --set judge_base_url="${URLS[0]}" --set judge_model="$TEACHER" || exit 1
+  "${JUDGE_SET[@]}" || exit 1
 uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT/filtered.jsonl" \
   --out-dir "${SFT_OUT:-$REPO/runs/data/sft}" --max-tokens 24576 || exit 1
 summarize  # again: now includes judge calls and filter stats
