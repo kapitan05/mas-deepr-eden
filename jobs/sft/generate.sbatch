@@ -54,9 +54,8 @@ if [ -n "${TEACHER_URL:-}" ]; then
 else
 # FlashInfer JIT cache: node-local (home is near its 200k-file quota).
 export FLASHINFER_WORKSPACE_BASE=$LOCAL
-# Probe 2064129: OOM right after weight load (GPU 0 had 3 MB free) -- likely
-# memory still held by the previous job on the node. Wait until both GPUs
-# are empty (max 10 min) and log what was there.
+# Wait until both GPUs are empty (max 10 min) and log them. (The OOM
+# warnings after "Using MarlinExperts" are benign -- also in good runs.)
 for _ in $(seq 60); do
   USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
   [ "${USED:-0}" -lt 1000 ] && break

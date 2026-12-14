@@ -28,11 +28,8 @@ case "$ARM" in
   gptoss) export TEACHER=openai/gpt-oss-120b TEACHER_FAMILY=gpt-oss TOOL_PARSER=openai TP=1 ;;
   qwen)   export TEACHER=QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ \
                  TEACHER_FAMILY=qwen3 TOOL_PARSER=hermes TP=2 SERVE_TIMEOUT=3600 \
-                 TEACHER_HF_HOME=/tmp/$USER-hf \
-                 VLLM_USE_FLASHINFER_SAMPLER=0
+                 TEACHER_HF_HOME=/tmp/$USER-hf
           # 124 GB weights: over the home quota -> node-local disk.
-          # Sampler: probe 2064130 died JIT-building FlashInfer sampling
-          # (nvcc vs CUDA headers mismatch); PyTorch sampler avoids the JIT.
           ;;
   *) echo "unknown arm $ARM"; exit 2 ;;
 esac
