@@ -46,6 +46,12 @@ attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
 }
 PIDS=(); URLS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
+# Hosted teacher (TEACHER_URL + TEACHER_KEY_ENV, e.g. Gemini): no vLLM, no GPU.
+TEACHER_SET=()
+if [ -n "${TEACHER_URL:-}" ]; then
+  URLS=("$TEACHER_URL")
+  TEACHER_SET=(--set teacher_self_hosted=false --set teacher_api_key_env="$TEACHER_KEY_ENV")
+else
 # FlashInfer JIT cache: node-local (home is near its 200k-file quota).
 export FLASHINFER_WORKSPACE_BASE=$LOCAL
 # Probe 2064129: OOM right after weight load (GPU 0 had 3 MB free) -- likely
@@ -70,6 +76,7 @@ for g in "${GPU_SETS[@]}"; do
   wait_http "http://localhost:$P/health" "${PIDS[-1]}" ${SERVE_TIMEOUT:-1500} \
     || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log"; exit 1; }
 done
+fi  # self-hosted teacher
 TEACHER_URLS=$(IFS=,; echo "${URLS[*]}")
 
 # -- MCP tool server (wiki_paper scope needs no SearXNG; fetch_page needs
@@ -94,6 +101,7 @@ uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
   --set prompts="$PROMPTS" --set out_dir="$OUT" \
   --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \
   --set teacher_family="$TEACHER_FAMILY" ${EXCHANGES:+--set exchanges_path="$EXCHANGES"} \
+  "${TEACHER_SET[@]}" \
   --set concurrency=${CONC:-24} --set mcp_server_url="http://127.0.0.1:$MCP_PORT/mcp" &
 GPID=$!
 trap 'kill -USR1 $GPID 2>/dev/null' USR1

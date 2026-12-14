@@ -102,6 +102,10 @@ class GenerateConfig(BaseModel):
     teacher_model: str = "openai/gpt-oss-120b"
     teacher_key: str = "teacher"
     teacher_family: str = "gpt-oss"
+    # Hosted teacher (e.g. Gemini's OpenAI-compatible endpoint): false + the
+    # NAME of the env var holding its key; teacher_base_urls = that endpoint.
+    teacher_self_hosted: bool = True
+    teacher_api_key_env: str | None = None
     teacher_base_urls: list[str] = Field(
         default_factory=lambda: ["http://localhost:8000/v1"], min_length=1
     )
@@ -775,7 +779,10 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
         key=cfg.teacher_key,
         model_id=cfg.teacher_model,
         family=cfg.teacher_family,
-        self_hosted=True,  # -> Settings.slm_base_url / MAS_SLM_API_KEY
+        # self-hosted -> Settings.slm_base_url / MAS_SLM_API_KEY; hosted ->
+        # api_base_url + api_key_env (one pipeline per URL either way)
+        self_hosted=cfg.teacher_self_hosted,
+        api_key_env=cfg.teacher_api_key_env,
         supports_native_tools=True,
         supports_code_exec=cfg.supports_code_exec,
     )
@@ -820,7 +827,9 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
                     max_tool_calls_per_query=cfg.max_tool_calls_per_query,
                 )
                 pipeline = build_pipeline(
-                    spec=spec,
+                    spec=spec
+                    if cfg.teacher_self_hosted
+                    else spec.model_copy(update={"api_base_url": base_url}),
                     settings=settings,
                     tracker=tracker,
                     prefer_compiled=cfg.prefer_compiled,
