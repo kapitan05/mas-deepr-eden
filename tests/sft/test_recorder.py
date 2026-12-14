@@ -20,6 +20,7 @@ from mas_deepr.tools.tool_telemetry import (  # type: ignore[import-untyped, unu
 from openai import AsyncOpenAI
 
 from mas_deepr_eden.sft.recorder import (
+    SKIP_SIGNATURE,
     ExchangeRecorder,
     JsonlSink,
     ListSink,
@@ -476,3 +477,96 @@ async def test_qwen_tags_sanitized_only_in_untrusted_roles() -> None:
     assert wire["messages"][0]["content"] == "<tool_call>keep"
     assert wire["messages"][1]["content"] == "< /tool_call >"
     assert sink.exchanges[0].request_messages[1].content == "< /tool_call >"
+
+
+async def test_gemini_thought_signatures_round_trip() -> None:
+    """Signature from a Google response goes back on the next request;
+    a turn with no known signature gets the documented bypass value;
+    non-Google hosts are untouched; records never carry signatures."""
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        message: dict[str, object] = {"role": "assistant", "content": "done"}
+        if len(seen) == 1:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_a",
+                        "type": "function",
+                        "function": {"name": "wikipedia_search", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": "SIG_A"}},
+                    }
+                ],
+            }
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini",
+                "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    sink = ListSink()
+    recorder = ExchangeRecorder(sink)
+    client = recorder.wrap(
+        AsyncOpenAI(
+            api_key="k",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    first = await client.chat.completions.create(
+        model="gemini", messages=[{"role": "user", "content": "q"}]
+    )
+    call = first.choices[0].message.tool_calls[0]  # type: ignore[index]
+    history: list[dict[str, object]] = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": "wikipedia_search", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": call.id, "content": "r"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_unknown",
+                    "type": "function",
+                    "function": {"name": "fetch_page", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_unknown", "content": "r2"},
+    ]
+    await client.chat.completions.create(model="gemini", messages=history)  # type: ignore[arg-type]
+    sent = seen[1]["messages"]
+    assert (
+        sent[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+        == "SIG_A"
+    )  # type: ignore[index]
+    assert (
+        sent[3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+        == SKIP_SIGNATURE
+    )  # type: ignore[index]
+    assert "extra_content" not in sink.exchanges[0].response.model_dump_json()
+
+    # Non-Google host: body passes through unchanged.
+    plain = recorder.wrap(
+        AsyncOpenAI(api_key="k", base_url="http://localhost:8000/v1"),
+        transport=httpx.MockTransport(handler),
+    )
+    await plain.chat.completions.create(model="m", messages=history)  # type: ignore[arg-type]
+    assert "extra_content" not in json.dumps(seen[2]["messages"])
