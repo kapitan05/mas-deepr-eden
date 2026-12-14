@@ -46,6 +46,17 @@ attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
 }
 PIDS=(); URLS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
+# FlashInfer JIT cache: node-local (home is near its 200k-file quota).
+export FLASHINFER_WORKSPACE_BASE=$LOCAL
+# Probe 2064129: OOM right after weight load (GPU 0 had 3 MB free) -- likely
+# memory still held by the previous job on the node. Wait until both GPUs
+# are empty (max 10 min) and log what was there.
+for _ in $(seq 60); do
+  USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
+  [ "${USED:-0}" -lt 1000 ] && break
+  echo "GPU busy (max used ${USED} MiB), waiting"; sleep 10
+done
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv
 if [ "$TP" = 2 ]; then GPU_SETS=("0,1"); else GPU_SETS=(0 1); fi
 [ "$TEACHER_FAMILY" = gpt-oss ] && ATTN=$(attn gptoss) || ATTN=""
 for g in "${GPU_SETS[@]}"; do
