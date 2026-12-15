@@ -39,6 +39,14 @@ export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
 [ -d "$HOME/mas-deepr" ] || git clone https://github.com/kapitan05/mas-deepr.git "$HOME/mas-deepr"
 (cd "$HOME/mas-deepr" && git fetch -q && git checkout -q "$MAS_DEEPR_REV") || exit 1
 echo "mas-deepr rev $MAS_DEEPR_REV"
+# Test an unpushed mas-deepr: MAS_DEEPR_SRC=<dir>/src shadows the locked one.
+if [ -n "${MAS_DEEPR_SRC:-}" ]; then
+  test -d "$MAS_DEEPR_SRC/mas_deepr" || { echo "no mas_deepr in $MAS_DEEPR_SRC"; exit 1; }
+  export PYTHONPATH=$MAS_DEEPR_SRC; echo "mas-deepr overlay $MAS_DEEPR_SRC"
+fi
+(cd "$REPO" && uv run python -c "from mas_deepr.config import Settings as S; s = S(); \
+print('tool budget', s.max_tool_calls_total, 'fetch chars', s.fetch_max_chars)") \
+  || { echo "mas-deepr too old: no max_tool_calls_total"; exit 1; }
 
 attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
   local b=${ATTN_BACKEND:-$(cat "$REPO/runs/vllm_backend_$1" 2>/dev/null)}

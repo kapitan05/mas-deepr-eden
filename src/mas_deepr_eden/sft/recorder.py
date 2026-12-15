@@ -203,6 +203,35 @@ def sanitize_chat_body(raw: bytes) -> bytes:
     return json.dumps(clean_data, ensure_ascii=False).encode()
 
 
+def require_first_search(raw: bytes) -> bytes:
+    """``tool_choice="required"`` on a Browser's first request.
+
+    Teachers sometimes answer a sub-question from memory. Only requests that
+    offer retrieval tools and hold no tool call yet are changed, so a Browser
+    must search once and is free afterwards. Generation only; the recorded
+    conversation has the same shape as an unforced one.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict) or data.get("tool_choice") == "none":
+        return raw
+    names = [
+        str((t.get("function") or {}).get("name", ""))
+        for t in data.get("tools") or []
+        if isinstance(t, dict)
+    ]
+    if not any(n == "fetch_page" or n.endswith("_search") for n in names):
+        return raw
+    if any(
+        isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls"))
+        for m in data.get("messages") or []
+    ):
+        return raw
+    return json.dumps({**data, "tool_choice": "required"}, ensure_ascii=False).encode()
+
+
 class ThoughtSignatureCache:
     """Bounded tool-call-id -> Gemini thought signature map (thread-safe)."""
 
@@ -297,9 +326,12 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         self,
         inner: httpx.AsyncBaseTransport,
         signatures: ThoughtSignatureCache | None = None,
+        *,
+        force_first_search: bool = False,
     ) -> None:
         self._inner = inner
         self._signatures = signatures
+        self._force_first_search = force_first_search
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         is_chat = request.method == "POST" and request.url.path.endswith(
@@ -313,6 +345,8 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         if is_chat:
             raw = await request.aread()
             clean = sanitize_chat_body(raw)
+            if self._force_first_search:
+                clean = require_first_search(clean)
             request.extensions[_EXT_CLEAN_BODY] = clean
             wire = attach_signatures(clean, self._signatures) if google else clean  # type: ignore[arg-type]
             if wire is not raw:
@@ -414,8 +448,9 @@ class ExchangeRecorder:
     the factory patch is undone.
     """
 
-    def __init__(self, sink: ExchangeSink) -> None:
+    def __init__(self, sink: ExchangeSink, *, force_first_search: bool = False) -> None:
         self._sink = sink
+        self._force_first_search = force_first_search
         self._seq = itertools.count()
         self._lock = threading.Lock()
         self.n_recorded = 0
@@ -436,7 +471,9 @@ class ExchangeRecorder:
             )
         )
         return DefaultAsyncHttpxClient(
-            transport=_SanitizingTransport(inner, self.signatures),
+            transport=_SanitizingTransport(
+                inner, self.signatures, force_first_search=self._force_first_search
+            ),
             event_hooks={
                 "request": [self._on_request],
                 "response": [self._on_response],

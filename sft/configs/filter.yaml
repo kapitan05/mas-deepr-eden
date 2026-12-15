@@ -9,6 +9,8 @@ tokenizer: Qwen/Qwen3-4B-Instruct-2507
 # (replaces F1 >= 0.6, which kept wrong dates/people).
 short_f1_threshold: 0.9
 short_judge_fallback: true
+# List questions (BioASQ): F1 over items (any synonym counts) >= 0.8, else judge.
+list_f1_threshold: 0.8
 # Long (no item rubrics): both must-haves met (binary verdicts -> 1.0),
 # a refusal subtracts. Replaces the weighted score >= 0.5.
 long_score_threshold: 0.999

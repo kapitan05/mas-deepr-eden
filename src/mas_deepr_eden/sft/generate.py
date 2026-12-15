@@ -124,7 +124,11 @@ class GenerateConfig(BaseModel):
     prefer_compiled: bool = False  # compiled browser prompt embeds a wiki dump
     max_sub_queries: int = 4
     max_tool_calls_per_query: int = 8
-    fetch_max_chars: int = 8000
+    # Per question over all Browsers, = mas-deepr default and GRPO (DR-Tulu: 10).
+    max_tool_calls_total: int | None = Field(default=10, ge=1)
+    fetch_max_chars: int = 5000
+    # The Browser's first turn must be a search (tool_choice="required").
+    force_first_search: bool = True
     include_compressor: bool = False
 
     # Sampling
@@ -811,7 +815,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
         if cfg.exchanges_path is not None:
             tee = stack.enter_context(JsonlSink(cfg.exchanges_path)).write
         sink = BucketSink(tee)
-        recorder = ExchangeRecorder(sink)
+        recorder = ExchangeRecorder(sink, force_first_search=cfg.force_first_search)
         pipelines: list[PipelineFn] = []
         with recorder.install():
             for base_url in cfg.teacher_base_urls:
@@ -825,6 +829,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
                     fetch_max_chars=cfg.fetch_max_chars,
                     max_sub_queries=cfg.max_sub_queries,
                     max_tool_calls_per_query=cfg.max_tool_calls_per_query,
+                    max_tool_calls_total=cfg.max_tool_calls_total,
                 )
                 pipeline = build_pipeline(
                     spec=spec

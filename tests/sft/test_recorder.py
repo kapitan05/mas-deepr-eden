@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -552,15 +553,15 @@ async def test_gemini_thought_signatures_round_trip() -> None:
         {"role": "tool", "tool_call_id": "call_unknown", "content": "r2"},
     ]
     await client.chat.completions.create(model="gemini", messages=history)  # type: ignore[arg-type]
-    sent = seen[1]["messages"]
+    sent = cast(list[Any], seen[1]["messages"])
     assert (
         sent[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
         == "SIG_A"
-    )  # type: ignore[index]
+    )
     assert (
         sent[3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
         == SKIP_SIGNATURE
-    )  # type: ignore[index]
+    )
     assert "extra_content" not in sink.exchanges[0].response.model_dump_json()
 
     # Non-Google host: body passes through unchanged.
@@ -570,3 +571,24 @@ async def test_gemini_thought_signatures_round_trip() -> None:
     )
     await plain.chat.completions.create(model="m", messages=history)  # type: ignore[arg-type]
     assert "extra_content" not in json.dumps(seen[2]["messages"])
+
+
+def test_require_first_search_only_on_first_browser_request() -> None:
+    from mas_deepr_eden.sft.recorder import require_first_search
+
+    def body(tool: str, *extra: dict[str, object], **top: object) -> bytes:
+        messages = [{"role": "user", "content": "q"}, *extra]
+        tools = [{"type": "function", "function": {"name": tool}}]
+        return json.dumps({"messages": messages, "tools": tools, **top}).encode()
+
+    first = body("wikipedia_search", tool_choice="auto")
+    assert json.loads(require_first_search(first))["tool_choice"] == "required"
+    later = body("wikipedia_search", {"role": "tool", "content": "r"})
+    unchanged = (
+        later,
+        body("run_python"),  # Synthesizer's code tool
+        body("fetch_page", tool_choice="none"),
+        json.dumps({"messages": [{"role": "user", "content": "q"}]}).encode(),
+    )
+    for raw in unchanged:
+        assert require_first_search(raw) is raw

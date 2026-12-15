@@ -2,6 +2,8 @@
 # Trace-health probe, one teacher arm per job (docs/plan/trace-probe.md).
 #   sbatch jobs/verify/probe.sbatch gptoss      # gpt-oss-120b, 2 replicas
 #   sbatch jobs/verify/probe.sbatch qwen        # Qwen3-235B AWQ, TP=2
+#   sbatch jobs/verify/probe.sbatch qwen "" v2 ~/mas-deepr-parity/src
+# (arg 3: output tag; arg 4: unpushed mas-deepr source to test)
 # Args, not --export (that leaves jobs held on Eden). Same fixed judge for
 # both arms (gpt-oss-20b on W&B Inference, != either teacher).
 #SBATCH -A 22-stud-2627-z
@@ -16,11 +18,13 @@ set -uo pipefail
 ARM=${1:?arm: gptoss|qwen}
 REPO=$HOME/mas-deepr-eden
 export PROMPTS=${2:-$REPO/runs/data/probe50.jsonl}
-export OUT=$REPO/runs/gen/probe-$ARM
+NAME=$ARM${3:+-$3}
+export MAS_DEEPR_SRC=${4:-}
+export OUT=$REPO/runs/gen/probe-$NAME
 export EXCHANGES=$OUT/exchanges.jsonl
 export CFG=$REPO/jobs/verify/probe.yaml
-export SFT_OUT=$REPO/runs/verify/probe-sft-$ARM
-export RUN_NAME=probe-$ARM
+export SFT_OUT=$REPO/runs/verify/probe-sft-$NAME
+export RUN_NAME=probe-$NAME
 export CONC=16 OBS_TRACE_SAMPLE=1.0
 export JUDGE_URL=https://api.inference.wandb.ai/v1 JUDGE_MODEL=openai/gpt-oss-20b
 export JUDGE_KEY_ENV=WANDB_API_KEY
