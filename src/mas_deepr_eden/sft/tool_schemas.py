@@ -48,8 +48,8 @@ _FALLBACK: dict[str, tuple[str, str, str]] = {
         "Encyclopedic search query.",
     ),
     "semantic_scholar_search": (
-        "Search academic papers via Semantic Scholar and return titles, URLs, "
-        "and abstracts.",
+        "Search inside academic papers and return the passages that best match "
+        "the query, with paper titles and URLs.",
         "query",
         "Academic search query.",
     ),
