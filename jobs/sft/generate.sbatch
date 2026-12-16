@@ -3,7 +3,10 @@
 # overlap, so one job does: teacher (Qwen3-235B AWQ over both GPUs) + MCP tool
 # server + generate.py + filter.py (judge = gpt-oss-120b on W&B, not the
 # teacher). gpt-oss-120b is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
-# generate.py exits 3 and this script resubmits itself.
+# generate.py exits 3; submit again to continue (finished questions are skipped).
+#   sbatch jobs/sft/generate.sbatch                                # full pool
+#   sbatch --time=02:00:00 jobs/sft/generate.sbatch runs/data/pilot500.jsonl
+# Same OUT for both, so a good pilot counts towards the full run.
 #SBATCH -A 22-stud-2627-z
 #SBATCH -p student
 #SBATCH --gres=gpu:rtx6000:2
@@ -30,8 +33,10 @@ JUDGE_URL=${JUDGE_URL:-https://api.inference.wandb.ai/v1}
 JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
 # Weights too big for the 200G home quota go to node-local disk.
 [ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
-PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
+PROMPTS=${1:-${PROMPTS:-runs/data/prompts_v2.jsonl}}
+case "$PROMPTS" in /*) ;; *) PROMPTS=$REPO/$PROMPTS ;; esac   # jobs cd around
 OUT=${OUT:-$REPO/runs/gen/v2}
+EXCHANGES=${EXCHANGES:-$OUT/exchanges.jsonl}   # raw calls, for the trace checks
 CFG=${CFG:-$REPO/sft/configs/generate.yaml}
 # MCP script from the same mas-deepr commit the library is locked to.
 LOCKED_REV=$(grep -m1 -o 'kapitan05/mas-deepr.git[^"]*#[0-9a-f]\{40\}' "$REPO/uv.lock" | sed 's/.*#//')
