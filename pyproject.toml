@@ -21,7 +21,7 @@ requires = ["uv_build>=0.11.29,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.sources]
-mas-deepr = { git = "https://github.com/kapitan05/mas-deepr.git", rev = "7f720a655839cadc8ddbb4278e338bf0d9b2357f" }  # main after PR #47
+mas-deepr = { git = "https://github.com/kapitan05/mas-deepr.git", rev = "7c4ad7e5940382b1fc60608027f64c31ab518a53" }  # main after PR #48
 
 [dependency-groups]
 dev = [

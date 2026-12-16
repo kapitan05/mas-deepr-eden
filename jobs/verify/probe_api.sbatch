@@ -2,7 +2,7 @@
 # Trace-health probe with a HOSTED teacher (no GPU): Gemini via its
 # OpenAI-compatible endpoint. Same prompts, tools, filter and W&B tables as
 # probe.sbatch, so arms compare 1:1.
-#   sbatch jobs/verify/probe_api.sbatch [MODEL] [PROMPTS]   (default gemini-2.5-flash)
+#   sbatch jobs/verify/probe_api.sbatch [MODEL] [PROMPTS] [TAG]   (default gemini-2.5-flash)
 # Needs GEMINI_API_KEY in ~/mas-deepr-eden/.env (chmod 600; never in logs).
 #SBATCH -A 22-stud-2627-z
 #SBATCH -p student
@@ -17,11 +17,12 @@ MODEL=${1:-gemini-2.5-flash}
 grep -q '^GEMINI_API_KEY=.' "$REPO/.env" || { echo "GEMINI_API_KEY missing in .env"; exit 1; }
 ARM=$(echo "$MODEL" | tr -c 'a-zA-Z0-9.\n' '-')
 export PROMPTS=${2:-$REPO/runs/data/probe50.jsonl}
-export OUT=$REPO/runs/gen/probe-$ARM
+NAME=$ARM${3:+-$3}
+export OUT=$REPO/runs/gen/probe-$NAME
 export EXCHANGES=$OUT/exchanges.jsonl
 export CFG=$REPO/jobs/verify/probe.yaml
-export SFT_OUT=$REPO/runs/verify/probe-sft-$ARM
-export RUN_NAME=probe-$ARM
+export SFT_OUT=$REPO/runs/verify/probe-sft-$NAME
+export RUN_NAME=probe-$NAME
 export CONC=${CONC:-8} OBS_TRACE_SAMPLE=1.0
 export TEACHER=$MODEL TEACHER_FAMILY=frontier
 export TEACHER_URL=https://generativelanguage.googleapis.com/v1beta/openai/

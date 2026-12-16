@@ -54,8 +54,8 @@ _FALLBACK: dict[str, tuple[str, str, str]] = {
         "Academic search query.",
     ),
     "pubmed_search": (
-        "Search biomedical literature via PubMed and return titles, URLs, and "
-        "authors/year.",
+        "Search biomedical literature via PubMed and return titles, URLs, "
+        "authors/year, and abstracts.",
         "query",
         "Biomedical search query.",
     ),

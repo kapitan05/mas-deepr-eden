@@ -53,7 +53,12 @@ def _exchanges() -> list[dict[str, Any]]:
     return [
         # q1: clean
         _ex(
-            "q1", BROWSER, tools=offered, calls=["wikipedia_search"], prompt_tokens=3000
+            "q1",
+            BROWSER,
+            tools=offered,
+            calls=["wikipedia_search"],
+            content="I need the birthplace.",
+            prompt_tokens=3000,
         ),
         _ex("q1", BROWSER, tools=offered, prompt_tokens=5000),
         _ex("q1", SYNTH, tools=[], content="FINAL ANSWER: x"),
@@ -124,6 +129,7 @@ def test_trace_rows_flag_each_flaw() -> None:
     assert summary["musique"]["gates_ok"] is True
     bad = summary["dr_tulu_sft/openscholar"]
     assert bad["invalid_call_pct"] == 50.0
+    assert bad["calls_without_reason_pct"] == 100.0
     assert bad["gates_ok"] is False
     assert "invalid_call_pct" in bad["gates_failed"]
     assert "yield_pct" in bad["gates_failed"]

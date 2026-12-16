@@ -127,6 +127,10 @@ def normalize_message(message: WireMessage) -> ChatMessage:
         content = "".join(parts)
     else:
         content = message.content
+    if content and message.tool_calls:
+        # The server keeps the newline before <tool_call>; the chat template
+        # adds its own.
+        content = content.rstrip()
     return ChatMessage.model_validate(
         {
             "role": role,
@@ -209,7 +213,9 @@ def require_first_search(raw: bytes) -> bytes:
     Teachers sometimes answer a sub-question from memory. Only requests that
     offer retrieval tools and hold no tool call yet are changed, so a Browser
     must search once and is free afterwards. Generation only; the recorded
-    conversation has the same shape as an unforced one.
+    conversation has the same shape as an unforced one. Used as a second try
+    (see ``_SanitizingTransport``): forced decoding writes only the call,
+    without the reason the prompt asks for.
     """
     try:
         data = json.loads(raw)
@@ -230,6 +236,18 @@ def require_first_search(raw: bytes) -> bytes:
     ):
         return raw
     return json.dumps({**data, "tool_choice": "required"}, ensure_ascii=False).encode()
+
+
+def has_tool_call(raw: bytes) -> bool:
+    """Whether a chat/completions response calls a tool (also as raw text,
+    which mas-deepr's guard turns into a real call)."""
+    try:
+        message = json.loads(raw)["choices"][0]["message"]
+    except (ValueError, LookupError, TypeError):
+        return True  # not a reply we can judge: leave it alone
+    return bool(message.get("tool_calls")) or "<tool_call>" in str(
+        message.get("content") or ""
+    )
 
 
 class ThoughtSignatureCache:
@@ -318,6 +336,18 @@ def attach_signatures(raw: bytes, cache: ThoughtSignatureCache) -> bytes:
     return json.dumps({**data, "messages": new_messages}, ensure_ascii=False).encode()
 
 
+def _with_body(request: httpx.Request, body: bytes) -> httpx.Request:
+    headers = request.headers.copy()
+    headers["Content-Length"] = str(len(body))
+    return httpx.Request(
+        method=request.method,
+        url=request.url,
+        headers=headers,
+        content=body,
+        extensions=dict(request.extensions),
+    )
+
+
 class _SanitizingTransport(httpx.AsyncBaseTransport):
     """Sanitizes chat request bodies via public ``httpx.Request`` rebuilding;
     on Google hosts also round-trips Gemini thought signatures."""
@@ -332,6 +362,7 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         self._inner = inner
         self._signatures = signatures
         self._force_first_search = force_first_search
+        self.forced_searches = 0
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         is_chat = request.method == "POST" and request.url.path.endswith(
@@ -345,21 +376,27 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         if is_chat:
             raw = await request.aread()
             clean = sanitize_chat_body(raw)
-            if self._force_first_search:
-                clean = require_first_search(clean)
             request.extensions[_EXT_CLEAN_BODY] = clean
             wire = attach_signatures(clean, self._signatures) if google else clean  # type: ignore[arg-type]
             if wire is not raw:
-                headers = request.headers.copy()
-                headers["Content-Length"] = str(len(wire))
-                request = httpx.Request(
-                    method=request.method,
-                    url=request.url,
-                    headers=headers,
-                    content=wire,
-                    extensions=dict(request.extensions),
-                )
-        response = await self._inner.handle_async_request(request)
+                request = _with_body(request, wire)
+            forced = require_first_search(clean) if self._force_first_search else clean
+            if forced is not clean:
+                # First Browser turn: let it write its reason and pick a call
+                # freely; force a call only if it made none.
+                response = await self._inner.handle_async_request(request)
+                if response.status_code == 200 and not has_tool_call(
+                    await response.aread()
+                ):
+                    self.forced_searches += 1
+                    await response.aclose()
+                    response = await self._inner.handle_async_request(
+                        _with_body(request, forced)
+                    )
+            else:
+                response = await self._inner.handle_async_request(request)
+        else:
+            response = await self._inner.handle_async_request(request)
         if not google or response.status_code != 200:
             return response
         body = await response.aread()  # decoded; rebuild without encoding hdrs

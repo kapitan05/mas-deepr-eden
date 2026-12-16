@@ -592,3 +592,42 @@ def test_require_first_search_only_on_first_browser_request() -> None:
     )
     for raw in unchanged:
         assert require_first_search(raw) is raw
+
+
+@pytest.mark.parametrize("first_calls", [True, False])
+async def test_search_is_forced_only_if_the_first_turn_makes_no_call(
+    first_calls: bool,
+) -> None:
+    choices: list[object] = []
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "wikipedia_search", "arguments": "{}"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        choice = json.loads(request.content).get("tool_choice")
+        choices.append(choice)
+        if choice == "required":
+            return _completion(
+                {"role": "assistant", "content": "", "tool_calls": [call]}
+            )
+        message: dict[str, object] = {"role": "assistant", "content": "I need X.\n"}
+        return _completion(
+            {**message, "tool_calls": [call]} if first_calls else message
+        )
+
+    sink = ListSink()
+    recorder = ExchangeRecorder(sink, force_first_search=True)
+    client = _client(recorder, httpx.MockTransport(handler))
+    reply = await client.chat.completions.create(
+        model="m",
+        messages=[{"role": "user", "content": "q"}],
+        tools=[{"type": "function", "function": {"name": "wikipedia_search"}}],
+    )
+    assert reply.choices[0].message.tool_calls
+    assert choices == ([None] if first_calls else [None, "required"])
+    assert len(sink.exchanges) == 1  # the unforced try is not recorded
+    assert sink.exchanges[0].response.tool_calls
+    if first_calls:  # the newline before <tool_call> is dropped
+        assert sink.exchanges[0].response.content == "I need X."

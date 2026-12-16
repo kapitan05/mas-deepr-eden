@@ -52,6 +52,7 @@ GATES: tuple[Gate, ...] = (
     Gate("length_finishes", "<=", 0.0),
     Gate("final_turn_leak_pct", "<", 5.0),
     Gate("browser_no_tool_calls_pct", "<", 5.0),
+    Gate("calls_without_reason_pct", "<", 10.0),
     Gate("yield_pct", ">=", 60.0),
 )
 
@@ -74,6 +75,8 @@ class _Trace:
     final_turn_leaks: int = 0
     browser_requests_with_tools: int = 0
     browser_runs_without_calls: int = 0
+    call_turns: int = 0
+    call_turns_without_reason: int = 0
 
 
 def _called(response: Mapping[str, Any]) -> list[str]:
@@ -109,6 +112,10 @@ def traces_from_exchanges(rows: Iterable[Row]) -> dict[str, _Trace]:
         trace.invalid_calls.update(n for n in called if n not in offered)
         if ex.get("finish_reason") == "length":
             trace.length_finishes += 1
+        if called:
+            trace.call_turns += 1
+            if not str(response.get("content") or "").strip():
+                trace.call_turns_without_reason += 1
         if role == "browser":
             if offered:
                 trace.browser_requests_with_tools += 1
@@ -186,6 +193,8 @@ def trace_rows(
                 "final_turns": t.final_turns,
                 "final_turn_leaks": t.final_turn_leaks,
                 "browser_no_tool_calls": t.browser_runs_without_calls,
+                "call_turns": t.call_turns,
+                "call_turns_without_reason": t.call_turns_without_reason,
                 "kept": bool(verdict.get("kept")) if verdict else None,
                 "reject_reason": (verdict or {}).get("reason") or "",
                 "record_rejects": ",".join(reasons),
@@ -234,6 +243,10 @@ def source_summary(rows: Iterable[Row]) -> dict[str, Row]:
             ),
             "browser_no_tool_calls_pct": _pct(
                 sum(r["browser_no_tool_calls"] for r in items), len(items)
+            ),
+            "calls_without_reason_pct": _pct(
+                sum(r["call_turns_without_reason"] for r in items),
+                sum(r["call_turns"] for r in items),
             ),
             "yield_pct": _pct(sum(bool(r["kept"]) for r in graded), len(graded)),
             "graded": len(graded),

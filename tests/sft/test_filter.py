@@ -253,6 +253,27 @@ def test_failed_last_call_tolerated_only_with_evidence(failure: str) -> None:
     assert reasons(hit, failure, failure)  # two failures
 
 
+def test_sources_must_have_been_shown() -> None:
+    hit = '[{"url": "https://en.wikipedia.org/wiki/Ed_Hunt_(director)"}]'
+
+    def reasons(role: str, final: str, shown: str = hit) -> list[str]:
+        record = _rec("q", role, final, middle=[_call(), _tool(shown)])
+        record = record.model_copy(update={"tools": _rec("q", "browser", "").tools})
+        return record_reject_reasons(
+            record, require_final_answer=False, require_shown_sources=True
+        )
+
+    page = "https://en.wikipedia.org/wiki/Ed_Hunt_(director)"
+    assert reasons("browser", f"Hunt ([{page}]({page})).") == []
+    assert reasons("browser", "It is October 26, 2023.") == ["uncited_finding"]
+    assert reasons("browser", f"{page} and https://made.up/x") == ["unseen_url"]
+    assert reasons("synthesizer", "https://made.up/x") == ["unseen_url"]
+    assert reasons("synthesizer", "FINAL ANSWER: 4") == []
+    escaped = '[{"url": "https://en.wikipedia.org/wiki/A_\\u2013_B"}]'
+    cited = "https://en.wikipedia.org/wiki/A_%E2%80%93_B"
+    assert reasons("browser", cited, escaped) == []
+
+
 def test_short_judge_prompt_and_verdict() -> None:
     prompt = short_judge_prompt(
         question="Where?",

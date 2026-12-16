@@ -1,8 +1,9 @@
 # FilterConfig defaults; generate.sbatch overrides records/prompts/out/judge.
-records: [runs/gen/v1]
-prompts: runs/data/prompts.jsonl
-out: runs/gen/v1/filtered.jsonl
+records: [runs/gen/v2]
+prompts: runs/data/prompts_v2.jsonl
+out: runs/gen/v2/filtered.jsonl
 tokenizer: Qwen/Qwen3-4B-Instruct-2507
+max_tokens: 16384  # = cutoff_len in qwen3-4b-sft.yaml (DR-Tulu: 16384)
 
 # v2 answer rules (docs/plan/data-pipeline-v2.md Stage 3).
 # Short: exact match, else token-F1 >= 0.9, else judge "same answer"
@@ -14,6 +15,8 @@ list_f1_threshold: 0.8
 # Keep a trace whose only failure is the last tool call (no call was left to
 # recover with), if earlier calls returned evidence.
 allow_failed_last_call: true
+# A finding must cite a URL from its own input; invented URLs reject the trace.
+require_shown_sources: true
 # Long (no item rubrics): both must-haves met (binary verdicts -> 1.0),
 # a refusal subtracts. Replaces the weighted score >= 0.5.
 long_score_threshold: 0.999

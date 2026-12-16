@@ -1,7 +1,8 @@
 #!/bin/bash
 # Colocated teacher generation: the 2-GPU cap means teacher and training can't
-# overlap, so one job does: 2x teacher replica (1 per GPU) + MCP tool server
-# + generate.py + filter.py (judge = teacher). Resumable: on SIGUSR1/TERM
+# overlap, so one job does: teacher (Qwen3-235B AWQ over both GPUs) + MCP tool
+# server + generate.py + filter.py (judge = gpt-oss-20b on W&B, not the
+# teacher). gpt-oss-120b is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
 # generate.py exits 3 and this script resubmits itself.
 #SBATCH -A 22-stud-2627-z
 #SBATCH -p student
@@ -14,24 +15,30 @@
 #SBATCH -o /home2/faculty/mrazantsau/mas-deepr-eden/logs/%x-%j.out
 set -uo pipefail
 . "$HOME/mas-deepr-eden/jobs/sft/_common.sh"
-TEACHER=${TEACHER:-openai/gpt-oss-120b}
-TEACHER_FAMILY=${TEACHER_FAMILY:-gpt-oss}   # gpt-oss | qwen3
-TOOL_PARSER=${TOOL_PARSER:-openai}          # openai (gpt-oss) | hermes (Qwen3)
-TP=${TP:-1}                                 # 1: one replica per GPU; 2: one TP=2 replica
+# 124 GB weights: over the home quota -> node-local disk.
+if [ -z "${TEACHER:-}" ]; then
+  TEACHER=QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ
+  TEACHER_HF_HOME=${TEACHER_HF_HOME:-/tmp/$USER-hf}; SERVE_TIMEOUT=${SERVE_TIMEOUT:-3600}
+fi
+TEACHER_FAMILY=${TEACHER_FAMILY:-qwen3}     # gpt-oss | qwen3
+TOOL_PARSER=${TOOL_PARSER:-hermes}          # openai (gpt-oss) | hermes (Qwen3)
+TP=${TP:-2}                                 # 1: one replica per GPU; 2: one TP=2 replica
 MAX_LEN=${MAX_LEN:-32768}
 VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
-# Judge for the filter: default = teacher replica 0. Hosted judge (W&B
-# Inference): JUDGE_URL + JUDGE_MODEL + JUDGE_KEY_ENV (env var NAME).
-JUDGE_URL=${JUDGE_URL:-}; JUDGE_MODEL=${JUDGE_MODEL:-}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-}
+# Judge for the filter: hosted, never the teacher. JUDGE_KEY_ENV = env var NAME.
+JUDGE_URL=${JUDGE_URL:-https://api.inference.wandb.ai/v1}
+JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-20b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
 # Weights too big for the 200G home quota go to node-local disk.
 [ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
-PROMPTS=${PROMPTS:-$REPO/runs/data/prompts.jsonl}
-OUT=${OUT:-$REPO/runs/gen/v1}
+PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
+OUT=${OUT:-$REPO/runs/gen/v2}
 CFG=${CFG:-$REPO/sft/configs/generate.yaml}
 # MCP script from the same mas-deepr commit the library is locked to.
 LOCKED_REV=$(grep -m1 -o 'kapitan05/mas-deepr.git[^"]*#[0-9a-f]\{40\}' "$REPO/uv.lock" | sed 's/.*#//')
 MAS_DEEPR_REV=${MAS_DEEPR_REV:-${LOCKED_REV:-main}}
 mkdir -p "$OUT"
+test -s "$PROMPTS" || { echo "missing $PROMPTS (run jobs/sft/prep_data.sbatch)"; exit 1; }
+[ -n "${!JUDGE_KEY_ENV:-}" ] || { echo "judge key $JUDGE_KEY_ENV not set"; exit 1; }
 
 # -- project env (node-local venv) + mas-deepr checkout (for the MCP script)
 export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
@@ -121,17 +128,13 @@ if [ $RC -eq 3 ]; then
 fi
 [ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
 
-# -- filter (judge = teacher replica 0 unless JUDGE_URL); then export
-if [ -n "$JUDGE_URL" ]; then
-  JUDGE_SET=(--set judge_base_url="$JUDGE_URL" --set judge_model="$JUDGE_MODEL"
-             --set judge_self_hosted=false --set judge_api_key_env="$JUDGE_KEY_ENV")
-else
-  JUDGE_SET=(--set judge_base_url="${URLS[0]}" --set judge_model="$TEACHER")
-fi
+# -- filter, then export
+JUDGE_SET=(--set judge_base_url="$JUDGE_URL" --set judge_model="$JUDGE_MODEL"
+           --set judge_self_hosted=false --set judge_api_key_env="$JUDGE_KEY_ENV")
 uv run python -m mas_deepr_eden.sft.filter --config "$REPO/sft/configs/filter.yaml" \
   --set records="[$OUT]" --set prompts="$PROMPTS" --set out="$OUT/filtered.jsonl" \
   "${JUDGE_SET[@]}" || exit 1
 uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT/filtered.jsonl" \
-  --out-dir "${SFT_OUT:-$REPO/runs/data/sft}" --max-tokens 24576 || exit 1
+  --out-dir "${SFT_OUT:-$REPO/runs/data/sft}" --max-tokens 16384 --val-fraction 0.05 || exit 1
 summarize  # again: now includes judge calls and filter stats
 echo "generation + filter + export done -> ${SFT_OUT:-$REPO/runs/data/sft}"

@@ -53,6 +53,7 @@ from tenacity import (
 )
 
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
+from mas_deepr_eden.sft.grounding import citation_problems
 from mas_deepr_eden.sft.schema import PromptItem, Role, RubricItem, SFTRecord
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ _TAINTING_RECORD_REASONS = frozenset(
         "unoffered_tool_call",
         "raw_tool_call_text",
         "removed_invalid_calls",
+        "uncited_finding",
+        "unseen_url",
     }
 )
 SHORT_JUDGE_PATH = Path(__file__).resolve().parents[1] / "prompts" / "judge_short.yaml"
@@ -136,11 +139,13 @@ class FilterConfig(BaseModel):
     )
 
     # Record rules
-    max_tokens: int = 24000  # applied only where n_tokens is set
+    max_tokens: int = 16384  # applied only where n_tokens is set
     require_numbered_plan: bool = True
     fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered"
     # Tolerate a failed LAST tool turn when an earlier one returned evidence.
     allow_failed_last_call: bool = False
+    # Findings must name a source they were shown; no URLs from nowhere.
+    require_shown_sources: bool = False
     reject_trajectory_on_browser_error: bool = True
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
@@ -308,6 +313,7 @@ def record_reject_reasons(
     fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered",
     max_removed_invalid_calls: int | None = None,
     allow_failed_last_call: bool = False,
+    require_shown_sources: bool = False,
 ) -> list[str]:
     """Reasons to drop one record (empty list = keep)."""
     reasons: list[str] = []
@@ -353,6 +359,8 @@ def record_reject_reasons(
         and FINAL_ANSWER_MARKER not in final_text(record)
     ):
         reasons.append("missing_final_answer")
+    if require_shown_sources:
+        reasons.extend(citation_problems(record))
     if record.role == "browser" and n_tool_calls(record) == 0:
         reasons.append("browser_no_tool_calls")
     if (
@@ -858,6 +866,7 @@ async def filter_records(
                 fetch_failed_policy=cfg.fetch_failed_policy,
                 max_removed_invalid_calls=cfg.max_removed_invalid_calls,
                 allow_failed_last_call=cfg.allow_failed_last_call,
+                require_shown_sources=cfg.require_shown_sources,
             )
             if reasons:
                 rec_rejects.update(reasons)
@@ -890,6 +899,7 @@ async def filter_records(
             fetch_failed_policy=cfg.fetch_failed_policy,
             max_removed_invalid_calls=cfg.max_removed_invalid_calls,
             allow_failed_last_call=cfg.allow_failed_last_call,
+            require_shown_sources=cfg.require_shown_sources,
         )
         if reasons:
             rec_rejects.update(f"rewrite:{r}" for r in reasons)

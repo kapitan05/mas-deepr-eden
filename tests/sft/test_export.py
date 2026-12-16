@@ -338,3 +338,24 @@ def test_export_without_tokenizer_and_max_tokens(
         records, tmp_path / "b", tokenizer=tokenizer, max_tokens=manager_tokens.n_tokens
     )
     assert counts == {"total": 2, "kept": 1, "invalid": 0, "over_max_tokens": 1}
+
+
+def test_validation_split_is_by_question(tmp_path: Path) -> None:
+    records = [
+        record.model_copy(update={"question_id": f"q{i}"})
+        for i in range(40)
+        for record in (_browser_record(), _manager_record())
+    ]
+    path = tmp_path / "r.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records), "utf-8")
+    args = ["--records", str(path), "--out-dir", str(tmp_path / "out")]
+    main([*args, "--skip-template-check", "--val-fraction", "0.2"])
+
+    def questions(name: str) -> list[str]:
+        lines = (tmp_path / "out" / f"{name}.records.jsonl").read_text("utf-8")
+        return [json.loads(line)["question_id"] for line in lines.splitlines()]
+
+    train, val = questions("mas_deepr_sft"), questions("mas_deepr_sft_val")
+    assert val and len(train) + len(val) == 80 and not set(train) & set(val)
+    info = json.loads((tmp_path / "out" / "dataset_info.json").read_text("utf-8"))
+    assert set(info) == {"mas_deepr_sft", "mas_deepr_sft_val"}
