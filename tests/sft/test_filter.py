@@ -285,7 +285,7 @@ def test_sources_must_have_been_shown() -> None:
 
 def test_call_without_reason_rejected() -> None:
     def reasons(text: str | None) -> list[str]:
-        call = _call().model_copy(update={"content": text})
+        call = {**_call(), "content": text}
         record = _rec("q", "browser", "finding", middle=[call, _tool("[1]")])
         return record_reject_reasons(record, require_call_reasons=True)
 
