@@ -7,6 +7,7 @@ from mas_deepr_eden.data.drtulu_sft import (
     Row,
     ThinkStep,
     classify_kind,
+    clean_gold,
     dataset_stats,
     extract_boxed,
     extract_question,
@@ -148,3 +149,20 @@ def test_dataset_stats(rows: list[Row]) -> None:
     assert stats.kinds == {"short_form": 2, "long_form": 1}
     assert stats.n_tool_calls == sum(int(str(r["num_tool_calls"])) for r in rows)
     assert stats.n_short_form_boxed == 2
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ('<cite id="S_a,S_b">ITV</cite>', "ITV"),
+        ('\\cite id="S_a">He was assassinated.</cite>', "He was assassinated."),
+        ('Hugh Stewart <cite id="S_a">IMDb lists him</cite>', "Hugh Stewart"),
+        ('<cite id="a">mass</cite>; <cite id="b">weight</cite>', "mass; weight"),
+        ("17\\ March\\ 1861", "17 March 1861"),
+        ("about\\ 400{,}000", "about 400,000"),
+        ("Murray Gell\\text{-}Mann", "Murray Gell-Mann"),
+        ("St Albans", "St Albans"),
+    ],
+)
+def test_clean_gold(raw: str, clean: str) -> None:
+    assert clean_gold(raw) == clean

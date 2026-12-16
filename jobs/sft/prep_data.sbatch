@@ -20,7 +20,6 @@ from huggingface_hub import snapshot_download
 for repo, skip in [
     ("Qwen/Qwen3-0.6B", []),
     ("Qwen/Qwen3-4B-Instruct-2507", []),
-    ("openai/gpt-oss-120b", ["original/*", "metal/*"]),
 ]:
     p = snapshot_download(repo, ignore_patterns=skip)
     print("ok", repo, p, flush=True)
@@ -33,9 +32,12 @@ LF=$REPO/sft/llama-factory
 
 echo "== prompt pool"
 mkdir -p "$REPO/runs/data"
-uv run python -m mas_deepr_eden.data.prompt_pool --out "$REPO/runs/data/prompts.jsonl" \
-  --n-drtulu 5000 --n-multihop 3000 --seed 0
+# All usable DR-Tulu, BioASQ and MuSiQue 3-4 hop questions + 2Wiki: ~14,700.
+uv run python -m mas_deepr_eden.data.prompt_pool --recipe v2 --seed 0 \
+  --out "$REPO/runs/data/prompts_v2.jsonl" \
+  --quota dr_tulu_sft/openscholar=5005 --quota dr_tulu_sft/popqa_tydiqa_en=873 \
+  --quota musique=4460 --quota bioasq=2112 --quota 2wiki=2270
 echo "== RL prompt pool (GRPO; disjoint from the SFT pool)"
 uv run python -m mas_deepr_eden.data.prompt_pool --out "$REPO/runs/data/rl_prompts.jsonl" \
-  --n-drtulu 0 --n-multihop 2000 --seed 1 --exclude "$REPO/runs/data/prompts.jsonl"
-wc -l "$REPO/runs/data/prompts.jsonl" "$REPO/runs/data/rl_prompts.jsonl"; du -sh "$HF_HOME"; df -h "$HOME" | tail -1
+  --n-drtulu 0 --n-multihop 2000 --seed 1 --exclude "$REPO/runs/data/prompts_v2.jsonl"
+wc -l "$REPO/runs/data/prompts_v2.jsonl" "$REPO/runs/data/rl_prompts.jsonl"; du -sh "$HF_HOME"; df -h "$HOME" | tail -1

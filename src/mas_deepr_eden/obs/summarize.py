@@ -10,7 +10,11 @@ Reads whatever exists under RUN_DIR (generation, filter, GRPO, eval):
 Writes RUN_DIR/summary.json and prints it (numbers only, no text).
 
     python -m mas_deepr_eden.obs.summarize RUN_DIR [--wandb-project P]
-        [--name NAME] [--job-type generate|grpo|eval]
+        [--name NAME] [--job-type generate|grpo|eval] [--prompts PROMPTS.jsonl]
+
+With exchanges.jsonl present, also one row per trace (``traces``) and a
+per-source health summary with gate verdicts (``by_source``), see
+``obs/traces.py``. ``--prompts`` maps question ids to source groups.
 """
 
 import argparse
@@ -93,7 +97,7 @@ def summarize_tools(rows: Iterable[Row]) -> dict[str, Row]:
         for r in items:
             error = str(r.get("error") or "")
             if error:
-                kinds[_error_kind(error)] += 1
+                kinds[error_kind(error)] += 1
         errors = sum(kinds.values())
         out[tool] = {
             "calls": len(items),
@@ -104,7 +108,7 @@ def summarize_tools(rows: Iterable[Row]) -> dict[str, Row]:
     return out
 
 
-def _error_kind(error: str) -> str:
+def error_kind(error: str) -> str:
     lowered = error.lower()
     for needle, kind in (
         ("rate limit", "rate_limited"),  # most specific first
@@ -187,7 +191,7 @@ def exchange_requests(path: Path) -> Iterator[Row]:
         }
 
 
-def summarize_run(run_dir: Path) -> Row:
+def summarize_run(run_dir: Path, prompts_path: Path | None = None) -> Row:
     summary: Row = {"run_dir": str(run_dir)}
     llm = _first(run_dir, "telemetry/llm_calls.jsonl", "telemetry.jsonl")
     if llm:
@@ -204,6 +208,18 @@ def summarize_run(run_dir: Path) -> Row:
         summary["requests"] = summarize_requests(read_jsonl(requests))
     elif exchanges:
         summary["requests"] = summarize_requests(exchange_requests(exchanges))
+    if exchanges:
+        from mas_deepr_eden.obs.traces import read_prompts, source_summary, trace_rows
+
+        verdicts = _first(run_dir, "filtered.verdicts.jsonl")
+        rows = trace_rows(
+            exchanges=read_jsonl(exchanges),
+            tool_rows=read_jsonl(tools) if tools else (),
+            verdicts=read_jsonl(verdicts) if verdicts else (),
+            prompts=read_prompts(prompts_path) if prompts_path else None,
+        )
+        summary["by_source"] = source_summary(rows)
+        summary["traces"] = rows
     rollouts = _first(run_dir, "rollouts.jsonl")
     if rollouts:
         summary["rollouts"] = summarize_rollouts(read_jsonl(rollouts))
@@ -215,7 +231,10 @@ def summarize_run(run_dir: Path) -> Row:
 
 
 def flatten(data: Row, prefix: str = "") -> dict[str, float]:
-    """Nested numbers -> {"tools/fetch_page/error_pct": 1.2, ...} for W&B."""
+    """Nested numbers -> {"tools/fetch_page/error_pct": 1.2, ...} for W&B.
+
+    Lists (per-trace rows) are skipped: they go to tables, not the summary.
+    """
     out: dict[str, float] = {}
     for key, value in data.items():
         name = f"{prefix}{key}"
@@ -239,8 +258,26 @@ def push_to_wandb(summary: Row, *, project: str, name: str, job_type: str) -> bo
 
         run = wandb.init(project=project, name=name, job_type=job_type, reinit=True)
         run.summary.update(flatten(summary))
-        for section in ("llm", "requests", "tools", "judge"):
-            rows = _table_rows(summary.get(section) or {})
+        sections: list[tuple[str, list[Row]]] = [
+            (section, _table_rows(summary.get(section) or {}))
+            for section in ("llm", "requests", "tools", "judge")
+        ]
+        sources = summary.get("by_source") or {}
+        sections.append(
+            (
+                "source",
+                [
+                    {
+                        "name": name,
+                        **values,
+                        "reject_reasons": str(values.get("reject_reasons")),
+                    }
+                    for name, values in sources.items()
+                ],
+            )
+        )
+        sections.append(("trace", list(summary.get("traces") or [])))
+        for section, rows in sections:
             if rows:
                 names = sorted(
                     {k for row in rows for k in row}, key=lambda k: k != "name"
@@ -262,11 +299,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--wandb-project")
     parser.add_argument("--name")
     parser.add_argument("--job-type", default="run")
+    parser.add_argument("--prompts", type=Path, default=None)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    summary = summarize_run(args.run_dir)
+    summary = summarize_run(args.run_dir, args.prompts)
     (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
-    print(json.dumps(summary))
+    printable = {k: v for k, v in summary.items() if k != "traces"}
+    print(json.dumps(printable))
     if args.wandb_project:
         push_to_wandb(
             summary,

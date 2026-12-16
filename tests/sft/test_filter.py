@@ -11,18 +11,20 @@ from mas_deepr_eden.sft.filter import (
     Scored,
     Trajectory,
     balance_roles,
-    cap_direct,
     cap_rewrites,
     filter_records,
     final_answer_text,
     group_trajectories,
-    is_direct,
     needs_judge,
+    parse_short_verdict,
     read_records,
     record_reject_reasons,
     run_filter,
+    score_list,
     score_short_form,
     select_best,
+    short_judge_prompt,
+    split_list_answer,
     trajectory_reject_reason,
 )
 from mas_deepr_eden.sft.schema import PromptItem, RubricItem, SFTRecord
@@ -172,9 +174,7 @@ def test_group_and_final_answer() -> None:
     trajectories = group_trajectories(records)
     assert [t.key for t in trajectories] == ["q1#0", "q1#1", "q2#0"]
     assert final_answer_text(trajectories[1]).endswith("FINAL ANSWER: Rome")
-    assert not is_direct(trajectories[0])
-    assert is_direct(trajectories[2])
-    assert final_answer_text(trajectories[2]) == "4"
+    assert final_answer_text(trajectories[2]) == ""
 
 
 # -- trajectory rules ---------------------------------------------------------
@@ -184,9 +184,9 @@ def _traj(records: list[SFTRecord]) -> Trajectory:
     return group_trajectories(records)[0]
 
 
-def test_trajectory_ok_and_direct_ok() -> None:
+def test_trajectory_ok_and_direct_rejected() -> None:
     assert trajectory_reject_reason(_traj(_trajectory("q"))) is None
-    assert trajectory_reject_reason(_traj(_direct("q"))) is None
+    assert trajectory_reject_reason(_traj(_direct("q"))) == "direct_answer"
 
 
 @pytest.mark.parametrize(
@@ -195,7 +195,6 @@ def test_trajectory_ok_and_direct_ok() -> None:
         ([_rec("q", "synthesizer", "FINAL ANSWER: x")], "no_manager"),
         ([_rec("q", "manager", "  ")], "empty_manager_plan"),
         ([_rec("q", "manager", None)], "empty_manager_plan"),
-        ([_rec("q", "manager", "DIRECT:   ")], "empty_manager_plan"),
         (
             [_rec("q", "manager", "I think we should search.")],
             "unparsable_manager_plan",
@@ -223,7 +222,7 @@ def test_unnumbered_plan_allowed_when_not_required() -> None:
 
 
 def test_clean_records_pass() -> None:
-    for record in _trajectory("q") + _direct("d"):
+    for record in _trajectory("q"):
         assert record_reject_reasons(record, max_tokens=24000) == []
 
 
@@ -231,6 +230,60 @@ def test_mcp_failure_rejected() -> None:
     failed = _tool("[mcp_call_failed: timeout]")
     record = _rec("q", "browser", "finding", middle=[_call(), failed])
     assert record_reject_reasons(record) == ["mcp_call_failed"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "[mcp_call_failed: 429]",
+        "[fetch_failed: blocked by bot check]\n\nYou have no tool calls left.",
+    ],
+)
+def test_failed_last_call_tolerated_only_with_evidence(failure: str) -> None:
+    def reasons(*results: str, allow: bool = True) -> list[str]:
+        middle = [m for r in results for m in (_call(), _tool(r))]
+        record = _rec("q", "browser", "finding", middle=middle)
+        return record_reject_reasons(record, allow_failed_last_call=allow)
+
+    hit = '[{"title": "t"}]'
+    assert reasons(hit, failure) == []
+    assert reasons(hit, failure, allow=False)  # off by default
+    assert reasons(failure)  # nothing found before
+    assert reasons("[]\n\nnote", failure)  # only an empty search before
+    assert reasons(hit, failure, failure)  # two failures
+
+
+def test_sources_must_have_been_shown() -> None:
+    hit = '[{"url": "https://en.wikipedia.org/wiki/Ed_Hunt_(director)"}]'
+
+    def reasons(role: str, final: str, shown: str = hit) -> list[str]:
+        record = _rec("q", role, final, middle=[_call(), _tool(shown)])
+        record = record.model_copy(update={"tools": _rec("q", "browser", "").tools})
+        return record_reject_reasons(
+            record, require_final_answer=False, require_shown_sources=True
+        )
+
+    page = "https://en.wikipedia.org/wiki/Ed_Hunt_(director)"
+    assert reasons("browser", f"Hunt ([{page}]({page})).") == []
+    assert reasons("browser", "It is October 26, 2023.") == ["uncited_finding"]
+    assert reasons("browser", f"{page} and https://made.up/x") == ["unseen_url"]
+    assert reasons("synthesizer", "https://made.up/x") == ["unseen_url"]
+    assert reasons("synthesizer", "FINAL ANSWER: 4") == []
+    escaped = '[{"url": "https://en.wikipedia.org/wiki/A_\\u2013_B"}]'
+    cited = "https://en.wikipedia.org/wiki/A_%E2%80%93_B"
+    assert reasons("browser", cited, escaped) == []
+
+
+def test_short_judge_prompt_and_verdict() -> None:
+    prompt = short_judge_prompt(
+        question="Where?",
+        gold="St Albans",
+        response="Long text {x}\nFINAL ANSWER: Rome",
+    )
+    assert "Predicted answer: Rome\n" in prompt and "Long text" not in prompt
+    assert parse_short_verdict("correct: no, wait\n**Correct:** yes") is True
+    assert parse_short_verdict("correct: no") is False
+    assert parse_short_verdict("maybe") is None
 
 
 def test_raw_tool_call_text_rejected() -> None:
@@ -257,7 +310,6 @@ def test_synthesizer_needs_final_answer() -> None:
 def test_browser_without_tool_calls() -> None:
     record = _rec("q", "browser", "I already know this.")
     assert record_reject_reasons(record) == ["browser_no_tool_calls"]
-    assert record_reject_reasons(record, direct=True) == []
 
 
 def test_token_limit_only_when_set() -> None:
@@ -298,25 +350,6 @@ def test_select_best() -> None:
 
 
 # -- balancing ----------------------------------------------------------------
-
-
-def test_cap_direct_keeps_about_ten_percent() -> None:
-    records = [_rec(f"p{i}", "manager", "1. a?") for i in range(18)]
-    records += [r for i in range(10) for r in _direct(f"d{i}")]
-    kept, dropped = cap_direct(records, fraction=0.10, seed=0)
-    directs = [r for r in kept if (r.messages[-1].content or "").startswith("DIRECT:")]
-    assert len(directs) == 2 and dropped == 8  # 2 / (2 + 18) = 10%
-    assert len([r for r in kept if r not in directs]) == 18
-    again, _ = cap_direct(list(reversed(records)), fraction=0.10, seed=0)
-    assert {r.record_id for r in again} == {r.record_id for r in kept}
-    other_seed, _ = cap_direct(records, fraction=0.10, seed=1)
-    assert len(other_seed) == len(kept)
-
-
-def test_cap_direct_noop_under_cap() -> None:
-    records = [_rec(f"p{i}", "manager", "1. a?") for i in range(20)] + _direct("d")
-    kept, dropped = cap_direct(records, fraction=0.10)
-    assert dropped == 0 and kept == records
 
 
 def test_cap_rewrites() -> None:
@@ -375,6 +408,12 @@ async def test_filter_short_form_best_per_question(tmp_path: Path) -> None:
     assert stats.by_source["musique"].kept_questions == 2
     assert stats.source_yield == {"musique": 0.5}
     assert stats.score_methods == {"em_f1": 2}
+    verdicts = {(v.question_id, v.sample_index): v for v in result.verdicts}
+    assert len(verdicts) == 6
+    assert verdicts[("q1", 1)].kept and verdicts[("q1", 1)].score == 1.0
+    assert verdicts[("q1", 0)].reason == "below_threshold"
+    assert verdicts[("q3", 1)].reason == "not_best"
+    assert verdicts[("q4", 0)].reason == "no_prompt_item"
 
 
 async def test_filter_drops_bad_records_but_keeps_trajectory(tmp_path: Path) -> None:
@@ -397,6 +436,12 @@ async def test_filter_drops_bad_records_but_keeps_trajectory(tmp_path: Path) -> 
         "mcp_call_failed": 1,
         "browser_no_tool_calls": 1,
     }
+    (verdict,) = strict.verdicts
+    assert not verdict.kept and verdict.reason == "tainted_trajectory"
+    assert sorted(r for rs in verdict.record_rejects.values() for r in rs) == [
+        "browser_no_tool_calls",
+        "mcp_call_failed",
+    ]
     # With reject_trajectory_on_browser_error=False, clean records still survive.
     permissive = await filter_records(
         records,
@@ -512,16 +557,47 @@ async def test_judge_error_rejects_only_that_trajectory(tmp_path: Path) -> None:
     assert result.stats.trajectory_rejects == {"grading_error": 1}
 
 
-async def test_direct_and_role_balance_in_policy(tmp_path: Path) -> None:
+async def test_direct_rejected_and_role_balance_in_policy(tmp_path: Path) -> None:
     records = [r for i in range(9) for r in _trajectory(f"q{i}", n_browsers=4)]
     records += [r for i in range(5) for r in _direct(f"d{i}", "Paris")]
     items = {r.question_id: _item(r.question_id) for r in records}
-    cfg = _cfg(tmp_path, direct_fraction=0.10, max_role_fraction={"browser": 0.5})
+    cfg = _cfg(tmp_path, max_role_fraction={"browser": 0.5})
     result = await filter_records(records, items, cfg=cfg)
-    stats = result.stats
-    assert stats.kept_direct == 1  # 1 / (1 + 9) managers
-    assert stats.balance_drops == {"manager_direct": 4, "role:browser": 17}
-    assert stats.kept_by_role == {"manager": 10, "browser": 19, "synthesizer": 9}
+    assert result.stats.trajectory_rejects == {"direct_answer": 5}
+    assert result.stats.balance_drops == {"role:browser": 18}
+    assert result.stats.kept_by_role == {"manager": 9, "browser": 18, "synthesizer": 9}
+
+
+def test_split_list_answer() -> None:
+    assert split_list_answer("a; b, c; d.") == ["a", "b, c", "d"]
+    assert split_list_answer("a, b, and c") == ["a", "b", "c"]
+    assert split_list_answer("\n- a\n- b\n") == ["a", "b"]
+    assert split_list_answer("1. a\n2) b") == ["a", "b"]
+
+
+def test_score_list_counts_items_not_tokens() -> None:
+    gold = [["autism", "ASD"], ["epilepsy"], ["ADHD"]]
+    assert score_list("FINAL ANSWER: epilepsy; ASD; adhd", gold) == 1.0
+    assert score_list("FINAL ANSWER: autism, ADHD", gold) == pytest.approx(0.8)
+    # two names of one entry match it once
+    assert score_list("FINAL ANSWER: autism; ASD", gold) == pytest.approx(0.4)
+    assert score_list("FINAL ANSWER: flu", gold) == 0.0
+    assert score_list("x\nFINAL ANSWER:\n- ADHD\n- autism\n- epilepsy", gold) == 1.0
+
+
+async def test_list_question_uses_item_f1_then_judge(tmp_path: Path) -> None:
+    entries = [["autism"], ["epilepsy"], ["ADHD"]]
+    item = _item("q1", "autism; epilepsy; ADHD").model_copy(
+        update={"metadata": {"type": "list", "entries": entries}}
+    )
+    cfg = _cfg(tmp_path, short_f1_threshold=0.9, short_judge_fallback=True)
+    judge = FakeJudge({}, correct=True)
+    good = _trajectory("q1", "ADHD; autism")  # item F1 0.8
+    kept = await filter_records(good, {"q1": item}, cfg=cfg, judge=judge)
+    assert kept.stats.score_methods == {"list_f1": 1} and judge.short_calls == 0
+    poor = _trajectory("q1", "ADHD")  # item F1 0.5 -> judge decides
+    judged = await filter_records(poor, {"q1": item}, cfg=cfg, judge=judge)
+    assert judged.stats.score_methods == {"judge_short": 1}
 
 
 async def test_token_counter_fills_n_tokens(tmp_path: Path) -> None:
@@ -567,6 +643,11 @@ async def test_run_filter_io(tmp_path: Path) -> None:
     on_disk = json.loads(cfg.stats_path().read_text())
     assert on_disk["kept_records"] == stats.kept_records == 4
     assert on_disk["by_source"]["musique"]["questions"] == 2
+    verdict_rows = [json.loads(x) for x in cfg.verdicts_path().read_text().splitlines()]
+    assert {(v["question_id"], v["kept"]) for v in verdict_rows} == {
+        ("q1", True),
+        ("q2", False),
+    }
 
 
 def test_unoffered_tool_call_and_tool_errors_rejected() -> None:

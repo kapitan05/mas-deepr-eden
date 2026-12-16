@@ -16,14 +16,25 @@ collide); the response hook reads the JSON body and writes one
 ``schema.Exchange``. Streaming calls are skipped (mas-deepr doesn't stream).
 
 Message contents are never logged -- only counts and latency.
+
+Gemini 3.x (OpenAI-compatible endpoint) returns a ``thought_signature`` per
+function call in ``tool_calls[i].extra_content.google`` and rejects the next
+request (400 "Function call is missing a thought_signature") unless it is
+sent back. MAF drops unknown fields, so the transport keeps them in a
+``ThoughtSignatureCache`` keyed by tool-call id and re-attaches them on
+requests to Google hosts only. A call with no cached signature gets Google's
+documented bypass value on the first call of that turn. Signatures never
+reach SFT records (the wire models ignore ``extra_content``).
 """
 
 import contextlib
+import copy
 import itertools
 import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
 from types import TracebackType
@@ -52,6 +63,9 @@ _EXT_QID = "sft_recorder_question_id"
 _EXT_SEQ = "sft_recorder_seq"
 _EXT_CLEAN_BODY = "sft_recorder_clean_body"
 _UNTRUSTED_ROLES = frozenset({"tool", "user"})
+_GOOGLE_HOST_SUFFIX = "googleapis.com"
+# Documented by Google for histories whose signatures are unavailable.
+SKIP_SIGNATURE = "skip_thought_signature_validator"
 _QWEN_TAG_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("<tool_call>", "< tool_call >"),
     ("</tool_call>", "< /tool_call >"),
@@ -113,6 +127,10 @@ def normalize_message(message: WireMessage) -> ChatMessage:
         content = "".join(parts)
     else:
         content = message.content
+    if content and message.tool_calls:
+        # The server keeps the newline before <tool_call>; the chat template
+        # adds its own.
+        content = content.rstrip()
     return ChatMessage.model_validate(
         {
             "role": role,
@@ -189,28 +207,213 @@ def sanitize_chat_body(raw: bytes) -> bytes:
     return json.dumps(clean_data, ensure_ascii=False).encode()
 
 
-class _SanitizingTransport(httpx.AsyncBaseTransport):
-    """Sanitizes chat request bodies via public ``httpx.Request`` rebuilding."""
+def require_first_search(raw: bytes) -> bytes:
+    """``tool_choice="required"`` on a Browser's first request.
 
-    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+    Teachers sometimes answer a sub-question from memory. Only requests that
+    offer retrieval tools and hold no tool call yet are changed, so a Browser
+    must search once and is free afterwards. Generation only; the recorded
+    conversation has the same shape as an unforced one. Used as a second try
+    (see ``_SanitizingTransport``): forced decoding writes only the call,
+    without the reason the prompt asks for.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict) or data.get("tool_choice") == "none":
+        return raw
+    names = [
+        str((t.get("function") or {}).get("name", ""))
+        for t in data.get("tools") or []
+        if isinstance(t, dict)
+    ]
+    if not any(n == "fetch_page" or n.endswith("_search") for n in names):
+        return raw
+    if any(
+        isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls"))
+        for m in data.get("messages") or []
+    ):
+        return raw
+    return json.dumps({**data, "tool_choice": "required"}, ensure_ascii=False).encode()
+
+
+def has_tool_call(raw: bytes) -> bool:
+    """Whether a chat/completions response calls a tool (also as raw text,
+    which mas-deepr's guard turns into a real call)."""
+    try:
+        message = json.loads(raw)["choices"][0]["message"]
+    except (ValueError, LookupError, TypeError):
+        return True  # not a reply we can judge: leave it alone
+    return bool(message.get("tool_calls")) or "<tool_call>" in str(
+        message.get("content") or ""
+    )
+
+
+class ThoughtSignatureCache:
+    """Bounded tool-call-id -> Gemini thought signature map (thread-safe)."""
+
+    def __init__(self, max_entries: int = 200_000) -> None:
+        self._data: OrderedDict[str, str] = OrderedDict()
+        self._max = max_entries
+        self._lock = threading.Lock()
+
+    def put(self, call_id: str, signature: str) -> None:
+        with self._lock:
+            self._data[call_id] = signature
+            self._data.move_to_end(call_id)
+            while len(self._data) > self._max:
+                self._data.popitem(last=False)
+
+    def get(self, call_id: str) -> str | None:
+        with self._lock:
+            return self._data.get(call_id)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def _signature_of(call: object) -> str | None:
+    if not isinstance(call, dict):
+        return None
+    google = (call.get("extra_content") or {}).get("google") or {}
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) and signature else None
+
+
+def remember_signatures(raw: bytes, cache: ThoughtSignatureCache) -> int:
+    """Store signatures from a chat/completions response; returns how many."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return 0
+    stored = 0
+    for choice in data.get("choices") or [] if isinstance(data, dict) else []:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        for call in (message or {}).get("tool_calls") or []:
+            signature = _signature_of(call)
+            if signature and isinstance(call.get("id"), str):
+                cache.put(call["id"], signature)
+                stored += 1
+    return stored
+
+
+def attach_signatures(raw: bytes, cache: ThoughtSignatureCache) -> bytes:
+    """Re-attach signatures to assistant tool calls in a request body.
+
+    Per assistant turn: cached signatures go on their calls; a turn with no
+    cached signature at all gets ``SKIP_SIGNATURE`` on its first call (Gemini
+    only signs the first of parallel calls). Unchanged body -> same object.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        return raw
+    changed = False
+    new_messages = copy.deepcopy(messages)
+    for msg in new_messages:
+        calls = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if msg.get("role") != "assistant" or not isinstance(calls, list) or not calls:
+            continue
+        if any(_signature_of(c) for c in calls):
+            continue  # already carries its signatures
+        found = False
+        for call in calls:
+            signature = cache.get(str(call.get("id")))
+            if signature:
+                call["extra_content"] = {"google": {"thought_signature": signature}}
+                found = changed = True
+        if not found:
+            calls[0]["extra_content"] = {
+                "google": {"thought_signature": SKIP_SIGNATURE}
+            }
+            changed = True
+    if not changed:
+        return raw
+    return json.dumps({**data, "messages": new_messages}, ensure_ascii=False).encode()
+
+
+def _with_body(request: httpx.Request, body: bytes) -> httpx.Request:
+    headers = request.headers.copy()
+    headers["Content-Length"] = str(len(body))
+    return httpx.Request(
+        method=request.method,
+        url=request.url,
+        headers=headers,
+        content=body,
+        extensions=dict(request.extensions),
+    )
+
+
+class _SanitizingTransport(httpx.AsyncBaseTransport):
+    """Sanitizes chat request bodies via public ``httpx.Request`` rebuilding;
+    on Google hosts also round-trips Gemini thought signatures."""
+
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        signatures: ThoughtSignatureCache | None = None,
+        *,
+        force_first_search: bool = False,
+    ) -> None:
         self._inner = inner
+        self._signatures = signatures
+        self._force_first_search = force_first_search
+        self.forced_searches = 0
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path.endswith(_CHAT_PATH_SUFFIX):
+        is_chat = request.method == "POST" and request.url.path.endswith(
+            _CHAT_PATH_SUFFIX
+        )
+        google = (
+            is_chat
+            and self._signatures is not None
+            and request.url.host.endswith(_GOOGLE_HOST_SUFFIX)
+        )
+        if is_chat:
             raw = await request.aread()
             clean = sanitize_chat_body(raw)
             request.extensions[_EXT_CLEAN_BODY] = clean
-            if clean is not raw:
-                headers = request.headers.copy()
-                headers["Content-Length"] = str(len(clean))
-                request = httpx.Request(
-                    method=request.method,
-                    url=request.url,
-                    headers=headers,
-                    content=clean,
-                    extensions=dict(request.extensions),
-                )
-        return await self._inner.handle_async_request(request)
+            wire = attach_signatures(clean, self._signatures) if google else clean  # type: ignore[arg-type]
+            if wire is not raw:
+                request = _with_body(request, wire)
+            forced = require_first_search(clean) if self._force_first_search else clean
+            if forced is not clean:
+                # First Browser turn: let it write its reason and pick a call
+                # freely; force a call only if it made none.
+                response = await self._inner.handle_async_request(request)
+                if response.status_code == 200 and not has_tool_call(
+                    await response.aread()
+                ):
+                    self.forced_searches += 1
+                    await response.aclose()
+                    response = await self._inner.handle_async_request(
+                        _with_body(request, forced)
+                    )
+            else:
+                response = await self._inner.handle_async_request(request)
+        else:
+            response = await self._inner.handle_async_request(request)
+        if not google or response.status_code != 200:
+            return response
+        body = await response.aread()  # decoded; rebuild without encoding hdrs
+        remember_signatures(body, self._signatures)  # type: ignore[arg-type]
+        kept_headers = [
+            (k, v)
+            for k, v in response.headers.items()
+            if k.lower()
+            not in ("content-encoding", "content-length", "transfer-encoding")
+        ]
+        return httpx.Response(
+            status_code=response.status_code,
+            headers=kept_headers,
+            content=body,
+            request=request,
+            extensions=dict(response.extensions),
+        )
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -282,12 +485,14 @@ class ExchangeRecorder:
     the factory patch is undone.
     """
 
-    def __init__(self, sink: ExchangeSink) -> None:
+    def __init__(self, sink: ExchangeSink, *, force_first_search: bool = False) -> None:
         self._sink = sink
+        self._force_first_search = force_first_search
         self._seq = itertools.count()
         self._lock = threading.Lock()
         self.n_recorded = 0
         self.n_skipped = 0  # streaming / non-200 / unparsable
+        self.signatures = ThoughtSignatureCache()  # Gemini 3.x only
 
     # -- wiring ---------------------------------------------------------
 
@@ -303,7 +508,9 @@ class ExchangeRecorder:
             )
         )
         return DefaultAsyncHttpxClient(
-            transport=_SanitizingTransport(inner),
+            transport=_SanitizingTransport(
+                inner, self.signatures, force_first_search=self._force_first_search
+            ),
             event_hooks={
                 "request": [self._on_request],
                 "response": [self._on_response],

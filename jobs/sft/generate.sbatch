@@ -1,7 +1,8 @@
 #!/bin/bash
 # Colocated teacher generation: the 2-GPU cap means teacher and training can't
-# overlap, so one job does: 2x teacher replica (1 per GPU) + MCP tool server
-# + generate.py + filter.py (judge = teacher). Resumable: on SIGUSR1/TERM
+# overlap, so one job does: teacher (Qwen3-235B AWQ over both GPUs) + MCP tool
+# server + generate.py + filter.py (judge = gpt-oss-20b on W&B, not the
+# teacher). gpt-oss-120b is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
 # generate.py exits 3 and this script resubmits itself.
 #SBATCH -A 22-stud-2627-z
 #SBATCH -p student
@@ -14,14 +15,30 @@
 #SBATCH -o /home2/faculty/mrazantsau/mas-deepr-eden/logs/%x-%j.out
 set -uo pipefail
 . "$HOME/mas-deepr-eden/jobs/sft/_common.sh"
-TEACHER=${TEACHER:-openai/gpt-oss-120b}
-PROMPTS=${PROMPTS:-$REPO/runs/data/prompts.jsonl}
-OUT=${OUT:-$REPO/runs/gen/v1}
+# 124 GB weights: over the home quota -> node-local disk.
+if [ -z "${TEACHER:-}" ]; then
+  TEACHER=QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ
+  TEACHER_HF_HOME=${TEACHER_HF_HOME:-/tmp/$USER-hf}; SERVE_TIMEOUT=${SERVE_TIMEOUT:-3600}
+fi
+TEACHER_FAMILY=${TEACHER_FAMILY:-qwen3}     # gpt-oss | qwen3
+TOOL_PARSER=${TOOL_PARSER:-hermes}          # openai (gpt-oss) | hermes (Qwen3)
+TP=${TP:-2}                                 # 1: one replica per GPU; 2: one TP=2 replica
+MAX_LEN=${MAX_LEN:-32768}
+VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
+# Judge for the filter: hosted, never the teacher. JUDGE_KEY_ENV = env var NAME.
+JUDGE_URL=${JUDGE_URL:-https://api.inference.wandb.ai/v1}
+JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-20b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
+# Weights too big for the 200G home quota go to node-local disk.
+[ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
+PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
+OUT=${OUT:-$REPO/runs/gen/v2}
 CFG=${CFG:-$REPO/sft/configs/generate.yaml}
 # MCP script from the same mas-deepr commit the library is locked to.
 LOCKED_REV=$(grep -m1 -o 'kapitan05/mas-deepr.git[^"]*#[0-9a-f]\{40\}' "$REPO/uv.lock" | sed 's/.*#//')
 MAS_DEEPR_REV=${MAS_DEEPR_REV:-${LOCKED_REV:-main}}
 mkdir -p "$OUT"
+test -s "$PROMPTS" || { echo "missing $PROMPTS (run jobs/sft/prep_data.sbatch)"; exit 1; }
+[ -n "${!JUDGE_KEY_ENV:-}" ] || { echo "judge key $JUDGE_KEY_ENV not set"; exit 1; }
 
 # -- project env (node-local venv) + mas-deepr checkout (for the MCP script)
 export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
@@ -29,6 +46,14 @@ export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
 [ -d "$HOME/mas-deepr" ] || git clone https://github.com/kapitan05/mas-deepr.git "$HOME/mas-deepr"
 (cd "$HOME/mas-deepr" && git fetch -q && git checkout -q "$MAS_DEEPR_REV") || exit 1
 echo "mas-deepr rev $MAS_DEEPR_REV"
+# Test an unpushed mas-deepr: MAS_DEEPR_SRC=<dir>/src shadows the locked one.
+if [ -n "${MAS_DEEPR_SRC:-}" ]; then
+  test -d "$MAS_DEEPR_SRC/mas_deepr" || { echo "no mas_deepr in $MAS_DEEPR_SRC"; exit 1; }
+  export PYTHONPATH=$MAS_DEEPR_SRC; echo "mas-deepr overlay $MAS_DEEPR_SRC"
+fi
+(cd "$REPO" && uv run python -c "from mas_deepr.config import Settings as S; s = S(); \
+print('tool budget', s.max_tool_calls_total, 'fetch chars', s.fetch_max_chars)") \
+  || { echo "mas-deepr too old: no max_tool_calls_total"; exit 1; }
 
 attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
   local b=${ATTN_BACKEND:-$(cat "$REPO/runs/vllm_backend_$1" 2>/dev/null)}
@@ -36,17 +61,36 @@ attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
 }
 PIDS=(); URLS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
-for g in 0 1; do
+# Hosted teacher (TEACHER_URL + TEACHER_KEY_ENV, e.g. Gemini): no vLLM, no GPU.
+TEACHER_SET=()
+if [ -n "${TEACHER_URL:-}" ]; then
+  URLS=("$TEACHER_URL")
+  TEACHER_SET=(--set teacher_self_hosted=false --set teacher_api_key_env="$TEACHER_KEY_ENV")
+else
+# FlashInfer JIT cache: node-local (home is near its 200k-file quota).
+export FLASHINFER_WORKSPACE_BASE=$LOCAL
+# Wait until both GPUs are empty (max 10 min) and log them. (The OOM
+# warnings after "Using MarlinExperts" are benign -- also in good runs.)
+for _ in $(seq 60); do
+  USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
+  [ "${USED:-0}" -lt 1000 ] && break
+  echo "GPU busy (max used ${USED} MiB), waiting"; sleep 10
+done
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv
+if [ "$TP" = 2 ]; then GPU_SETS=("0,1"); else GPU_SETS=(0 1); fi
+[ "$TEACHER_FAMILY" = gpt-oss ] && ATTN=$(attn gptoss) || ATTN=""
+for g in "${GPU_SETS[@]}"; do
   P=$(free_port)
   CUDA_VISIBLE_DEVICES=$g uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
-    vllm serve "$TEACHER" --port "$P" --max-model-len 32768 \
-    --gpu-memory-utilization 0.92 \
-    --enable-auto-tool-choice --tool-call-parser openai $(attn gptoss) \
-    > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log" 2>&1 &
+    vllm serve "$TEACHER" --port "$P" --max-model-len "$MAX_LEN" \
+    --gpu-memory-utilization 0.92 --tensor-parallel-size "$TP" \
+    --enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER" $ATTN $VLLM_ARGS \
+    > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log" 2>&1 &
   PIDS+=($!); URLS+=("http://localhost:$P/v1")
-  wait_http "http://localhost:$P/health" "${PIDS[-1]}" 1500 \
-    || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-$g.log"; exit 1; }
+  wait_http "http://localhost:$P/health" "${PIDS[-1]}" ${SERVE_TIMEOUT:-1500} \
+    || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log"; exit 1; }
 done
+fi  # self-hosted teacher
 TEACHER_URLS=$(IFS=,; echo "${URLS[*]}")
 
 # -- MCP tool server (wiki_paper scope needs no SearXNG; fetch_page needs
@@ -62,13 +106,16 @@ sleep 20; kill -0 "${PIDS[-1]}" || { echo "MCP server died"; tail -30 "$REPO/log
 # (needs WANDB_API_KEY in .env; local JSONL telemetry is always complete)
 export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} OBS_TRACE_SAMPLE=${OBS_TRACE_SAMPLE:-0.05}
 summarize() { uv run python -m mas_deepr_eden.obs.summarize "$OUT" --wandb-project "$WANDB_PROJECT" \
-  --name "gen-$SLURM_JOB_ID" --job-type generate > "$OUT/summary.stdout" 2>&1 || echo "summary failed"; }
+  --name "${RUN_NAME:-gen}-$SLURM_JOB_ID" --job-type generate --prompts "$PROMPTS" \
+  > "$OUT/summary.stdout" 2>&1 || echo "summary failed"; }
 
 # -- generate (resumable); SIGUSR1 is forwarded by generate.py's handler
 cd "$REPO"
 uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
   --set prompts="$PROMPTS" --set out_dir="$OUT" \
   --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \
+  --set teacher_family="$TEACHER_FAMILY" ${EXCHANGES:+--set exchanges_path="$EXCHANGES"} \
+  "${TEACHER_SET[@]}" \
   --set concurrency=${CONC:-24} --set mcp_server_url="http://127.0.0.1:$MCP_PORT/mcp" &
 GPID=$!
 trap 'kill -USR1 $GPID 2>/dev/null' USR1
@@ -81,11 +128,13 @@ if [ $RC -eq 3 ]; then
 fi
 [ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
 
-# -- filter (judge = teacher replica 0); then export for LLaMA-Factory
+# -- filter, then export
+JUDGE_SET=(--set judge_base_url="$JUDGE_URL" --set judge_model="$JUDGE_MODEL"
+           --set judge_self_hosted=false --set judge_api_key_env="$JUDGE_KEY_ENV")
 uv run python -m mas_deepr_eden.sft.filter --config "$REPO/sft/configs/filter.yaml" \
   --set records="[$OUT]" --set prompts="$PROMPTS" --set out="$OUT/filtered.jsonl" \
-  --set judge_base_url="${URLS[0]}" --set judge_model="$TEACHER" || exit 1
+  "${JUDGE_SET[@]}" || exit 1
 uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT/filtered.jsonl" \
-  --out-dir "${SFT_OUT:-$REPO/runs/data/sft}" --max-tokens 24576 || exit 1
+  --out-dir "${SFT_OUT:-$REPO/runs/data/sft}" --max-tokens 16384 --val-fraction 0.05 || exit 1
 summarize  # again: now includes judge calls and filter stats
 echo "generation + filter + export done -> ${SFT_OUT:-$REPO/runs/data/sft}"

@@ -1,5 +1,33 @@
 # FilterConfig defaults; generate.sbatch overrides records/prompts/out/judge.
-records: [runs/gen/v1]
-prompts: runs/data/prompts.jsonl
-out: runs/gen/v1/filtered.jsonl
+records: [runs/gen/v2]
+prompts: runs/data/prompts_v2.jsonl
+out: runs/gen/v2/filtered.jsonl
 tokenizer: Qwen/Qwen3-4B-Instruct-2507
+max_tokens: 16384  # = cutoff_len in qwen3-4b-sft.yaml (DR-Tulu: 16384)
+
+# v2 answer rules (docs/plan/data-pipeline-v2.md Stage 3).
+# Short: exact match, else token-F1 >= 0.9, else judge "same answer"
+# (replaces F1 >= 0.6, which kept wrong dates/people).
+short_f1_threshold: 0.9
+short_judge_fallback: true
+# List questions (BioASQ): F1 over items (any synonym counts) >= 0.8, else judge.
+list_f1_threshold: 0.8
+# Keep a trace whose only failure is the last tool call (no call was left to
+# recover with), if earlier calls returned evidence.
+allow_failed_last_call: true
+# A finding must cite a URL from its own input; invented URLs reject the trace.
+require_shown_sources: true
+# Long (no item rubrics): both must-haves met (binary verdicts -> 1.0),
+# a refusal subtracts. Replaces the weighted score >= 0.5.
+long_score_threshold: 0.999
+default_rubrics:
+  - criterion: "The response directly and completely answers the question asked."
+    weight: 1.0
+  - criterion: >-
+      The key claims are supported by cited sources (URLs or paper
+      references) that the response names.
+    weight: 1.0
+  - criterion: >-
+      The response states that it could not find the information or
+      refuses to answer.
+    weight: -1.0

@@ -190,6 +190,24 @@ def extract_boxed(text: str) -> str | None:
     return None
 
 
+def clean_gold(answer: str) -> str:
+    r"""A boxed answer without ``<cite>`` tags and LaTeX escapes.
+
+    ``<cite ..>ITV</cite>`` -> ``ITV``, ``17\ March\ 1861`` ->
+    ``17 March 1861``. Cited spans after an uncited answer are evidence quotes
+    (``Hugh Stewart <cite ..>IMDb lists ..</cite>``), so they are dropped.
+    """
+    # a few rows open the tag with a backslash: ``\cite id="..">``
+    text = re.sub(r"\\cite\b", "<cite", answer)
+    head = text.partition("<cite")[0].strip()
+    text = head or _CITE_TAG_RE.sub("", text)
+    text = re.sub(r"\\(?:text|mathrm|textbf|mathbf)\{([^{}]*)\}", r"\1", text)
+    text = text.replace("{,}", ",")
+    text = re.sub(r"\\[ ,;:!]", " ", text)
+    text = re.sub(r"\\([%$&#_])", r"\1", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def classify_kind(row: Row) -> AnswerKind:
     """short_form vs long_form -- see the module docstring for the rule."""
     row_type = _field(row, "type")

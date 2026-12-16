@@ -4,12 +4,13 @@ Records are grouped into trajectories (one pipeline run = one sample of one
 question). Per trajectory:
 
     1. structural checks   manager plan present; short-form ends in FINAL ANSWER
-    2. score               short-form: EM / token-F1 on the FINAL ANSWER line
+    2. score               short-form: EM / token-F1 on the FINAL ANSWER line;
+                           list questions (BioASQ): F1 over matched items
                            long-form:  rubric judge (self-hosted gpt-oss)
     3. selection           best trajectory per question, score >= threshold
     4. record rules        failed MCP calls, leaked ``<tool_call>`` text,
                            Browser without tool calls, over-long samples
-    5. balancing           ~10% Manager ``DIRECT:``, role caps, rewrite cap
+    5. balancing           role caps, rewrite cap
 
 Everything up to the I/O section is pure (no network, no files) so the rules
 are unit-testable; the judge sits behind the ``Judge`` protocol.
@@ -33,6 +34,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -51,14 +53,16 @@ from tenacity import (
 )
 
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
+from mas_deepr_eden.sft.grounding import citation_problems
 from mas_deepr_eden.sft.schema import PromptItem, Role, RubricItem, SFTRecord
 
 logger = logging.getLogger(__name__)
 
-DIRECT_PREFIX = "DIRECT:"
+DIRECT_PREFIX = "DIRECT:"  # only in runs older than mas-deepr manager v0.3.0
 FINAL_ANSWER_MARKER = "FINAL ANSWER:"
 MCP_FAILURE_MARKER = "[mcp_call_failed"
 FETCH_FAILURE_MARKER = "[fetch_failed:"
+EMPTY_RESULT = "[]"  # a search without hits
 RAW_TOOL_CALL_MARKER = "<tool_call>"
 # MAF's answers to a bad call: unknown tool name / unparsable arguments.
 TOOL_ERROR_MARKERS = ("Error: Requested function", "Error: Argument parsing failed")
@@ -71,8 +75,13 @@ _TAINTING_RECORD_REASONS = frozenset(
         "unoffered_tool_call",
         "raw_tool_call_text",
         "removed_invalid_calls",
+        "uncited_finding",
+        "unseen_url",
     }
 )
+SHORT_JUDGE_PATH = Path(__file__).resolve().parents[1] / "prompts" / "judge_short.yaml"
+_VERDICT_RE = re.compile(r"correct:\W*(yes|no)\b")
+_ITEM_PREFIX = re.compile(r"^\s*(?:[-*•]|\d+[.)]|and\b)\s*", re.IGNORECASE)
 _NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
 
 _DEFAULT_RUBRICS: list[RubricItem] = [
@@ -116,9 +125,11 @@ class FilterConfig(BaseModel):
     prompts: Path
     out: Path
     stats_out: Path | None = None  # default: <out>.stats.json
+    verdicts_out: Path | None = None  # default: <out>.verdicts.jsonl
 
     # Scoring
     short_f1_threshold: float = 0.6
+    list_f1_threshold: float = 0.8  # item-level F1, list questions only
     long_score_threshold: float = 0.5
     short_judge_fallback: bool = False  # judge-correct verdict when F1 is low
     # A question with neither a gold answer nor rubrics:
@@ -128,15 +139,18 @@ class FilterConfig(BaseModel):
     )
 
     # Record rules
-    max_tokens: int = 24000  # applied only where n_tokens is set
+    max_tokens: int = 16384  # applied only where n_tokens is set
     require_numbered_plan: bool = True
     fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered"
+    # Tolerate a failed LAST tool turn when an earlier one returned evidence.
+    allow_failed_last_call: bool = False
+    # Findings must name a source they were shown; no URLs from nowhere.
+    require_shown_sources: bool = False
     reject_trajectory_on_browser_error: bool = True
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
 
     # Balancing
-    direct_fraction: float = Field(default=0.10, ge=0.0, lt=1.0)
     max_role_fraction: dict[Role, float] = Field(
         default_factory=lambda: dict[Role, float]({"browser": 0.6})
     )
@@ -146,6 +160,10 @@ class FilterConfig(BaseModel):
     # Judge (OpenAI-compatible; key from MAS_SLM_API_KEY, default EMPTY)
     judge_base_url: str = "http://localhost:8000/v1"
     judge_model: str = "openai/gpt-oss-120b"
+    # Hosted judge (e.g. W&B Inference): judge_self_hosted=false and the
+    # NAME of the env var holding its key (never the key itself).
+    judge_self_hosted: bool = True
+    judge_api_key_env: str | None = None
     judge_concurrency: int = Field(default=8, ge=1)
     judge_timeout_s: float = 300.0
     judge_retry_attempts: int = Field(default=4, ge=1)
@@ -153,6 +171,9 @@ class FilterConfig(BaseModel):
 
     def stats_path(self) -> Path:
         return self.stats_out or self.out.with_suffix(".stats.json")
+
+    def verdicts_path(self) -> Path:
+        return self.verdicts_out or self.out.with_suffix(".verdicts.jsonl")
 
 
 # -- trajectories ------------------------------------------------------------
@@ -205,21 +226,8 @@ def n_tool_calls(record: SFTRecord) -> int:
     return sum(len(m.tool_calls or []) for m in record.messages)
 
 
-def is_direct_record(record: SFTRecord) -> bool:
-    return record.role == "manager" and final_text(record).startswith(DIRECT_PREFIX)
-
-
-def is_direct(trajectory: Trajectory) -> bool:
-    """True if the Manager answered itself (``DIRECT:`` fast path)."""
-    managers = trajectory.by_role("manager")
-    return bool(managers) and is_direct_record(managers[-1])
-
-
 def final_answer_text(trajectory: Trajectory) -> str:
-    """The trajectory's answer: DIRECT text, else the last Synthesizer output."""
-    if is_direct(trajectory):
-        text = final_text(trajectory.by_role("manager")[-1])
-        return text[len(DIRECT_PREFIX) :].strip()
+    """The trajectory's answer: the last Synthesizer output."""
     synthesizers = trajectory.by_role("synthesizer")
     return final_text(synthesizers[-1]) if synthesizers else ""
 
@@ -238,10 +246,10 @@ def trajectory_reject_reason(
     if not managers:
         return "no_manager"
     plan = final_text(managers[-1])
-    if is_direct(trajectory):
-        return None if plan[len(DIRECT_PREFIX) :].strip() else "empty_manager_plan"
     if not plan:
         return "empty_manager_plan"
+    if plan.startswith(DIRECT_PREFIX):
+        return "direct_answer"  # answered from memory, no research
     if require_numbered_plan and not _NUMBERED_LINE.search(plan):
         return "unparsable_manager_plan"
     synthesizers = trajectory.by_role("synthesizer")
@@ -281,31 +289,47 @@ def _has_fetch_failure(record: SFTRecord) -> tuple[bool, bool]:
     return True, not recovered
 
 
+def _only_last_call_failed(record: SFTRecord) -> bool:
+    """The last tool turn is the only failed one, and an earlier one returned
+    non-empty evidence: the Browser had no call left to recover with, but did
+    answer from real results."""
+    contents = [(m.content or "").strip() for m in record.messages if m.role == "tool"]
+    failed = [
+        MCP_FAILURE_MARKER in c
+        or FETCH_FAILURE_MARKER in c
+        or c.startswith(TOOL_ERROR_MARKERS)
+        for c in contents
+    ]
+    if not failed or not failed[-1] or any(failed[:-1]):
+        return False
+    return any(c and not c.startswith(EMPTY_RESULT) for c in contents[:-1])
+
+
 def record_reject_reasons(
     record: SFTRecord,
     *,
-    direct: bool = False,
     max_tokens: int | None = None,
     require_final_answer: bool = True,
     fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered",
     max_removed_invalid_calls: int | None = None,
+    allow_failed_last_call: bool = False,
+    require_shown_sources: bool = False,
 ) -> list[str]:
-    """Reasons to drop one record (empty list = keep).
-
-    ``direct`` marks a Manager-DIRECT trajectory, the only case where a
-    Browser conversation without tool calls is tolerated.
-    """
+    """Reasons to drop one record (empty list = keep)."""
     reasons: list[str] = []
+    tolerated = allow_failed_last_call and _only_last_call_failed(record)
     if not final_text(record):
         reasons.append("empty_final_assistant")
-    if any(
+    if not tolerated and any(
         m.role == "tool" and MCP_FAILURE_MARKER in (m.content or "")
         for m in record.messages
     ):
         reasons.append("mcp_call_failed")
     saw_fetch_failed, unrecovered_fetch = _has_fetch_failure(record)
     if (fetch_failed_policy == "reject_all" and saw_fetch_failed) or (
-        fetch_failed_policy == "reject_unrecovered" and unrecovered_fetch
+        fetch_failed_policy == "reject_unrecovered"
+        and unrecovered_fetch
+        and not tolerated
     ):
         reasons.append("fetch_failed")
     if any(
@@ -335,7 +359,9 @@ def record_reject_reasons(
         and FINAL_ANSWER_MARKER not in final_text(record)
     ):
         reasons.append("missing_final_answer")
-    if record.role == "browser" and n_tool_calls(record) == 0 and not direct:
+    if require_shown_sources:
+        reasons.extend(citation_problems(record))
+    if record.role == "browser" and n_tool_calls(record) == 0:
         reasons.append("browser_no_tool_calls")
     if (
         max_tokens is not None
@@ -354,11 +380,45 @@ def score_short_form(answer_text: str, gold: str, aliases: Sequence[str] = ()) -
     return best_f1(prediction, gold, list(aliases))
 
 
+def list_entries(item: PromptItem) -> list[list[str]]:
+    """Gold entries (each a list of synonyms) of a list question, else ``[]``."""
+    entries = item.metadata.get("entries")
+    if item.metadata.get("type") != "list" or not isinstance(entries, list):
+        return []
+    return [[str(name) for name in entry] for entry in entries if entry]
+
+
+def split_list_answer(text: str) -> list[str]:
+    """Items of a predicted list: one per line, else split on ``;``, else ``,``."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    parts = lines if len(lines) > 1 else text.split(";" if ";" in text else ",")
+    cleaned = (_ITEM_PREFIX.sub("", p).strip(" \t*.") for p in parts)
+    return [p for p in cleaned if p]
+
+
+def score_list(answer_text: str, entries: Sequence[Sequence[str]]) -> float:
+    """BioASQ list metric: F1 over items. An item is right if it equals any
+    synonym of a gold entry not matched yet (order and case ignored)."""
+    _, marker, tail = answer_text.rpartition(FINAL_ANSWER_MARKER)
+    predicted = split_list_answer(tail if marker else answer_text)
+    open_entries = [list(e) for e in entries]
+    hits = 0
+    for item in predicted:
+        for i, names in enumerate(open_entries):
+            if exact_match(item, names[0], names[1:]):
+                hits += 1
+                del open_entries[i]
+                break
+    if not hits:
+        return 0.0
+    return 2 * hits / (len(predicted) + len(entries))
+
+
 @dataclass
 class Scored:
     trajectory: Trajectory
     score: float
-    method: str  # em_f1 | judge_short | rubrics | default_rubrics | ungraded
+    method: str  # em_f1 | list_f1 | judge_short | rubrics | default_rubrics | ungraded
 
 
 def select_best(scored: Sequence[Scored], *, threshold: float) -> Scored | None:
@@ -405,19 +465,6 @@ def cap_subset(
     ranked = sorted(subset, key=lambda r: _stable_rank(r.record_id, seed))
     dropped = {r.record_id for r in ranked[allowed:]}
     return [r for r in records if r.record_id not in dropped], len(dropped)
-
-
-def cap_direct(
-    records: Sequence[SFTRecord], *, fraction: float, seed: int = 0
-) -> tuple[list[SFTRecord], int]:
-    """Keep Manager ``DIRECT:`` records to ~``fraction`` of Manager records."""
-    return cap_subset(
-        records,
-        in_subset=is_direct_record,
-        in_pool=lambda r: r.role == "manager",
-        fraction=fraction,
-        seed=seed,
-    )
 
 
 def cap_rewrites(
@@ -489,6 +536,27 @@ class Judge(Protocol):
     ) -> bool: ...
 
 
+@cache
+def short_judge_template() -> str:
+    """The ``judge_short.yaml`` prompt template."""
+    return str(yaml.safe_load(SHORT_JUDGE_PATH.read_text(encoding="utf-8"))["template"])
+
+
+def short_judge_prompt(*, question: str, gold: str, response: str) -> str:
+    """Judge prompt on the ``FINAL ANSWER`` part only, not the explanation."""
+    _, marker, tail = response.rpartition(FINAL_ANSWER_MARKER)
+    prediction = (tail if marker else response).strip()
+    return short_judge_template().format(
+        question=question, gold=gold, prediction=prediction
+    )
+
+
+def parse_short_verdict(text: str) -> bool | None:
+    """Last ``correct: yes|no`` of a judge reply, ``None`` if there is none."""
+    matches = _VERDICT_RE.findall(text.lower())
+    return matches[-1] == "yes" if matches else None
+
+
 class MasDeeprJudge:
     """``Judge`` over mas-deepr's ``JudgeClient`` on a self-hosted endpoint."""
 
@@ -507,8 +575,11 @@ class MasDeeprJudge:
         spec = ModelSpec(
             key="sft-judge",
             model_id=cfg.judge_model,
-            family="gpt-oss",
-            self_hosted=True,  # -> Settings.slm_base_url / MAS_SLM_API_KEY
+            family="gpt-oss" if cfg.judge_self_hosted else "frontier",
+            # self-hosted -> Settings.slm_base_url / MAS_SLM_API_KEY
+            self_hosted=cfg.judge_self_hosted,
+            api_base_url=None if cfg.judge_self_hosted else cfg.judge_base_url,
+            api_key_env=cfg.judge_api_key_env,
         )
         settings = Settings(
             slm_base_url=cfg.judge_base_url,
@@ -562,14 +633,16 @@ class MasDeeprJudge:
     async def grade_short(
         self, *, question: str, gold: str, response: str, question_id: str
     ) -> bool:
+        prompt = short_judge_prompt(question=question, gold=gold, response=response)
         async for attempt in self._retrying():
             with attempt:
-                return await self._client.grade_browsecomp(
-                    question=question,
-                    correct_answer=gold,
-                    response=response,
-                    question_id=question_id,
+                # _run: JudgeClient's logged call (tokens, latency, cost).
+                verdict = parse_short_verdict(
+                    await self._client._run(prompt, question_id=question_id)
                 )
+                if verdict is None:
+                    raise ValueError("unparseable short-answer verdict")
+                return verdict
         raise RuntimeError("unreachable")  # pragma: no cover
 
 
@@ -596,7 +669,6 @@ class FilterStats(BaseModel):
     input_questions: int = 0
     kept_records: int = 0
     kept_questions: int = 0
-    kept_direct: int = 0
     recovered_fetch_failed: int = 0
     question_yield: float = 0.0
     by_source: dict[str, SourceStats] = Field(default_factory=dict)
@@ -610,9 +682,23 @@ class FilterStats(BaseModel):
     balance_drops: dict[str, int] = Field(default_factory=dict)
 
 
+class TrajectoryVerdict(BaseModel):
+    """Why one trajectory was kept or dropped (for trace inspection)."""
+
+    question_id: str
+    sample_index: int
+    source: str
+    kept: bool
+    reason: str | None = None  # trajectory-level reject reason
+    score: float | None = None
+    method: str | None = None
+    record_rejects: dict[str, list[str]] = Field(default_factory=dict)  # id->why
+
+
 class FilterResult(BaseModel):
     records: list[SFTRecord]
     stats: FilterStats
+    verdicts: list[TrajectoryVerdict] = Field(default_factory=list)
 
 
 # -- pipeline (pure given a Judge) -----------------------------------------
@@ -628,9 +714,14 @@ async def score_trajectory(
     """Score one structurally valid trajectory; a ``str`` is a reject reason."""
     answer = final_answer_text(trajectory)
     if item.answer is not None:
-        score = score_short_form(answer, item.answer, item.answer_aliases)
+        entries = list_entries(item)
+        if entries:
+            score, method = score_list(answer, entries), "list_f1"
+        else:
+            score = score_short_form(answer, item.answer, item.answer_aliases)
+            method = "em_f1"
         if (
-            score < cfg.short_f1_threshold
+            score < _threshold(item, cfg)
             and cfg.short_judge_fallback
             and judge is not None
         ):
@@ -642,7 +733,7 @@ async def score_trajectory(
             )
             if correct:
                 return Scored(trajectory, 1.0, "judge_short")
-        return Scored(trajectory, score, "em_f1")
+        return Scored(trajectory, score, method)
     rubrics: Sequence[RubricItem]
     if item.rubrics:
         rubrics, method = item.rubrics, "rubrics"
@@ -664,9 +755,9 @@ async def score_trajectory(
 
 
 def _threshold(item: PromptItem, cfg: FilterConfig) -> float:
-    return (
-        cfg.short_f1_threshold if item.answer is not None else cfg.long_score_threshold
-    )
+    if item.answer is None:
+        return cfg.long_score_threshold
+    return cfg.list_f1_threshold if list_entries(item) else cfg.short_f1_threshold
 
 
 async def filter_records(
@@ -721,34 +812,47 @@ async def filter_records(
                 )
                 return "grading_error"
 
+    verdicts: dict[str, TrajectoryVerdict] = {
+        t.key: TrajectoryVerdict(
+            question_id=t.question_id,
+            sample_index=t.sample_index,
+            source=t.source,
+            kept=False,
+            reason=None if t.question_id in items else "no_prompt_item",
+        )
+        for t in trajectories
+    }
     gradable = [t for t in trajectories if t.question_id in items]
     outcomes = await asyncio.gather(*(_score(t) for t in gradable))
     scored: defaultdict[str, list[Scored]] = defaultdict(list)
-    for outcome in outcomes:
+    for trajectory, outcome in zip(gradable, outcomes, strict=True):
         if isinstance(outcome, str):
             traj_rejects[outcome] += 1
+            verdicts[trajectory.key].reason = outcome
         else:
             scored[outcome.trajectory.question_id].append(outcome)
+            verdicts[trajectory.key].score = round(outcome.score, 4)
+            verdicts[trajectory.key].method = outcome.method
 
     # 3: best trajectory per question
     kept: list[SFTRecord] = []
     kept_scores: defaultdict[str, list[float]] = defaultdict(list)
     methods: Counter[str] = Counter()
     for question_id, candidates in scored.items():
-        best = select_best(candidates, threshold=_threshold(items[question_id], cfg))
-        traj_rejects["below_threshold"] += sum(
-            1 for c in candidates if c.score < _threshold(items[question_id], cfg)
-        )
+        threshold = _threshold(items[question_id], cfg)
+        best = select_best(candidates, threshold=threshold)
+        for c in candidates:
+            if c.score < threshold:
+                traj_rejects["below_threshold"] += 1
+                verdicts[c.trajectory.key].reason = "below_threshold"
+            elif c is not best:
+                traj_rejects["not_best"] += 1
+                verdicts[c.trajectory.key].reason = "not_best"
         if best is None:
             continue
-        traj_rejects["not_best"] += sum(
-            1
-            for c in candidates
-            if c is not best and c.score >= _threshold(items[question_id], cfg)
-        )
+        verdict = verdicts[best.trajectory.key]
         methods[best.method] += 1
         # 4: record-level rules on the winner
-        direct = is_direct(best.trajectory)
         require_final_answer = items[question_id].kind == "short_form"
         evaluated: list[tuple[SFTRecord, list[str]]] = []
         for record in best.trajectory.records:
@@ -757,33 +861,34 @@ async def filter_records(
             )
             reasons = record_reject_reasons(
                 record,
-                direct=direct,
                 max_tokens=cfg.max_tokens,
                 require_final_answer=require_final_answer,
                 fetch_failed_policy=cfg.fetch_failed_policy,
                 max_removed_invalid_calls=cfg.max_removed_invalid_calls,
+                allow_failed_last_call=cfg.allow_failed_last_call,
+                require_shown_sources=cfg.require_shown_sources,
             )
             if reasons:
                 rec_rejects.update(reasons)
+                verdict.record_rejects[record.record_id] = reasons
             evaluated.append((record, reasons))
 
-        tainted = False
-        if not direct:
-            synth_rejected = any(r.role == "synthesizer" and rs for r, rs in evaluated)
-            browser_tainted = cfg.reject_trajectory_on_browser_error and any(
-                r.role == "browser" and bool(set(rs) & _TAINTING_RECORD_REASONS)
-                for r, rs in evaluated
-            )
-            if synth_rejected or browser_tainted:
-                tainted = True
-
-        if tainted:
+        synth_rejected = any(r.role == "synthesizer" and rs for r, rs in evaluated)
+        browser_tainted = cfg.reject_trajectory_on_browser_error and any(
+            r.role == "browser" and bool(set(rs) & _TAINTING_RECORD_REASONS)
+            for r, rs in evaluated
+        )
+        if synth_rejected or browser_tainted:
             traj_rejects["tainted_trajectory"] += 1
+            verdict.reason = "tainted_trajectory"
         else:
             survivors = [r for r, rs in evaluated if not rs]
             if survivors:
                 kept.extend(survivors)
                 kept_scores[best.trajectory.source].append(best.score)
+                verdict.kept = True
+            else:
+                verdict.reason = "all_records_rejected"
 
     # Rewrites carry no trajectory to grade: record rules only.
     for record in rewrites:
@@ -793,6 +898,8 @@ async def filter_records(
             max_tokens=cfg.max_tokens,
             fetch_failed_policy=cfg.fetch_failed_policy,
             max_removed_invalid_calls=cfg.max_removed_invalid_calls,
+            allow_failed_last_call=cfg.allow_failed_last_call,
+            require_shown_sources=cfg.require_shown_sources,
         )
         if reasons:
             rec_rejects.update(f"rewrite:{r}" for r in reasons)
@@ -801,9 +908,6 @@ async def filter_records(
 
     # 5: balancing
     balance: dict[str, int] = {}
-    kept, n = cap_direct(kept, fraction=cfg.direct_fraction, seed=cfg.seed)
-    if n:
-        balance["manager_direct"] = n
     kept, n = cap_rewrites(
         kept, fraction=cfg.max_rewrite_browser_fraction, seed=cfg.seed
     )
@@ -818,7 +922,6 @@ async def filter_records(
     stats.kept_records = len(kept)
     kept_regen = [r for r in kept if r.origin == "regen"]
     stats.kept_questions = len({r.question_id for r in kept_regen})
-    stats.kept_direct = sum(1 for r in kept if is_direct_record(r))
     stats.recovered_fetch_failed = sum(
         1 for r in kept if _has_fetch_failure(r) == (True, False)
     )
@@ -838,7 +941,14 @@ async def filter_records(
     stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
     stats.record_rejects = dict(rec_rejects)
     stats.balance_drops = balance
-    return FilterResult(records=kept, stats=stats)
+    kept_ids = {r.record_id for r in kept}
+    for trajectory in trajectories:
+        verdict = verdicts[trajectory.key]
+        if verdict.kept and not any(
+            r.record_id in kept_ids for r in trajectory.records
+        ):
+            verdict.kept, verdict.reason = False, "balanced_out"
+    return FilterResult(records=kept, stats=stats, verdicts=list(verdicts.values()))
 
 
 def _with_tokens(
@@ -946,6 +1056,10 @@ async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterSta
     )
     atomic_write_text(
         cfg.stats_path(), json.dumps(result.stats.model_dump(), indent=2) + "\n"
+    )
+    atomic_write_text(
+        cfg.verdicts_path(),
+        "".join(v.model_dump_json() + "\n" for v in result.verdicts),
     )
     return result.stats
 

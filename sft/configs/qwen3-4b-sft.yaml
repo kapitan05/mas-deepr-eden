@@ -20,7 +20,8 @@ deepspeed: sft/configs/ds_z3.json
 dataset: mas_deepr_sft
 dataset_dir: data/sft
 template: qwen3_nothink
-cutoff_len: 24576
+eval_dataset: mas_deepr_sft_val   # 5% of questions, split by export
+cutoff_len: 16384
 overwrite_cache: true
 preprocessing_num_workers: 8
 dataloader_num_workers: 2
@@ -35,6 +36,11 @@ plot_loss: true
 overwrite_output_dir: false  # false => auto-resume from last checkpoint
 report_to: wandb
 run_name: mas-deepr-qwen3-4b-sft
+
+### eval
+eval_strategy: steps
+eval_steps: 200
+per_device_eval_batch_size: 1
 
 ### train
 per_device_train_batch_size: 1

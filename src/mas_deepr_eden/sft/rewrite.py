@@ -82,7 +82,7 @@ class RewriteConfig(BaseModel):
     max_steps_per_group: int = 8
     prompt_snippet_chars: int = 500  # teacher-prompt truncation only
     prompt_answer_chars: int = 1500
-    fetch_max_chars: int = 8000  # mirrors mas-deepr settings.fetch_max_chars
+    fetch_max_chars: int = 5000  # mirrors mas-deepr settings.fetch_max_chars
     min_grounding: float = 0.5
     temperature: float = 0.3
     max_tokens: int = 4096

@@ -14,6 +14,11 @@ if [ -f "$REPO/.env" ]; then set -a; . "$REPO/.env"; set +a; fi
 # pyopenssl>=25.1 (else AttributeError: module lib has no attribute GEN_EMAIL).
 export VLLM_SPEC=${VLLM_SPEC:-vllm==0.34.0}
 export VLLM_EXTRA=${VLLM_EXTRA:-pyopenssl>=25.1}
+# Since ~2026-12-13 the resolved env includes flashinfer 0.7.3 without
+# precompiled kernels; vLLM then JIT-builds its sampler and nvcc fails
+# (CUDA header mismatch) -> engine dies (probes 2064129/2064130/2064458).
+# The Dec-3 runs had FlashInfer disabled and used the PyTorch sampler.
+export VLLM_USE_FLASHINFER_SAMPLER=${VLLM_USE_FLASHINFER_SAMPLER:-0}
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("",0));print(s.getsockname()[1])'; }
 wait_http() {  # wait_http URL PID TIMEOUT_S
   for _ in $(seq 1 $(( $3 / 10 ))); do

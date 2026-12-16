@@ -5,11 +5,16 @@ from mas_deepr.data import Question  # type: ignore[import-untyped, unused-ignor
 from mas_deepr_eden.data.decontam import build_index
 from mas_deepr_eden.data.drtulu_sft import Row
 from mas_deepr_eden.data.prompt_pool import (
+    DRTULU_V2_SUBSOURCES,
     build_prompt_pool,
     dedupe,
     drtulu_items,
+    is_english,
     multihop_items,
+    musique_hops,
+    recipe_filter,
     rl_holdout_texts,
+    source_group,
     summarize,
 )
 from mas_deepr_eden.sft.schema import PromptItem
@@ -20,7 +25,9 @@ LONG_HELDOUT = (
 )
 
 
-def _drtulu(i: int, question: str, row_type: str = "long_form") -> Row:
+def _drtulu(
+    i: int, question: str, row_type: str = "long_form", source: str = "fake"
+) -> Row:
     answer = (
         "<answer>\\boxed{42}</answer>"
         if row_type == "exact_answer"
@@ -29,7 +36,7 @@ def _drtulu(i: int, question: str, row_type: str = "long_form") -> Row:
     return {
         "id": f"{i:064x}",
         "question": question,
-        "source": "fake",
+        "source": source,
         "type": row_type,
         "num_tool_calls": 0,
         "conversations": [
@@ -108,10 +115,10 @@ def test_build_prompt_pool_excludes_holdout_and_eval() -> None:
     assert [i.question_id for i in pool if i.source == "dr_tulu_sft"] == [
         drtulu_items([rows[0]])[0].question_id
     ]
-    assert stats.duplicates == {"dr_tulu_sft": 1}
-    assert stats.held_out == {"dr_tulu_sft": 2}
-    assert stats.contaminated == {"dr_tulu_sft->frames": 1}
-    assert stats.sampled == {"dr_tulu_sft": 1, "musique": 1, "hotpotqa": 1}
+    assert stats.duplicates == {"dr_tulu_sft/fake": 1}
+    assert stats.held_out == {"dr_tulu_sft/fake": 2}
+    assert stats.contaminated == {"dr_tulu_sft/fake->frames": 1}
+    assert stats.sampled == {"dr_tulu_sft/fake": 1, "musique": 1, "hotpotqa": 1}
 
 
 def test_sampling_is_seeded_and_balanced() -> None:
@@ -131,7 +138,7 @@ def test_sampling_is_seeded_and_balanced() -> None:
     pool_b, _ = build_prompt_pool(**kwargs, seed=1)  # type: ignore[arg-type]
     assert [i.question_id for i in pool_a] == [i.question_id for i in pool_b]
     # hotpotqa has only 1 -> its unused quota rolls over to musique
-    assert stats.sampled == {"dr_tulu_sft": 5, "hotpotqa": 1, "musique": 3}
+    assert stats.sampled == {"dr_tulu_sft/fake": 5, "hotpotqa": 1, "musique": 3}
     summary = summarize(pool_a)
     assert summary["n"].sum() == 9
 
@@ -167,3 +174,68 @@ def test_exclude_makes_rl_pool_disjoint_from_sft_pool() -> None:
     excluded = 6 + ("musique-5" not in sft_ids)
     assert sum(stats.excluded.values()) == excluded
     assert len(rl) == 12 - excluded
+
+
+def test_recipe_filter_v2_rules() -> None:
+    items = drtulu_items(
+        [
+            _drtulu(0, "What do papers say about X?", source="openscholar"),
+            _drtulu(1, "Which site lists Y?", source="webwalkerqa-silver"),
+            _drtulu(
+                2,
+                "\u4ec0\u4e48\u662f\u6c34\u7684\u5316\u5b66\u5f0f?",
+                source="popqa_tydiqa_en",
+            ),
+            _drtulu(3, "Who wrote Z?", "exact_answer", source="popqa_tydiqa_en"),
+        ]
+    ) + multihop_items(
+        [_q("musique-2hop__a", "two?"), _q("musique-3hop1__b", "three?")]
+    )
+    kept, dropped = recipe_filter(
+        items,
+        drtulu_subsources=DRTULU_V2_SUBSOURCES,
+        min_musique_hops=3,
+        english_only=True,
+    )
+    assert [source_group(i) for i in kept] == [
+        "dr_tulu_sft/openscholar",
+        "dr_tulu_sft/popqa_tydiqa_en",
+        "musique",
+    ]
+    assert dropped == {
+        "subsource:dr_tulu_sft/webwalkerqa-silver": 1,
+        "non_english:dr_tulu_sft/popqa_tydiqa_en": 1,
+        "hops:musique": 1,
+    }
+
+
+def test_is_english_and_hops() -> None:
+    assert is_english("Who directed Amélie (2001 film)?")
+    assert not is_english("\u6c34\u662f\u4ec0\u4e48")
+    assert musique_hops("musique-4hop3__x") == 4
+    assert musique_hops("2wiki-abc") is None
+
+
+def test_per_source_sampling_is_stratified() -> None:
+    rows = [_drtulu(i, f"Long question {i}?", source="openscholar") for i in range(8)]
+    multihop = [_q(f"musique-3hop1__{i}", f"m {i}?") for i in range(8)] + [
+        _q(f"2wiki-{i}", f"w {i}?") for i in range(2)
+    ]
+    _, stats = build_prompt_pool(
+        drtulu_rows=rows,
+        multihop_questions=multihop,
+        holdout_texts=[],
+        eval_index=None,
+        per_source=3,
+        seed=0,
+    )
+    assert stats.sampled == {"dr_tulu_sft/openscholar": 3, "musique": 3, "2wiki": 2}
+    quota_pool, _ = build_prompt_pool(
+        drtulu_rows=rows,
+        multihop_questions=multihop,
+        holdout_texts=[],
+        eval_index=None,
+        quotas={"musique": 5},
+        seed=0,
+    )
+    assert {i.source for i in quota_pool} == {"musique"} and len(quota_pool) == 5

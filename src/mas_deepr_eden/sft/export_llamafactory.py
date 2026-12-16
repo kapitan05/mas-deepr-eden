@@ -26,6 +26,7 @@ installing LLaMA-Factory here.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -41,7 +42,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TOKENIZER = "Qwen/Qwen3-4B-Instruct-2507"
 DEFAULT_DATASET_NAME = "mas_deepr_sft"
-DEFAULT_MAX_TOKENS = 24576
+DEFAULT_MAX_TOKENS = 16384
+VAL_SUFFIX = "_val"
 
 ShareGPTFrom = Literal["system", "human", "gpt", "function_call", "observation"]
 
@@ -388,6 +390,13 @@ def chat_template_check(
 # -- CLI ----------------------------------------------------------------
 
 
+def is_validation(question_id: str, fraction: float, *, seed: int = 0) -> bool:
+    """Stable split by question, so no question has rows on both sides and a
+    re-export after more generation moves nothing."""
+    digest = hashlib.sha256(f"{seed}:{question_id}".encode()).digest()
+    return int.from_bytes(digest[:8]) / 2**64 < fraction
+
+
 def export_records(
     records: Sequence[SFTRecord],
     out_dir: Path,
@@ -462,6 +471,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         action="store_true",
         help="no tokenizer: skips the render check AND the --max-tokens filter",
     )
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.0,
+        help="share of questions written to <dataset-name>_val instead",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
@@ -471,15 +486,29 @@ def main(argv: Sequence[str] | None = None) -> None:
             records.extend(
                 SFTRecord.model_validate_json(line) for line in handle if line.strip()
             )
-    counts = export_records(
-        records,
-        args.out_dir,
-        dataset_name=args.dataset_name,
-        tokenizer_name=args.tokenizer,
-        max_tokens=args.max_tokens,
-        template_check=not args.skip_template_check,
-    )
-    logger.info("exported %s -> %s", json.dumps(counts), args.out_dir)
+    parts = {args.dataset_name: records}
+    if args.val_fraction > 0:
+        held_out = {
+            r.question_id
+            for r in records
+            if is_validation(r.question_id, args.val_fraction)
+        }
+        parts = {
+            args.dataset_name: [r for r in records if r.question_id not in held_out],
+            args.dataset_name + VAL_SUFFIX: [
+                r for r in records if r.question_id in held_out
+            ],
+        }
+    for name, part in parts.items():
+        counts = export_records(
+            part,
+            args.out_dir,
+            dataset_name=name,
+            tokenizer_name=args.tokenizer,
+            max_tokens=args.max_tokens,
+            template_check=not args.skip_template_check,
+        )
+        logger.info("exported %s %s -> %s", name, json.dumps(counts), args.out_dir)
 
 
 if __name__ == "__main__":

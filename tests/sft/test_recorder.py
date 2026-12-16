@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -20,6 +21,7 @@ from mas_deepr.tools.tool_telemetry import (  # type: ignore[import-untyped, unu
 from openai import AsyncOpenAI
 
 from mas_deepr_eden.sft.recorder import (
+    SKIP_SIGNATURE,
     ExchangeRecorder,
     JsonlSink,
     ListSink,
@@ -476,3 +478,156 @@ async def test_qwen_tags_sanitized_only_in_untrusted_roles() -> None:
     assert wire["messages"][0]["content"] == "<tool_call>keep"
     assert wire["messages"][1]["content"] == "< /tool_call >"
     assert sink.exchanges[0].request_messages[1].content == "< /tool_call >"
+
+
+async def test_gemini_thought_signatures_round_trip() -> None:
+    """Signature from a Google response goes back on the next request;
+    a turn with no known signature gets the documented bypass value;
+    non-Google hosts are untouched; records never carry signatures."""
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        message: dict[str, object] = {"role": "assistant", "content": "done"}
+        if len(seen) == 1:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_a",
+                        "type": "function",
+                        "function": {"name": "wikipedia_search", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": "SIG_A"}},
+                    }
+                ],
+            }
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini",
+                "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    sink = ListSink()
+    recorder = ExchangeRecorder(sink)
+    client = recorder.wrap(
+        AsyncOpenAI(
+            api_key="k",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    first = await client.chat.completions.create(
+        model="gemini", messages=[{"role": "user", "content": "q"}]
+    )
+    call = first.choices[0].message.tool_calls[0]  # type: ignore[index]
+    history: list[dict[str, object]] = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": "wikipedia_search", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": call.id, "content": "r"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_unknown",
+                    "type": "function",
+                    "function": {"name": "fetch_page", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_unknown", "content": "r2"},
+    ]
+    await client.chat.completions.create(model="gemini", messages=history)  # type: ignore[arg-type]
+    sent = cast(list[Any], seen[1]["messages"])
+    assert (
+        sent[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+        == "SIG_A"
+    )
+    assert (
+        sent[3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+        == SKIP_SIGNATURE
+    )
+    assert "extra_content" not in sink.exchanges[0].response.model_dump_json()
+
+    # Non-Google host: body passes through unchanged.
+    plain = recorder.wrap(
+        AsyncOpenAI(api_key="k", base_url="http://localhost:8000/v1"),
+        transport=httpx.MockTransport(handler),
+    )
+    await plain.chat.completions.create(model="m", messages=history)  # type: ignore[arg-type]
+    assert "extra_content" not in json.dumps(seen[2]["messages"])
+
+
+def test_require_first_search_only_on_first_browser_request() -> None:
+    from mas_deepr_eden.sft.recorder import require_first_search
+
+    def body(tool: str, *extra: dict[str, object], **top: object) -> bytes:
+        messages = [{"role": "user", "content": "q"}, *extra]
+        tools = [{"type": "function", "function": {"name": tool}}]
+        return json.dumps({"messages": messages, "tools": tools, **top}).encode()
+
+    first = body("wikipedia_search", tool_choice="auto")
+    assert json.loads(require_first_search(first))["tool_choice"] == "required"
+    later = body("wikipedia_search", {"role": "tool", "content": "r"})
+    unchanged = (
+        later,
+        body("run_python"),  # Synthesizer's code tool
+        body("fetch_page", tool_choice="none"),
+        json.dumps({"messages": [{"role": "user", "content": "q"}]}).encode(),
+    )
+    for raw in unchanged:
+        assert require_first_search(raw) is raw
+
+
+@pytest.mark.parametrize("first_calls", [True, False])
+async def test_search_is_forced_only_if_the_first_turn_makes_no_call(
+    first_calls: bool,
+) -> None:
+    choices: list[object] = []
+    call = {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "wikipedia_search", "arguments": "{}"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        choice = json.loads(request.content).get("tool_choice")
+        choices.append(choice)
+        if choice == "required":
+            return _completion(
+                {"role": "assistant", "content": "", "tool_calls": [call]}
+            )
+        message: dict[str, object] = {"role": "assistant", "content": "I need X.\n"}
+        return _completion(
+            {**message, "tool_calls": [call]} if first_calls else message
+        )
+
+    sink = ListSink()
+    recorder = ExchangeRecorder(sink, force_first_search=True)
+    client = _client(recorder, httpx.MockTransport(handler))
+    reply = await client.chat.completions.create(
+        model="m",
+        messages=[{"role": "user", "content": "q"}],
+        tools=[{"type": "function", "function": {"name": "wikipedia_search"}}],
+    )
+    assert reply.choices[0].message.tool_calls
+    assert choices == ([None] if first_calls else [None, "required"])
+    assert len(sink.exchanges) == 1  # the unforced try is not recorded
+    assert sink.exchanges[0].response.tool_calls
+    if first_calls:  # the newline before <tool_call> is dropped
+        assert sink.exchanges[0].response.content == "I need X."
