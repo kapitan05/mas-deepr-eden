@@ -1,7 +1,7 @@
 #!/bin/bash
 # Colocated teacher generation: the 2-GPU cap means teacher and training can't
 # overlap, so one job does: teacher (Qwen3-235B AWQ over both GPUs) + MCP tool
-# server + generate.py + filter.py (judge = gpt-oss-20b on W&B, not the
+# server + generate.py + filter.py (judge = gpt-oss-120b on W&B, not the
 # teacher). gpt-oss-120b is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
 # generate.py exits 3 and this script resubmits itself.
 #SBATCH -A 22-stud-2627-z
@@ -27,7 +27,7 @@ MAX_LEN=${MAX_LEN:-32768}
 VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
 # Judge for the filter: hosted, never the teacher. JUDGE_KEY_ENV = env var NAME.
 JUDGE_URL=${JUDGE_URL:-https://api.inference.wandb.ai/v1}
-JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-20b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
+JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
 # Weights too big for the 200G home quota go to node-local disk.
 [ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
 PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
@@ -38,6 +38,7 @@ LOCKED_REV=$(grep -m1 -o 'kapitan05/mas-deepr.git[^"]*#[0-9a-f]\{40\}' "$REPO/uv
 MAS_DEEPR_REV=${MAS_DEEPR_REV:-${LOCKED_REV:-main}}
 mkdir -p "$OUT"
 test -s "$PROMPTS" || { echo "missing $PROMPTS (run jobs/sft/prep_data.sbatch)"; exit 1; }
+[ "$JUDGE_MODEL" != "$TEACHER" ] || { echo "judge = teacher ($TEACHER): set JUDGE_MODEL"; exit 1; }
 [ -n "${!JUDGE_KEY_ENV:-}" ] || { echo "judge key $JUDGE_KEY_ENV not set"; exit 1; }
 
 # -- project env (node-local venv) + mas-deepr checkout (for the MCP script)

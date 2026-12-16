@@ -53,7 +53,7 @@ from tenacity import (
 )
 
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
-from mas_deepr_eden.sft.grounding import citation_problems
+from mas_deepr_eden.sft.grounding import citation_problems, urls_in
 from mas_deepr_eden.sft.schema import PromptItem, Role, RubricItem, SFTRecord
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,9 @@ _TAINTING_RECORD_REASONS = frozenset(
         "unseen_url",
     }
 )
-SHORT_JUDGE_PATH = Path(__file__).resolve().parents[1] / "prompts" / "judge_short.yaml"
+_PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
+SHORT_JUDGE_PATH = _PROMPTS / "judge_short.yaml"
+LONG_JUDGE_PATH = _PROMPTS / "judge_long.yaml"
 _VERDICT_RE = re.compile(r"correct:\W*(yes|no)\b")
 _ITEM_PREFIX = re.compile(r"^\s*(?:[-*•]|\d+[.)]|and\b)\s*", re.IGNORECASE)
 _NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
@@ -133,7 +135,12 @@ class FilterConfig(BaseModel):
     long_score_threshold: float = 0.5
     short_judge_fallback: bool = False  # judge-correct verdict when F1 is low
     # A question with neither a gold answer nor rubrics:
-    ungraded_policy: Literal["default_rubrics", "keep", "drop"] = "default_rubrics"
+    # "judge_long": checklist prompt (complete, sourced, no refusal) + >= 1 URL.
+    ungraded_policy: Literal["judge_long", "default_rubrics", "keep", "drop"] = (
+        "default_rubrics"
+    )
+    # Majority of N (odd) for the yes/no judges; some verdicts flip on a retry.
+    judge_votes: int = Field(default=1, ge=1)
     default_rubrics: list[RubricItem] = Field(
         default_factory=lambda: list(_DEFAULT_RUBRICS)
     )
@@ -535,6 +542,10 @@ class Judge(Protocol):
         self, *, question: str, gold: str, response: str, question_id: str
     ) -> bool: ...
 
+    async def grade_long(
+        self, *, question: str, response: str, question_id: str
+    ) -> bool: ...
+
 
 @cache
 def short_judge_template() -> str:
@@ -555,6 +566,37 @@ def parse_short_verdict(text: str) -> bool | None:
     """Last ``correct: yes|no`` of a judge reply, ``None`` if there is none."""
     matches = _VERDICT_RE.findall(text.lower())
     return matches[-1] == "yes" if matches else None
+
+
+@cache
+def long_judge_template() -> str:
+    """The ``judge_long.yaml`` prompt template."""
+    return str(yaml.safe_load(LONG_JUDGE_PATH.read_text(encoding="utf-8"))["template"])
+
+
+def long_judge_prompt(*, question: str, response: str) -> str:
+    return long_judge_template().format(question=question, response=response)
+
+
+_LONG_PASS = {"complete": "yes", "sourced": "yes", "refusal": "no"}
+
+
+def parse_long_verdict(text: str) -> bool | None:
+    """Last value of each verdict line; ``None`` if one is missing."""
+    verdicts = {
+        key: re.findall(rf"{key}:\W*(yes|no)\b", text.lower()) for key in _LONG_PASS
+    }
+    if not all(verdicts.values()):
+        return None
+    return all(verdicts[key][-1] == wanted for key, wanted in _LONG_PASS.items())
+
+
+class UnparseableVerdictError(ValueError):
+    """Judge reply without a verdict line; worth another try."""
+
+
+def _retry_judge(exc: BaseException) -> bool:
+    return isinstance(exc, UnparseableVerdictError) or is_transient(exc)
 
 
 class MasDeeprJudge:
@@ -594,10 +636,11 @@ class MasDeeprJudge:
             spec=spec, settings=settings, tracker=tracker, raise_on_parse_error=True
         )
         self._attempts = cfg.judge_retry_attempts
+        self._votes = cfg.judge_votes
 
     def _retrying(self) -> AsyncRetrying:
         return AsyncRetrying(
-            retry=retry_if_exception(is_transient),
+            retry=retry_if_exception(_retry_judge),
             stop=stop_after_attempt(self._attempts),
             wait=wait_exponential_jitter(initial=2.0, max=60.0),
             reraise=True,
@@ -634,14 +677,34 @@ class MasDeeprJudge:
         self, *, question: str, gold: str, response: str, question_id: str
     ) -> bool:
         prompt = short_judge_prompt(question=question, gold=gold, response=response)
+        return await self._majority(prompt, parse_short_verdict, question_id)
+
+    async def grade_long(
+        self, *, question: str, response: str, question_id: str
+    ) -> bool:
+        prompt = long_judge_prompt(question=question, response=response)
+        return await self._majority(prompt, parse_long_verdict, question_id)
+
+    async def _majority(
+        self, prompt: str, parse: Callable[[str], bool | None], question_id: str
+    ) -> bool:
+        """Majority of ``judge_votes``, stopping once it is decided."""
+        needed = self._votes // 2 + 1
+        counts = {True: 0, False: 0}
+        while max(counts.values()) < needed:
+            counts[await self._verdict(prompt, parse, question_id)] += 1
+        return counts[True] >= needed
+
+    async def _verdict(
+        self, prompt: str, parse: Callable[[str], bool | None], question_id: str
+    ) -> bool:
         async for attempt in self._retrying():
             with attempt:
-                # _run: JudgeClient's logged call (tokens, latency, cost).
-                verdict = parse_short_verdict(
+                verdict = parse(
                     await self._client._run(prompt, question_id=question_id)
                 )
                 if verdict is None:
-                    raise ValueError("unparseable short-answer verdict")
+                    raise UnparseableVerdictError("unparseable judge verdict")
                 return verdict
         raise RuntimeError("unreachable")  # pragma: no cover
 
@@ -741,6 +804,15 @@ async def score_trajectory(
         return Scored(trajectory, 1.0, "ungraded")
     elif cfg.ungraded_policy == "drop":
         return "ungraded"
+    elif cfg.ungraded_policy == "judge_long":
+        if not urls_in(answer):
+            return "uncited_answer"
+        if judge is None:
+            return "no_judge"
+        good = await judge.grade_long(
+            question=item.prompt, response=answer, question_id=item.question_id
+        )
+        return Scored(trajectory, float(good), "judge_long")
     else:
         rubrics, method = cfg.default_rubrics, "default_rubrics"
     if judge is None:
@@ -1033,7 +1105,7 @@ def needs_judge(items: Iterable[PromptItem], cfg: FilterConfig) -> bool:
         if item.answer is not None:
             if cfg.short_judge_fallback:
                 return True
-        elif item.rubrics or cfg.ungraded_policy == "default_rubrics":
+        elif item.rubrics or cfg.ungraded_policy in ("judge_long", "default_rubrics"):
             return True
     return False
 
