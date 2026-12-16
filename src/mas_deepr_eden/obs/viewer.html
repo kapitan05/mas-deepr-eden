@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Traces</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1c1e21;--mut:#666c75;--line:#dcdfe4;--soft:#f5f6f8;--acc:#2458c5;--bad:#b3261e;--ok:#1d7a3f;--tool:#8a5a00}
+@media(prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e6e8eb;--mut:#9aa1ab;--line:#33373e;--soft:#1f2227;--acc:#8ab0ff;--bad:#ff9a92;--ok:#7fd69b;--tool:#e8b65a}}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:grid;grid-template-columns:380px 1fr;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
+#side{border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+#filters{padding:12px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#filters h1{grid-column:1/-1;font-size:15px;margin:0;overflow-wrap:anywhere}
+#filters label{font-size:12px;color:var(--mut);display:grid;gap:2px}
+#filters .wide{grid-column:1/-1}
+select,input,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:4px 6px;min-width:0;width:100%}
+button{cursor:pointer;width:auto}
+#count{grid-column:1/-1;font-size:12px;color:var(--mut)}
+#list{overflow:auto;flex:1}
+.row{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:8px 12px}
+.row:hover{background:var(--soft)}.row[aria-current=true]{background:var(--soft);box-shadow:inset 3px 0 var(--acc)}
+.row .q{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mut{color:var(--mut);font-size:12px}.ok{color:var(--ok)}.bad{color:var(--bad)}
+#main{overflow:auto;padding:20px 28px}#main>*{max-width:980px}
+#main h2{font-size:18px;margin:0 0 8px}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0 0 12px}dt{color:var(--mut)}dd{margin:0;overflow-wrap:anywhere}
+section{border-top:2px solid var(--line);margin-top:22px;padding-top:10px}
+section h3{font-size:15px;margin:0}
+.msg{margin:10px 0}.who{font-size:12px;font-weight:600;color:var(--mut)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:2px 0;font:inherit}
+pre.code{font:12px/1.5 ui-monospace,Menlo,monospace;background:var(--soft);padding:8px 10px;border-radius:5px}
+.call{border:1px solid var(--line);border-radius:6px;margin:8px 0;padding:8px 10px}
+.call .name{font:600 13px ui-monospace,Menlo,monospace;color:var(--tool)}
+.hit{border-top:1px solid var(--line);padding:6px 0}.hit b{display:block}
+details>summary{cursor:pointer;color:var(--mut);font-size:12px}
+.final{background:var(--soft);border-radius:6px;padding:8px 12px}
+#bar{display:flex;gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+@media(max-width:800px){body{grid-template-columns:1fr;grid-template-rows:45vh 1fr}#side{border-right:0;border-bottom:1px solid var(--line)}}
+</style></head><body>
+<div id="side"><div id="filters"><h1 id="title"></h1>
+<label>Benchmark<select id="f-source"></select></label>
+<label>Answer type<select id="f-kind"></select></label>
+<label>Tool used<select id="f-tool"></select></label>
+<label>Filter verdict<select id="f-kept"></select></label>
+<label>Problem<select id="f-flag"></select></label>
+<label>Sort<select id="f-sort"><option value="">By benchmark</option><option value="calls">Most tool calls</option><option value="len">Longest</option></select></label>
+<label class="wide">Search all text<input id="f-text" type="search" placeholder="question, tool result, answer"></label>
+<div id="count"></div></div><div id="list"></div></div>
+<main id="main"></main>
+<script id="data" type="application/json">__TRACE_DATA__</script>
+<script>
+const {title,traces}=JSON.parse(document.getElementById('data').textContent);
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n};
+const NOTE=/\n\nYou have no tool calls left[\s\S]*$/;
+const failed=t=>/^\[(fetch|search|mcp_call|tool)\w*_failed/.test(t||'');
+const empty=t=>(t||'').replace(NOTE,'').trim()==='[]';
+for(const t of traces){
+  const calls=[],res=[];
+  for(const c of t.calls)for(const m of c.messages){for(const x of m.tool_calls||[])calls.push(x.function.name);if(m.role==='tool')res.push(m.content||'')}
+  t.nCalls=calls.length;t.used=[...new Set(calls)].sort();
+  t.flags=[];
+  if(res.some(failed))t.flags.push('failed tool call');
+  if(res.some(empty))t.flags.push('empty search result');
+  if(t.calls.some(c=>c.meta.removed_invalid_calls))t.flags.push('invalid call removed');
+  if(t.calls.some(c=>c.messages.some(m=>m.tool_calls?.length&&!(m.content||'').trim())))t.flags.push('tool call without a reason');
+  if(t.calls.some(c=>c.meta.finish_reason==='length'))t.flags.push('answer cut off');
+  t.text=JSON.stringify([t.question,t.gold,t.calls.map(c=>c.messages.map(m=>[m.content,m.tool_calls]))]).toLowerCase();
+  t.state=t.verdict?(t.verdict.kept?'kept':'rejected'):'not judged';
+}
+$('title').textContent=title;document.title='Traces: '+title;
+const opts=(id,vals,all)=>{const s=$(id);s.append(new Option(all,''));for(const[v,n]of vals)s.append(new Option(`${v} (${n})`,v))};
+const tally=f=>{const c={};for(const t of traces)for(const v of[f(t)].flat())c[v]=(c[v]||0)+1;return Object.entries(c).sort()};
+opts('f-source',tally(t=>t.source),'All');opts('f-kind',tally(t=>t.kind),'All');opts('f-tool',tally(t=>t.used),'Any');opts('f-kept',tally(t=>t.state),'All');opts('f-flag',tally(t=>t.flags),'Any');
+let shown=[],current=null;
+function apply(){
+  const v=id=>$(id).value,q=v('f-text').toLowerCase().trim();
+  shown=traces.filter(t=>(!v('f-source')||t.source===v('f-source'))&&(!v('f-kind')||t.kind===v('f-kind'))&&(!v('f-tool')||t.used.includes(v('f-tool')))&&(!v('f-kept')||t.state===v('f-kept'))&&(!v('f-flag')||t.flags.includes(v('f-flag')))&&(!q||t.text.includes(q)));
+  if(v('f-sort')==='calls')shown.sort((a,b)=>b.nCalls-a.nCalls);
+  if(v('f-sort')==='len')shown.sort((a,b)=>b.text.length-a.text.length);
+  $('count').textContent=`${shown.length} of ${traces.length} traces. Keys: j next, k previous`;
+  $('list').replaceChildren(...shown.map(t=>{
+    const b=el('button','row');b.append(el('span','q',t.question||t.id));
+    const m=el('span','mut',`${t.source}, ${t.kind.replace('_form','')}, ${t.nCalls} tool calls, `);
+    m.append(el('span',t.state==='kept'?'ok':t.state==='rejected'?'bad':'',t.state));
+    if(t.flags.length)m.append(el('span','bad',' · '+t.flags.join(' · ')));
+    b.append(m);b.onclick=()=>show(t);t.node=b;return b}));
+  if(shown.length)show(shown.includes(current)?current:shown[0]);else $('main').replaceChildren(el('p','mut','No trace matches these filters.'));
+}
+function fold(label,node,open){const d=el('details');d.open=!!open;d.append(el('summary','',label),node);return d}
+function resultView(text){
+  const box=el('div'),bad=failed(text);
+  const note=(text||'').match(NOTE),body=(text||'').replace(NOTE,'');
+  let items=null;try{const p=JSON.parse(body);if(Array.isArray(p))items=p}catch{}
+  if(items&&items.length){
+    const list=el('div');
+    for(const it of items){const h=el('div','hit');h.append(el('b','',it.title||'(no title)'),el('span','mut',it.url||''));
+      const{title:_,url:__,...rest}=it;for(const[k,v]of Object.entries(rest)){const p=el('pre','',typeof v==='string'?v:JSON.stringify(v));h.append(el('div','mut',k),p)}list.append(h)}
+    box.append(fold(`Result: ${items.length} hits, ${body.length.toLocaleString()} characters`,list,true),fold('Raw result',el('pre','code',text)));
+  }else if(items)box.append(el('div','bad','Result: no hits'));
+  else if(bad)box.append(el('pre','code bad',body));
+  else box.append(fold(`Result: ${body.length.toLocaleString()} characters`,el('pre','code',body),true));
+  if(note)box.append(el('div','mut','Pipeline note to the agent: '+note[0].trim()));
+  return box;
+}
+function show(t){
+  current=t;for(const s of shown)s.node.setAttribute('aria-current',s===t);t.node.scrollIntoView({block:'nearest'});
+  const M=$('main'),out=[];
+  const bar=el('div');bar.id='bar';
+  const btn=(label,f)=>{const b=el('button','',label);b.onclick=f;bar.append(b)};
+  btn('Collapse all',()=>M.querySelectorAll('details').forEach(d=>d.open=false));
+  btn('Expand all',()=>M.querySelectorAll('details').forEach(d=>d.open=true));
+  bar.append(el('span','mut',t.id));out.push(bar,el('h2','',t.question));
+  const dl=el('dl'),row=(k,v,c)=>{dl.append(el('dt','',k),el('dd',c||'',v))};
+  row('Benchmark',`${t.source}, ${t.kind.replace('_',' ')}`);row('Model',t.model);
+  if(t.gold)row('Correct answer',[t.gold,...(t.aliases||[]).filter(a=>a!==t.gold)].join(' | '));
+  const v=t.verdict;
+  row('Filter',v?`${v.kept?'kept':'rejected: '+v.reason}, graded by ${v.method}, score ${v.score}`:'not judged',v?(v.kept?'ok':'bad'):'');
+  const rr=v&&Object.entries(v.record_rejects||{});if(rr?.length)row('Dropped parts',rr.map(([k,x])=>`${k.replace(t.id+':','')}: ${x}`).join('; '),'bad');
+  row('Tools used',t.used.join(', ')||'none');if(t.flags.length)row('Problems',t.flags.join(', '),'bad');
+  out.push(dl);
+  let nb=0;
+  for(const c of t.calls){
+    const s=el('section'),name=c.role==='browser'?`Browser ${++nb}`:c.role[0].toUpperCase()+c.role.slice(1);
+    s.append(el('h3','',name),el('div','mut',`${c.meta.n_calls} model calls, ${c.meta.n_tool_calls} tool calls, last prompt ${c.meta.prompt_tokens} tokens, stopped: ${c.meta.finish_reason}`));
+    if(c.tools.length)s.append(fold('Tools offered: '+c.tools.map(x=>x.name).join(', '),el('pre','code',JSON.stringify(c.tools,null,2))));
+    const results={};for(const m of c.messages)if(m.role==='tool')results[m.tool_call_id]=m;
+    const used=new Set();
+    c.messages.forEach((m,i)=>{
+      if(m.role==='tool'){if(!used.has(m)){const d=el('div','msg');d.append(el('div','who bad','Tool result without a matching call'),resultView(m.content));s.append(d)}return}
+      const d=el('div','msg');
+      if(m.role==='system')d.append(fold('System prompt',el('pre','code',m.content)));
+      else if(m.role==='user')d.append(el('div','who','Input'),el('pre','code',m.content));
+      else{
+        const last=i===c.messages.length-1;
+        d.append(el('div','who',m.tool_calls?.length?'Reason':last?'Output':'Assistant'));
+        d.append(m.content?el('pre',last?'final':'',m.content):el('div','bad','(no text)'));
+        for(const x of m.tool_calls||[]){
+          const k=el('div','call');let a=x.function.arguments;try{a=JSON.stringify(JSON.parse(a),null,2)}catch{}
+          k.append(el('div','name',x.function.name),el('pre','code',a));
+          const r=results[x.id];if(r){used.add(r);k.append(resultView(r.content))}else k.append(el('div','bad','No result recorded'));
+          d.append(k)}
+      }
+      s.append(d)});
+    out.push(s)}
+  M.replaceChildren(...out);M.scrollTop=0;
+}
+for(const s of document.querySelectorAll('#filters select'))s.onchange=apply;
+let timer;$('f-text').oninput=()=>{clearTimeout(timer);timer=setTimeout(apply,200)};
+document.onkeydown=e=>{if(/INPUT|SELECT/.test(e.target.tagName)||e.metaKey||e.ctrlKey)return;const d={j:1,k:-1}[e.key];if(d){const n=shown[shown.indexOf(current)+d];if(n)show(n)}};
+apply();
+</script></body></html>
