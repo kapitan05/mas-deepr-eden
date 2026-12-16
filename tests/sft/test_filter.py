@@ -283,6 +283,16 @@ def test_sources_must_have_been_shown() -> None:
     assert reasons("browser", cited, escaped) == []
 
 
+def test_call_without_reason_rejected() -> None:
+    def reasons(text: str | None) -> list[str]:
+        call = _call().model_copy(update={"content": text})
+        record = _rec("q", "browser", "finding", middle=[call, _tool("[1]")])
+        return record_reject_reasons(record, require_call_reasons=True)
+
+    assert reasons("I need X, so I search it.") == []
+    assert reasons(None) == reasons(" ") == ["call_without_reason"]
+
+
 def test_short_judge_prompt_and_verdict() -> None:
     prompt = short_judge_prompt(
         question="Where?",

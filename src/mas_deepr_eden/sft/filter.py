@@ -153,6 +153,8 @@ class FilterConfig(BaseModel):
     allow_failed_last_call: bool = False
     # Findings must name a source they were shown; no URLs from nowhere.
     require_shown_sources: bool = False
+    # Reject a trace with a tool call that no written reason comes before.
+    require_call_reasons: bool = False
     reject_trajectory_on_browser_error: bool = True
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
@@ -321,6 +323,7 @@ def record_reject_reasons(
     max_removed_invalid_calls: int | None = None,
     allow_failed_last_call: bool = False,
     require_shown_sources: bool = False,
+    require_call_reasons: bool = False,
 ) -> list[str]:
     """Reasons to drop one record (empty list = keep)."""
     reasons: list[str] = []
@@ -368,6 +371,12 @@ def record_reject_reasons(
         reasons.append("missing_final_answer")
     if require_shown_sources:
         reasons.extend(citation_problems(record))
+    if (
+        require_call_reasons
+        and record.role == "browser"
+        and any(m.tool_calls and not (m.content or "").strip() for m in record.messages)
+    ):
+        reasons.append("call_without_reason")
     if record.role == "browser" and n_tool_calls(record) == 0:
         reasons.append("browser_no_tool_calls")
     if (
@@ -939,6 +948,7 @@ async def filter_records(
                 max_removed_invalid_calls=cfg.max_removed_invalid_calls,
                 allow_failed_last_call=cfg.allow_failed_last_call,
                 require_shown_sources=cfg.require_shown_sources,
+                require_call_reasons=cfg.require_call_reasons,
             )
             if reasons:
                 rec_rejects.update(reasons)
@@ -972,6 +982,7 @@ async def filter_records(
             max_removed_invalid_calls=cfg.max_removed_invalid_calls,
             allow_failed_last_call=cfg.allow_failed_last_call,
             require_shown_sources=cfg.require_shown_sources,
+            require_call_reasons=cfg.require_call_reasons,
         )
         if reasons:
             rec_rejects.update(f"rewrite:{r}" for r in reasons)

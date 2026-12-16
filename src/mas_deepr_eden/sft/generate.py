@@ -127,7 +127,8 @@ class GenerateConfig(BaseModel):
     # Per question over all Browsers, = mas-deepr default and GRPO (DR-Tulu: 10).
     max_tool_calls_total: int | None = Field(default=10, ge=1)
     fetch_max_chars: int = 5000
-    # The Browser's first turn must be a search (tool_choice="required").
+    # The Browser must search first, and write a reason before every tool call
+    # (recorder._with_reason asks again if it didn't).
     force_first_search: bool = True
     include_compressor: bool = False
 
@@ -863,6 +864,9 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
             "recorder: %d exchanges recorded, %d skipped",
             recorder.n_recorded,
             recorder.n_skipped,
+        )
+        logger.info(
+            "browser turns: %s", json.dumps(dict(recorder.browser_turns.most_common()))
         )
 
 

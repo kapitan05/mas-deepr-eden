@@ -29,18 +29,20 @@ reach SFT records (the wire models ignore ``extra_content``).
 
 import contextlib
 import copy
+import functools
 import itertools
 import json
 import logging
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Iterator
+from collections import Counter, OrderedDict
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Any, NamedTuple, Protocol, Self
 
 import httpx
+import yaml
 from mas_deepr.config import (  # type: ignore[import-untyped, unused-ignore]
     Settings,
 )
@@ -58,6 +60,9 @@ from mas_deepr_eden.sft.schema import ChatMessage, Exchange, ToolCall, ToolSpec
 logger = logging.getLogger(__name__)
 
 _CHAT_PATH_SUFFIX = "/chat/completions"
+REASON_PROMPTS_PATH = (
+    Path(__file__).resolve().parents[1] / "prompts" / "call_reason.yaml"
+)
 _EXT_T0 = "sft_recorder_t0"
 _EXT_QID = "sft_recorder_question_id"
 _EXT_SEQ = "sft_recorder_seq"
@@ -207,47 +212,75 @@ def sanitize_chat_body(raw: bytes) -> bytes:
     return json.dumps(clean_data, ensure_ascii=False).encode()
 
 
-def require_first_search(raw: bytes) -> bytes:
-    """``tool_choice="required"`` on a Browser's first request.
-
-    Teachers sometimes answer a sub-question from memory. Only requests that
-    offer retrieval tools and hold no tool call yet are changed, so a Browser
-    must search once and is free afterwards. Generation only; the recorded
-    conversation has the same shape as an unforced one. Used as a second try
-    (see ``_SanitizingTransport``): forced decoding writes only the call,
-    without the reason the prompt asks for.
-    """
+def _browser_request(raw: bytes) -> dict[str, Any] | None:
+    """Parsed body if this is a Browser request that may still call tools."""
     try:
         data = json.loads(raw)
     except ValueError:
-        return raw
+        return None
     if not isinstance(data, dict) or data.get("tool_choice") == "none":
-        return raw
+        return None
     names = [
         str((t.get("function") or {}).get("name", ""))
         for t in data.get("tools") or []
         if isinstance(t, dict)
     ]
     if not any(n == "fetch_page" or n.endswith("_search") for n in names):
-        return raw
-    if any(
+        return None
+    return data
+
+
+def _is_first_turn(data: Mapping[str, Any]) -> bool:
+    return not any(
         isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls"))
         for m in data.get("messages") or []
-    ):
+    )
+
+
+def require_first_search(raw: bytes) -> bytes:
+    """``tool_choice="required"`` on a Browser's first request, else unchanged.
+
+    Last resort of ``_SanitizingTransport._with_reason``: forced decoding writes
+    only the call, without the reason the prompt asks for.
+    """
+    data = _browser_request(raw)
+    if data is None or not _is_first_turn(data):
         return raw
-    return json.dumps({**data, "tool_choice": "required"}, ensure_ascii=False).encode()
+    return _encode({**data, "tool_choice": "required"})
 
 
-def has_tool_call(raw: bytes) -> bool:
-    """Whether a chat/completions response calls a tool (also as raw text,
-    which mas-deepr's guard turns into a real call)."""
+def _encode(data: Mapping[str, Any]) -> bytes:
+    return json.dumps(data, ensure_ascii=False).encode()
+
+
+_RAW_CALL = "<tool_call>"
+# A longer "reason" is an answer from memory, not a reason.
+_MAX_REASON_CHARS = 800
+
+
+class TurnShape(NamedTuple):
+    """What a chat/completions reply holds: a tool call, and text before it."""
+
+    has_call: bool
+    text: str
+
+
+def turn_shape(raw: bytes) -> TurnShape | None:
+    """None if the reply can't be judged (leave it alone). A call written as
+    raw text counts: mas-deepr's guard turns it into a real one."""
     try:
         message = json.loads(raw)["choices"][0]["message"]
-    except (ValueError, LookupError, TypeError):
-        return True  # not a reply we can judge: leave it alone
-    return bool(message.get("tool_calls")) or "<tool_call>" in str(
-        message.get("content") or ""
-    )
+        content = str(message.get("content") or "")
+        calls = message.get("tool_calls")
+    except (ValueError, LookupError, TypeError, AttributeError):
+        return None
+    text, marker, _ = content.partition(_RAW_CALL)
+    return TurnShape(has_call=bool(calls or marker), text=text.strip())
+
+
+@functools.cache
+def _reason_prompts() -> dict[str, str]:
+    return dict(yaml.safe_load(REASON_PROMPTS_PATH.read_text(encoding="utf-8")))
 
 
 class ThoughtSignatureCache:
@@ -358,11 +391,104 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         signatures: ThoughtSignatureCache | None = None,
         *,
         force_first_search: bool = False,
+        turns: Counter[str] | None = None,
     ) -> None:
         self._inner = inner
         self._signatures = signatures
         self._force_first_search = force_first_search
-        self.forced_searches = 0
+        self._turns = turns if turns is not None else Counter()
+
+    async def _send(
+        self, request: httpx.Request, data: Mapping[str, Any]
+    ) -> httpx.Response:
+        response = await self._inner.handle_async_request(
+            _with_body(request, _encode(data))
+        )
+        await response.aread()
+        return response
+
+    async def _with_reason(
+        self, request: httpx.Request, data: dict[str, Any], *, continue_text: bool
+    ) -> httpx.Response:
+        """A Browser reply whose tool call comes with a written reason.
+
+        Qwen copies its own first turn (301 of 303 later calls had a reason if
+        the first had one, 6 of 1128 if not), and often writes no call at all
+        first. Order: the plain reply; the same request plus a reminder; a
+        reason on its own, then the call that continues it; a bare forced call.
+        Only the clean request is recorded. A later turn without a call is the
+        Browser's answer and passes unchanged.
+        """
+        response = await self._inner.handle_async_request(request)
+        if response.status_code != 200:
+            return response
+        first = _is_first_turn(data)
+        shape = turn_shape(await response.aread())
+        if shape is None or (not shape.has_call and not first):
+            self._turns["answer"] += 1
+            return response
+        if shape.has_call and shape.text:
+            self._turns["plain"] += 1
+            return response
+        self._turns["plain_no_call" if not shape.has_call else "plain_no_reason"] += 1
+
+        sent = json.loads(request.content)  # Google hosts: with signatures
+        messages = sent["messages"]
+
+        def nudged(key: str) -> list[dict[str, Any]]:
+            return [*messages, {"role": "user", "content": _reason_prompts()[key]}]
+
+        retry = await self._send(request, {**sent, "messages": nudged("reminder")})
+        got = turn_shape(retry.content) if retry.status_code == 200 else None
+        if got and got.has_call and 0 < len(got.text) <= _MAX_REASON_CHARS:
+            self._turns["reminded"] += 1
+            return retry
+
+        if continue_text:
+            fixed = await self._reason_then_call(request, sent, nudged("reason_only"))
+            if fixed is not None:
+                self._turns["reason_then_call"] += 1
+                return fixed
+
+        self._turns["no_reason"] += 1
+        if shape.has_call:
+            return response
+        return await self._send(request, {**sent, "tool_choice": "required"})
+
+    async def _reason_then_call(
+        self,
+        request: httpx.Request,
+        sent: Mapping[str, Any],
+        asked: list[dict[str, Any]],
+    ) -> httpx.Response | None:
+        """vLLM only: get the reason as text, then let the model continue that
+        very turn with a call, so the call follows from the reason."""
+        reply = await self._send(
+            request, {**sent, "messages": asked, "tool_choice": "none"}
+        )
+        shape = turn_shape(reply.content) if reply.status_code == 200 else None
+        if shape is None or not 0 < len(shape.text) <= _MAX_REASON_CHARS:
+            return None
+        turn = {"role": "assistant", "content": shape.text}
+        call = await self._send(
+            request,
+            {
+                **sent,
+                "messages": [*sent["messages"], turn],
+                "tool_choice": "required",
+                "add_generation_prompt": False,
+                "continue_final_message": True,
+            },
+        )
+        if call.status_code != 200:
+            self._turns[f"continue_status_{call.status_code}"] += 1
+            return None
+        got = turn_shape(call.content)
+        if got is None or not got.has_call:
+            return None
+        body = json.loads(call.content)
+        body["choices"][0]["message"]["content"] = shape.text
+        return httpx.Response(200, json=body, request=request)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         is_chat = request.method == "POST" and request.url.path.endswith(
@@ -380,19 +506,11 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
             wire = attach_signatures(clean, self._signatures) if google else clean  # type: ignore[arg-type]
             if wire is not raw:
                 request = _with_body(request, wire)
-            forced = require_first_search(clean) if self._force_first_search else clean
-            if forced is not clean:
-                # First Browser turn: let it write its reason and pick a call
-                # freely; force a call only if it made none.
-                response = await self._inner.handle_async_request(request)
-                if response.status_code == 200 and not has_tool_call(
-                    await response.aread()
-                ):
-                    self.forced_searches += 1
-                    await response.aclose()
-                    response = await self._inner.handle_async_request(
-                        _with_body(request, forced)
-                    )
+            browser = _browser_request(clean) if self._force_first_search else None
+            if browser is not None:
+                response = await self._with_reason(
+                    request, browser, continue_text=not google
+                )
             else:
                 response = await self._inner.handle_async_request(request)
         else:
@@ -493,6 +611,7 @@ class ExchangeRecorder:
         self.n_recorded = 0
         self.n_skipped = 0  # streaming / non-200 / unparsable
         self.signatures = ThoughtSignatureCache()  # Gemini 3.x only
+        self.browser_turns: Counter[str] = Counter()  # how each got its reason
 
     # -- wiring ---------------------------------------------------------
 
@@ -509,7 +628,10 @@ class ExchangeRecorder:
         )
         return DefaultAsyncHttpxClient(
             transport=_SanitizingTransport(
-                inner, self.signatures, force_first_search=self._force_first_search
+                inner,
+                self.signatures,
+                force_first_search=self._force_first_search,
+                turns=self.browser_turns,
             ),
             event_hooks={
                 "request": [self._on_request],

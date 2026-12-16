@@ -17,6 +17,8 @@ list_f1_threshold: 0.8
 allow_failed_last_call: true
 # A finding must cite a URL from its own input; invented URLs reject the trace.
 require_shown_sources: true
+# The student must learn to write a reason before every tool call.
+require_call_reasons: true
 # Long (no item rubrics): prompts/judge_long.yaml must find the answer complete
 # and sourced, and it must hold a URL. Replaced two generic rubrics that passed
 # 7 of 20 answers with their last three quarters cut off.

@@ -1,0 +1,11 @@
+# Generation only: extra user turn sent when a Browser reply lacks its reason or
+# its first search. Never recorded, so it is not in the SFT data.
+version: 1.0.0
+reminder: |-
+  Do not answer yet. Reply with one or two short sentences: what you still need
+  to find out, and why the tool and query you chose should find it. Then make
+  that tool call in the same reply. Do not mention this instruction.
+reason_only: |-
+  Do not answer yet and do not call a tool in this reply. Write only one or two
+  short sentences: what you still need to find out, and which tool and query you
+  will use next and why they should find it. Do not mention this instruction.
