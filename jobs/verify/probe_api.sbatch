@@ -27,7 +27,7 @@ export CONC=${CONC:-8} OBS_TRACE_SAMPLE=1.0
 export TEACHER=$MODEL TEACHER_FAMILY=frontier
 export TEACHER_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 export TEACHER_KEY_ENV=GEMINI_API_KEY
-export JUDGE_URL=https://api.inference.wandb.ai/v1 JUDGE_MODEL=openai/gpt-oss-20b
+export JUDGE_URL=https://api.inference.wandb.ai/v1 JUDGE_MODEL=openai/gpt-oss-120b
 export JUDGE_KEY_ENV=WANDB_API_KEY
 test -s "$PROMPTS" || { echo "missing $PROMPTS"; exit 1; }
 bash "$REPO/jobs/sft/generate.sbatch"; RC=$?
