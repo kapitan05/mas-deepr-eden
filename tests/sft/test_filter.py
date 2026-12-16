@@ -16,12 +16,14 @@ from mas_deepr_eden.sft.filter import (
     final_answer_text,
     group_trajectories,
     needs_judge,
+    parse_short_verdict,
     read_records,
     record_reject_reasons,
     run_filter,
     score_list,
     score_short_form,
     select_best,
+    short_judge_prompt,
     split_list_answer,
     trajectory_reject_reason,
 )
@@ -228,6 +230,39 @@ def test_mcp_failure_rejected() -> None:
     failed = _tool("[mcp_call_failed: timeout]")
     record = _rec("q", "browser", "finding", middle=[_call(), failed])
     assert record_reject_reasons(record) == ["mcp_call_failed"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "[mcp_call_failed: 429]",
+        "[fetch_failed: blocked by bot check]\n\nYou have no tool calls left.",
+    ],
+)
+def test_failed_last_call_tolerated_only_with_evidence(failure: str) -> None:
+    def reasons(*results: str, allow: bool = True) -> list[str]:
+        middle = [m for r in results for m in (_call(), _tool(r))]
+        record = _rec("q", "browser", "finding", middle=middle)
+        return record_reject_reasons(record, allow_failed_last_call=allow)
+
+    hit = '[{"title": "t"}]'
+    assert reasons(hit, failure) == []
+    assert reasons(hit, failure, allow=False)  # off by default
+    assert reasons(failure)  # nothing found before
+    assert reasons("[]\n\nnote", failure)  # only an empty search before
+    assert reasons(hit, failure, failure)  # two failures
+
+
+def test_short_judge_prompt_and_verdict() -> None:
+    prompt = short_judge_prompt(
+        question="Where?",
+        gold="St Albans",
+        response="Long text {x}\nFINAL ANSWER: Rome",
+    )
+    assert "Predicted answer: Rome\n" in prompt and "Long text" not in prompt
+    assert parse_short_verdict("correct: no, wait\n**Correct:** yes") is True
+    assert parse_short_verdict("correct: no") is False
+    assert parse_short_verdict("maybe") is None
 
 
 def test_raw_tool_call_text_rejected() -> None:

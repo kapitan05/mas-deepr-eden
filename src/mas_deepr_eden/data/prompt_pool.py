@@ -59,6 +59,7 @@ from mas_deepr_eden.data.drtulu_sft import (
     DRTULU_SOURCE,
     Row,
     classify_kind,
+    clean_gold,
     drtulu_question_id,
     extract_question,
     load_drtulu_rows,
@@ -195,6 +196,8 @@ def drtulu_items(rows: Iterable[Row]) -> list[PromptItem]:
             "num_tool_calls": row.get("num_tool_calls"),
         }
         answer = parse_trace(row).boxed_answer if kind == "short_form" else None
+        if answer is not None:
+            answer = clean_gold(answer) or None
         if answer is not None:
             metadata["answer_origin"] = "drtulu_trace_boxed"
         items.append(

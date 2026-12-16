@@ -11,6 +11,9 @@ short_f1_threshold: 0.9
 short_judge_fallback: true
 # List questions (BioASQ): F1 over items (any synonym counts) >= 0.8, else judge.
 list_f1_threshold: 0.8
+# Keep a trace whose only failure is the last tool call (no call was left to
+# recover with), if earlier calls returned evidence.
+allow_failed_last_call: true
 # Long (no item rubrics): both must-haves met (binary verdicts -> 1.0),
 # a refusal subtracts. Replaces the weighted score >= 0.5.
 long_score_threshold: 0.999

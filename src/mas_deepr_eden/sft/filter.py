@@ -34,6 +34,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -60,6 +61,7 @@ DIRECT_PREFIX = "DIRECT:"  # only in runs older than mas-deepr manager v0.3.0
 FINAL_ANSWER_MARKER = "FINAL ANSWER:"
 MCP_FAILURE_MARKER = "[mcp_call_failed"
 FETCH_FAILURE_MARKER = "[fetch_failed:"
+EMPTY_RESULT = "[]"  # a search without hits
 RAW_TOOL_CALL_MARKER = "<tool_call>"
 # MAF's answers to a bad call: unknown tool name / unparsable arguments.
 TOOL_ERROR_MARKERS = ("Error: Requested function", "Error: Argument parsing failed")
@@ -74,6 +76,8 @@ _TAINTING_RECORD_REASONS = frozenset(
         "removed_invalid_calls",
     }
 )
+SHORT_JUDGE_PATH = Path(__file__).resolve().parents[1] / "prompts" / "judge_short.yaml"
+_VERDICT_RE = re.compile(r"correct:\W*(yes|no)\b")
 _ITEM_PREFIX = re.compile(r"^\s*(?:[-*•]|\d+[.)]|and\b)\s*", re.IGNORECASE)
 _NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
 
@@ -135,6 +139,8 @@ class FilterConfig(BaseModel):
     max_tokens: int = 24000  # applied only where n_tokens is set
     require_numbered_plan: bool = True
     fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered"
+    # Tolerate a failed LAST tool turn when an earlier one returned evidence.
+    allow_failed_last_call: bool = False
     reject_trajectory_on_browser_error: bool = True
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
@@ -278,6 +284,22 @@ def _has_fetch_failure(record: SFTRecord) -> tuple[bool, bool]:
     return True, not recovered
 
 
+def _only_last_call_failed(record: SFTRecord) -> bool:
+    """The last tool turn is the only failed one, and an earlier one returned
+    non-empty evidence: the Browser had no call left to recover with, but did
+    answer from real results."""
+    contents = [(m.content or "").strip() for m in record.messages if m.role == "tool"]
+    failed = [
+        MCP_FAILURE_MARKER in c
+        or FETCH_FAILURE_MARKER in c
+        or c.startswith(TOOL_ERROR_MARKERS)
+        for c in contents
+    ]
+    if not failed or not failed[-1] or any(failed[:-1]):
+        return False
+    return any(c and not c.startswith(EMPTY_RESULT) for c in contents[:-1])
+
+
 def record_reject_reasons(
     record: SFTRecord,
     *,
@@ -285,19 +307,23 @@ def record_reject_reasons(
     require_final_answer: bool = True,
     fetch_failed_policy: FetchFailedPolicy = "reject_unrecovered",
     max_removed_invalid_calls: int | None = None,
+    allow_failed_last_call: bool = False,
 ) -> list[str]:
     """Reasons to drop one record (empty list = keep)."""
     reasons: list[str] = []
+    tolerated = allow_failed_last_call and _only_last_call_failed(record)
     if not final_text(record):
         reasons.append("empty_final_assistant")
-    if any(
+    if not tolerated and any(
         m.role == "tool" and MCP_FAILURE_MARKER in (m.content or "")
         for m in record.messages
     ):
         reasons.append("mcp_call_failed")
     saw_fetch_failed, unrecovered_fetch = _has_fetch_failure(record)
     if (fetch_failed_policy == "reject_all" and saw_fetch_failed) or (
-        fetch_failed_policy == "reject_unrecovered" and unrecovered_fetch
+        fetch_failed_policy == "reject_unrecovered"
+        and unrecovered_fetch
+        and not tolerated
     ):
         reasons.append("fetch_failed")
     if any(
@@ -502,6 +528,27 @@ class Judge(Protocol):
     ) -> bool: ...
 
 
+@cache
+def short_judge_template() -> str:
+    """The ``judge_short.yaml`` prompt template."""
+    return str(yaml.safe_load(SHORT_JUDGE_PATH.read_text(encoding="utf-8"))["template"])
+
+
+def short_judge_prompt(*, question: str, gold: str, response: str) -> str:
+    """Judge prompt on the ``FINAL ANSWER`` part only, not the explanation."""
+    _, marker, tail = response.rpartition(FINAL_ANSWER_MARKER)
+    prediction = (tail if marker else response).strip()
+    return short_judge_template().format(
+        question=question, gold=gold, prediction=prediction
+    )
+
+
+def parse_short_verdict(text: str) -> bool | None:
+    """Last ``correct: yes|no`` of a judge reply, ``None`` if there is none."""
+    matches = _VERDICT_RE.findall(text.lower())
+    return matches[-1] == "yes" if matches else None
+
+
 class MasDeeprJudge:
     """``Judge`` over mas-deepr's ``JudgeClient`` on a self-hosted endpoint."""
 
@@ -578,14 +625,16 @@ class MasDeeprJudge:
     async def grade_short(
         self, *, question: str, gold: str, response: str, question_id: str
     ) -> bool:
+        prompt = short_judge_prompt(question=question, gold=gold, response=response)
         async for attempt in self._retrying():
             with attempt:
-                return await self._client.grade_browsecomp(
-                    question=question,
-                    correct_answer=gold,
-                    response=response,
-                    question_id=question_id,
+                # _run: JudgeClient's logged call (tokens, latency, cost).
+                verdict = parse_short_verdict(
+                    await self._client._run(prompt, question_id=question_id)
                 )
+                if verdict is None:
+                    raise ValueError("unparseable short-answer verdict")
+                return verdict
         raise RuntimeError("unreachable")  # pragma: no cover
 
 
@@ -808,6 +857,7 @@ async def filter_records(
                 require_final_answer=require_final_answer,
                 fetch_failed_policy=cfg.fetch_failed_policy,
                 max_removed_invalid_calls=cfg.max_removed_invalid_calls,
+                allow_failed_last_call=cfg.allow_failed_last_call,
             )
             if reasons:
                 rec_rejects.update(reasons)
@@ -839,6 +889,7 @@ async def filter_records(
             max_tokens=cfg.max_tokens,
             fetch_failed_policy=cfg.fetch_failed_policy,
             max_removed_invalid_calls=cfg.max_removed_invalid_calls,
+            allow_failed_last_call=cfg.allow_failed_last_call,
         )
         if reasons:
             rec_rejects.update(f"rewrite:{r}" for r in reasons)
