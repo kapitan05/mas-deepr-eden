@@ -1,5 +1,5 @@
 name: judge_short
-version: "1.0.0"
+version: "1.1.0"
 # Short-answer check for the SFT filter, used when token-F1 is low. DR-Tulu's
 # rule: the answer must be semantically identical to the gold one. Replaces
 # the BrowseComp template, whose "any inconsistency, ambiguity -> no" rejected
@@ -15,7 +15,7 @@ template: |
   1. State the specific thing the reference names (person, place, date, number, claim) and the specific thing the prediction names.
   2. Compare them.
 
-  Answer yes only if they are the same thing. These differences are fine: spelling, abbreviation, singular or plural, word order, number or date format, and extra correct detail such as a region added to a city.
+  Answer yes only if they are the same thing. These differences are fine: spelling, abbreviation, singular or plural, word order, number or date format, and extra correct detail such as a region added to a city. If the reference gives two names for one thing (a second name in parentheses, or "X or Y"), either name is enough.
 
   Answer no if any of these holds:
   - The prediction names a different thing, even a closely related one or one on the same topic.

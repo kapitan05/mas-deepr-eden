@@ -6,6 +6,11 @@ mkdir -p "$LOCAL" "$REPO/logs" "$REPO/runs"
 # Node-local (many small files), shared by jobs on the node: a fresh cache per
 # job meant 1.7 GB again each time, 1.5+ h on a slow network day (2065898).
 export UV_CACHE_DIR=${UV_CACHE_DIR:-/tmp/$USER-uv-cache}
+if [ ! -d "$UV_CACHE_DIR" ]; then  # first job here: start from the fullest old cache
+  OLD_CACHE=$(du -s /tmp/"$USER"-*/uv-cache 2>/dev/null | sort -n | tail -1 | cut -f2)
+  [ -n "$OLD_CACHE" ] && echo "uv cache seeded from $OLD_CACHE" \
+    && cp -al "$OLD_CACHE" "$UV_CACHE_DIR.$$" && mv -T "$UV_CACHE_DIR.$$" "$UV_CACHE_DIR"
+fi
 export HF_HOME=$HOME/hf                  # weights persist on Lustre
 export WANDB_DIR=$REPO/runs/wandb; mkdir -p "$WANDB_DIR"   # W&B local files (gitignored runs/)
 export PLAYWRIGHT_BROWSERS_PATH=$HOME/pw-browsers   # crawl4ai Chromium (fetch_page)

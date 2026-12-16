@@ -3,11 +3,13 @@
 import json
 from collections.abc import Sequence
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mas_deepr_eden.sft.filter import (
     FilterConfig,
+    MasDeeprJudge,
     Scored,
     Trajectory,
     balance_roles,
@@ -15,7 +17,9 @@ from mas_deepr_eden.sft.filter import (
     filter_records,
     final_answer_text,
     group_trajectories,
+    long_judge_prompt,
     needs_judge,
+    parse_long_verdict,
     parse_short_verdict,
     read_records,
     record_reject_reasons,
@@ -163,6 +167,11 @@ class FakeJudge:
         self, *, question: str, gold: str, response: str, question_id: str
     ) -> bool:
         self.short_calls += 1
+        return self.correct
+
+    async def grade_long(
+        self, *, question: str, response: str, question_id: str
+    ) -> bool:
         return self.correct
 
 
@@ -745,3 +754,61 @@ async def test_removed_invalid_calls_and_rejected_synthesizer(tmp_path: Path) ->
     )
     assert res_synth.records == []
     assert res_synth.stats.trajectory_rejects == {"tainted_trajectory": 1}
+
+
+def test_long_verdict_needs_all_three_lines() -> None:
+    good = "1. ...\ncomplete: yes\n**sourced:** yes\nrefusal: no"
+    assert parse_long_verdict(good) is True
+    assert parse_long_verdict(good.replace("complete: yes", "complete: no")) is False
+    assert parse_long_verdict("complete: no\n" + good) is True  # last one counts
+    assert parse_long_verdict("complete: yes\nsourced: yes") is None
+    text = long_judge_prompt(question="Q {x}?", response="A {y}")
+    assert "Q {x}?" in text and "A {y}" in text
+
+
+async def test_judge_long_policy_needs_a_url(tmp_path: Path) -> None:
+    records = _trajectory("l1", "See https://a.org/x") + _trajectory("l2", "No link")
+    items = {"l1": _item("l1", None), "l2": _item("l2", None)}
+    cfg = _cfg(tmp_path, ungraded_policy="judge_long", long_score_threshold=0.999)
+    result = await filter_records(
+        records, items, cfg=cfg, judge=FakeJudge({}, correct=True)
+    )
+    assert {r.question_id for r in result.records} == {"l1"}
+    assert result.stats.trajectory_rejects == {"uncited_answer": 1}
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected", "calls"),
+    [("yy", True, 2), ("nyn", False, 3), ("?yny", True, 4)],
+)
+async def test_judge_takes_the_majority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replies: str,
+    expected: bool,
+    calls: int,
+) -> None:
+    monkeypatch.setenv("JUDGE_KEY", "k")
+    judge = MasDeeprJudge(
+        _cfg(
+            tmp_path,
+            judge_votes=3,
+            judge_model="m",
+            judge_base_url="http://j/v1",
+            judge_self_hosted=False,
+            judge_api_key_env="JUDGE_KEY",
+        )
+    )
+    queue = list(replies)
+    words = {"y": "correct: yes", "n": "correct: no", "?": "no verdict"}
+
+    async def run(prompt: str, *, question_id: str) -> str:
+        return words[queue.pop(0)]
+
+    monkeypatch.setattr(judge._client, "_run", run)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    verdict = await judge.grade_short(
+        question="q", gold="g", response="r", question_id="q1"
+    )
+    assert verdict is expected
+    assert len(replies) - len(queue) == calls
