@@ -102,11 +102,26 @@ TEACHER_URLS=$(IFS=,; echo "${URLS[*]}")
 # -- MCP tool server (wiki_paper scope needs no SearXNG; fetch_page needs
 #    crawl4ai's Chromium: crawl4ai-setup. UNVERIFIED on Eden nodes).
 MCP_PORT=$(free_port)
-(cd "$HOME/mas-deepr" && uv run --project "$REPO" python scripts/run_mcp_server.py \
-   --transport http --host 127.0.0.1 --port "$MCP_PORT") \
-   > "$REPO/logs/mcp-$SLURM_JOB_ID.log" 2>&1 &
+# SIGUSR2 -> all thread stacks into the MCP log (see the stall watchdog below).
+MCP_LOG=$REPO/logs/mcp-$SLURM_JOB_ID.log
+(cd "$HOME/mas-deepr" && exec uv run --project "$REPO" python -c "import faulthandler, \
+runpy, signal, sys; faulthandler.register(signal.SIGUSR2, all_threads=True); \
+sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')" \
+   scripts/run_mcp_server.py --transport http --host 127.0.0.1 --port "$MCP_PORT") \
+   > "$MCP_LOG" 2>&1 &
 PIDS+=($!)
-sleep 20; kill -0 "${PIDS[-1]}" || { echo "MCP server died"; tail -30 "$REPO/logs/mcp-$SLURM_JOB_ID.log"; exit 1; }
+sleep 20; kill -0 "${PIDS[-1]}" || { echo "MCP server died"; tail -30 "$MCP_LOG"; exit 1; }
+# Stall watchdog: pilot 2 had the tool server silent for 16.6 min (all tools,
+# cause unknown). If the log is silent 3 min, dump stacks once per stall.
+( dumped=0; while sleep 60; do
+    age=$(( $(date +%s) - $(stat -c %Y "$MCP_LOG") ))
+    if [ "$age" -gt 180 ] && [ "$dumped" = 0 ]; then
+      echo "MCP log silent ${age}s at $(date +%T): dumping stacks" | tee -a "$REPO/logs/mcp-stall-$SLURM_JOB_ID.log"
+      pkill -USR2 -u "$USER" -f "run_mcp_server.py --transport http --host 127.0.0.1 --port $MCP_PORT"
+      top -b -n1 -u "$USER" | head -25 >> "$REPO/logs/mcp-stall-$SLURM_JOB_ID.log"; dumped=1
+    elif [ "$age" -le 180 ]; then dumped=0; fi
+  done ) &
+PIDS+=($!)
 
 # -- observability: live W&B charts + Weave traces of a sample of questions
 # (needs WANDB_API_KEY in .env; local JSONL telemetry is always complete)
