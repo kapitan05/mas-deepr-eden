@@ -780,6 +780,12 @@ def test_long_verdict_needs_all_three_lines() -> None:
     assert parse_long_verdict(good.replace("complete: yes", "complete: no")) is False
     assert parse_long_verdict("complete: no\n" + good) is True  # last one counts
     assert parse_long_verdict("complete: yes\nsourced: yes") is None
+    partial = "complete: no\nsourced: no\nrefusal: no\ncut_off: no"
+    assert parse_long_verdict(partial) is False
+    assert parse_long_verdict(partial, "lenient") is True
+    cut = partial.replace("cut_off: no", "cut_off: yes")
+    assert parse_long_verdict(cut, "lenient") is False
+    assert parse_long_verdict(good, "lenient") is None  # no cut_off line
     text = long_judge_prompt(question="Q {x}?", response="A {y}")
     assert "Q {x}?" in text and "A {y}" in text
 

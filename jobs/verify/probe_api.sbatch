@@ -23,7 +23,7 @@ export EXCHANGES=$OUT/exchanges.jsonl
 export CFG=$REPO/jobs/verify/probe.yaml
 export SFT_OUT=$REPO/runs/verify/probe-sft-$NAME
 export RUN_NAME=probe-$NAME
-export CONC=${CONC:-8} OBS_TRACE_SAMPLE=1.0
+export CONC=${CONC:-8} OBS_TRACE_SAMPLE=1.0 FILTER=${FILTER:-1}
 export TEACHER=$MODEL TEACHER_FAMILY=frontier
 export TEACHER_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 export TEACHER_KEY_ENV=GEMINI_API_KEY

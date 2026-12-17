@@ -73,6 +73,7 @@ RAW_TOOL_CALL_MARKER = "<tool_call>"
 # MAF's answers to a bad call: unknown tool name / unparsable arguments.
 TOOL_ERROR_MARKERS = ("Error: Requested function", "Error: Argument parsing failed")
 FetchFailedPolicy = Literal["reject_unrecovered", "reject_all", "allow"]
+LongPass = Literal["strict", "lenient"]
 _TAINTING_RECORD_REASONS = frozenset(
     {
         "mcp_call_failed",
@@ -142,6 +143,7 @@ class FilterConfig(BaseModel):
     short_f1_threshold: float = 0.6
     list_f1_threshold: float = 0.8  # item-level F1, list questions only
     long_score_threshold: float = 0.5
+    long_pass: LongPass = "strict"  # judge_long rule, see _LONG_PASS
     short_judge_fallback: bool = False  # judge-correct verdict when F1 is low
     # A question with neither a gold answer nor rubrics:
     # "judge_long": checklist prompt (complete, sourced, no refusal) + >= 1 URL.
@@ -612,17 +614,24 @@ def long_judge_prompt(*, question: str, response: str) -> str:
     return long_judge_template().format(question=question, response=response)
 
 
-_LONG_PASS = {"complete": "yes", "sourced": "yes", "refusal": "no"}
+# strict: complete, sourced, no refusal. lenient: usable as an example -- not
+# cut off, not a refusal (an answer that covers part of the question and says
+# what the evidence lacks is kept; the URL rule still applies).
+_LONG_PASS: dict[str, dict[str, str]] = {
+    "strict": {"complete": "yes", "sourced": "yes", "refusal": "no"},
+    "lenient": {"cut_off": "no", "refusal": "no"},
+}
 
 
-def parse_long_verdict(text: str) -> bool | None:
+def parse_long_verdict(text: str, mode: LongPass = "strict") -> bool | None:
     """Last value of each verdict line; ``None`` if one is missing."""
+    wanted = _LONG_PASS[mode]
     verdicts = {
-        key: re.findall(rf"{key}:\W*(yes|no)\b", text.lower()) for key in _LONG_PASS
+        key: re.findall(rf"{key}:\W*(yes|no)\b", text.lower()) for key in wanted
     }
     if not all(verdicts.values()):
         return None
-    return all(verdicts[key][-1] == wanted for key, wanted in _LONG_PASS.items())
+    return all(verdicts[key][-1] == value for key, value in wanted.items())
 
 
 @cache
@@ -740,6 +749,7 @@ class MasDeeprJudge:
         # question_id -> judge replies, so a verdict can say why (trace viewer)
         self.notes: defaultdict[str, list[str]] = defaultdict(list)
         self._votes = cfg.judge_votes
+        self._long_pass: LongPass = cfg.long_pass
 
     def _retrying(self) -> AsyncRetrying:
         return AsyncRetrying(
@@ -786,7 +796,10 @@ class MasDeeprJudge:
         self, *, question: str, response: str, question_id: str
     ) -> bool:
         prompt = long_judge_prompt(question=question, response=response)
-        return await self._majority(prompt, parse_long_verdict, question_id)
+        mode = self._long_pass
+        return await self._majority(
+            prompt, lambda text: parse_long_verdict(text, mode), question_id
+        )
 
     async def grade_grounded(
         self, *, question: str, answer: str, evidence: str, question_id: str

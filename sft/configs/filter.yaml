@@ -29,6 +29,10 @@ require_grounded_answer: true
 # and sourced, and it must hold a URL. Replaced two generic rubrics that passed
 # 7 of 20 answers with their last three quarters cut off.
 ungraded_policy: judge_long
+# lenient: drop only cut-off answers and refusals (+ no URL); keep answers that
+# cover part of the question and say what the evidence lacks. strict: also
+# complete + sourced (pilot: kept 50% of long answers).
+long_pass: lenient
 long_score_threshold: 0.999
 judge_votes: 3
 # W&B Inference gpt-oss-120b list price (USD / 1M tokens), for telemetry cost.

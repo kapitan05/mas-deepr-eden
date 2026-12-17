@@ -4,7 +4,8 @@
 # server + generate.py + filter.py (judge = gpt-oss-120b, served on this job's
 # GPUs after the teacher stops; never the teacher). gpt-oss-120b as TEACHER is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
 # generate.py exits 3; submit again to continue (finished questions are skipped).
-#   sbatch jobs/sft/generate.sbatch                                # full pool
+#   sbatch jobs/sft/generate.sbatch                                # full pool, raw only
+#   FILTER=1 sbatch ... also judge + filter + filtered export
 #   sbatch --time=02:00:00 jobs/sft/generate.sbatch runs/data/pilot500.jsonl
 # Same OUT for both, so a good pilot counts towards the full run.
 #SBATCH -A 22-stud-2627-z
@@ -158,6 +159,12 @@ fi
 uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT"/records-*.jsonl \
   --out-dir "${SFT_RAW_OUT:-${SFT_OUT:-$REPO/runs/data/sft}-raw}" --dataset-name mas_deepr_sft_raw \
   --max-tokens 16384 --val-fraction 0.05 || echo "raw export failed"
+# FILTER=1: judge + filter + filtered export in this job. Default 0: raw only;
+# filter later from the raw records (hosted judge on CPU, or local judge).
+if [ "${FILTER:-0}" != 1 ]; then
+  summarize; echo "generation + raw export done -> ${SFT_RAW_OUT:-${SFT_OUT:-$REPO/runs/data/sft}-raw}"
+  exit 0
+fi
 # -- judge: hosted, or gpt-oss-120b on GPU 0 once the teacher is gone
 read -r JIN JOUT <<< "$JUDGE_PRICES"
 JUDGE_SET=(--set judge_model="$JUDGE_MODEL" --set judge_input_price_per_mtok="$JIN"
