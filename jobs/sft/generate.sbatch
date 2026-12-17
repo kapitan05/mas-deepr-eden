@@ -154,6 +154,10 @@ if [ $RC -eq 3 ]; then
 fi
 [ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
 
+# -- unfiltered dataset first (raw records stay untouched; filtering is extra)
+uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT"/records-*.jsonl \
+  --out-dir "${SFT_RAW_OUT:-$REPO/runs/data/sft-raw}" --dataset-name mas_deepr_sft_raw \
+  --max-tokens 16384 --val-fraction 0.05 || echo "raw export failed"
 # -- judge: hosted, or gpt-oss-120b on GPU 0 once the teacher is gone
 read -r JIN JOUT <<< "$JUDGE_PRICES"
 JUDGE_SET=(--set judge_model="$JUDGE_MODEL" --set judge_input_price_per_mtok="$JIN"
