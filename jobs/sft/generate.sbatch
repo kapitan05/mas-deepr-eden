@@ -1,8 +1,8 @@
 #!/bin/bash
 # Colocated teacher generation: the 2-GPU cap means teacher and training can't
 # overlap, so one job does: teacher (Qwen3-235B AWQ over both GPUs) + MCP tool
-# server + generate.py + filter.py (judge = gpt-oss-120b on W&B, not the
-# teacher). gpt-oss-120b is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
+# server + generate.py + filter.py (judge = gpt-oss-120b, served on this job's
+# GPUs after the teacher stops; never the teacher). gpt-oss-120b as TEACHER is ruled out: 26.6% invented tool calls. Resumable: on SIGUSR1/TERM
 # generate.py exits 3; submit again to continue (finished questions are skipped).
 #   sbatch jobs/sft/generate.sbatch                                # full pool
 #   sbatch --time=02:00:00 jobs/sft/generate.sbatch runs/data/pilot500.jsonl
@@ -28,9 +28,14 @@ TOOL_PARSER=${TOOL_PARSER:-hermes}          # openai (gpt-oss) | hermes (Qwen3)
 TP=${TP:-2}                                 # 1: one replica per GPU; 2: one TP=2 replica
 MAX_LEN=${MAX_LEN:-32768}
 VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
-# Judge for the filter: hosted, never the teacher. JUDGE_KEY_ENV = env var NAME.
-JUDGE_URL=${JUDGE_URL:-https://api.inference.wandb.ai/v1}
+# Judge for the filter, never the teacher. Default: gpt-oss-120b served here on
+# one GPU after generation ($0). Hosted instead: JUDGE_URL + JUDGE_KEY_ENV (env
+# var NAME) + prices in USD/1M tokens, e.g. Gemini:
+#   JUDGE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+#   JUDGE_MODEL=gemini-3.8-flash JUDGE_KEY_ENV=GEMINI_API_KEY JUDGE_PRICES="0.75 3.75"
+JUDGE_URL=${JUDGE_URL:-}
 JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
+JUDGE_PRICES=${JUDGE_PRICES:-0 0}
 # Weights too big for the 200G home quota go to node-local disk.
 [ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
 PROMPTS=${1:-${PROMPTS:-runs/data/prompts_v2.jsonl}}
@@ -44,7 +49,7 @@ MAS_DEEPR_REV=${MAS_DEEPR_REV:-${LOCKED_REV:-main}}
 mkdir -p "$OUT"
 test -s "$PROMPTS" || { echo "missing $PROMPTS (run jobs/sft/prep_data.sbatch)"; exit 1; }
 [ "$JUDGE_MODEL" != "$TEACHER" ] || { echo "judge = teacher ($TEACHER): set JUDGE_MODEL"; exit 1; }
-[ -n "${!JUDGE_KEY_ENV:-}" ] || { echo "judge key $JUDGE_KEY_ENV not set"; exit 1; }
+[ -z "$JUDGE_URL" ] || [ -n "${!JUDGE_KEY_ENV:-}" ] || { echo "judge key $JUDGE_KEY_ENV not set"; exit 1; }
 
 # -- project env (node-local venv) + mas-deepr checkout (for the MCP script)
 export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
@@ -65,7 +70,7 @@ attn() {  # attn 4b|gptoss -> "--attention-backend X" from the vllm-probe result
   local b=${ATTN_BACKEND:-$(cat "$REPO/runs/vllm_backend_$1" 2>/dev/null)}
   [ -n "$b" ] && [ "$b" != default ] && echo "--attention-backend $b"
 }
-PIDS=(); URLS=()
+PIDS=(); URLS=(); TEACHER_PIDS=()
 trap 'cleanup_pids "${PIDS[@]}"' EXIT
 # Hosted teacher (TEACHER_URL + TEACHER_KEY_ENV, e.g. Gemini): no vLLM, no GPU.
 TEACHER_SET=()
@@ -92,7 +97,7 @@ for g in "${GPU_SETS[@]}"; do
     --gpu-memory-utilization 0.92 --tensor-parallel-size "$TP" \
     --enable-auto-tool-choice --tool-call-parser "$TOOL_PARSER" $ATTN $VLLM_ARGS \
     > "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log" 2>&1 &
-  PIDS+=($!); URLS+=("http://localhost:$P/v1")
+  PIDS+=($!); TEACHER_PIDS+=($!); URLS+=("http://localhost:$P/v1")
   wait_http "http://localhost:$P/health" "${PIDS[-1]}" ${SERVE_TIMEOUT:-1500} \
     || { echo "teacher $g failed to start"; tail -40 "$REPO/logs/vllm-gen-$SLURM_JOB_ID-${g/,/}.log"; exit 1; }
 done
@@ -149,9 +154,26 @@ if [ $RC -eq 3 ]; then
 fi
 [ $RC -eq 0 ] || { echo "generate rc=$RC"; exit $RC; }
 
-# -- filter, then export
-JUDGE_SET=(--set judge_base_url="$JUDGE_URL" --set judge_model="$JUDGE_MODEL"
-           --set judge_self_hosted=false --set judge_api_key_env="$JUDGE_KEY_ENV")
+# -- judge: hosted, or gpt-oss-120b on GPU 0 once the teacher is gone
+read -r JIN JOUT <<< "$JUDGE_PRICES"
+JUDGE_SET=(--set judge_model="$JUDGE_MODEL" --set judge_input_price_per_mtok="$JIN"
+           --set judge_output_price_per_mtok="$JOUT")
+if [ -n "$JUDGE_URL" ]; then
+  JUDGE_SET+=(--set judge_base_url="$JUDGE_URL" --set judge_self_hosted=false
+              --set judge_api_key_env="$JUDGE_KEY_ENV")
+else
+  cleanup_pids "${TEACHER_PIDS[@]}"; sleep 20
+  P=$(free_port)
+  CUDA_VISIBLE_DEVICES=0 uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
+    vllm serve "$JUDGE_MODEL" --port "$P" --max-model-len 65536 \
+    --gpu-memory-utilization 0.92 $(attn gptoss) \
+    > "$REPO/logs/vllm-judge-$SLURM_JOB_ID.log" 2>&1 &
+  PIDS+=($!)
+  wait_http "http://localhost:$P/health" "${PIDS[-1]}" ${SERVE_TIMEOUT:-1500} \
+    || { echo "judge failed to start"; tail -40 "$REPO/logs/vllm-judge-$SLURM_JOB_ID.log"; exit 1; }
+  JUDGE_SET+=(--set judge_base_url="http://localhost:$P/v1" --set judge_self_hosted=true
+              --set judge_concurrency=32)
+fi
 uv run python -m mas_deepr_eden.sft.filter --config "$REPO/sft/configs/filter.yaml" \
   --set records="[$OUT]" --set prompts="$PROMPTS" --set out="$OUT/filtered.jsonl" \
   "${JUDGE_SET[@]}" || exit 1

@@ -21,7 +21,7 @@ requires = ["uv_build>=0.11.29,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.sources]
-mas-deepr = { git = "https://github.com/kapitan05/mas-deepr.git", rev = "7c4ad7e5940382b1fc60608027f64c31ab518a53" }  # main after PR #48
+mas-deepr = { git = "https://github.com/kapitan05/mas-deepr.git", rev = "5752f7067ef455ced140ae929ed66b1fbf2f4704" }  # branch sft-v2-manager (PR #50) = #48 + manager 0.4.0
 
 [dependency-groups]
 dev = [
