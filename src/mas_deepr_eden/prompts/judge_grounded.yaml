@@ -1,0 +1,22 @@
+name: judge_grounded
+version: "1.0.0"
+# SFT filter: is a short final answer backed by what the tools returned?
+# Asked only when the answer is not found in the evidence as text (code check).
+# Keeps "United States" from "an American film"; drops an answer the model
+# knew from memory ("Zhuo Lin" with no search result naming her).
+template: |
+  You check whether an answer is supported by evidence that a research system retrieved. Use only the evidence below, not your own knowledge: an answer that is true but not in the evidence is NOT supported.
+
+  Question: {question}
+  Answer: {answer}
+
+  Evidence (search results and pages the system read):
+  <evidence>
+  {evidence}
+  </evidence>
+
+  The answer is supported if the evidence states it, or it follows from the evidence by one obvious step: a different name or form for the same thing ("American" for "United States", "1940s" from "1944"), a comparison of dates or numbers the evidence gives, simple arithmetic on them, or yes/no settled by the evidence.
+
+  It is NOT supported if any part of it (a name, a date, a number, a place) appears nowhere in the evidence and does not follow from it, or if reaching it needs a fact the evidence does not give.
+
+  Quote the evidence that supports the answer, or say what is missing, in one or two sentences. Then write a last line "supported: yes" or "supported: no".

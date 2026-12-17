@@ -53,7 +53,13 @@ from tenacity import (
 )
 
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
-from mas_deepr_eden.sft.grounding import citation_problems, urls_in
+from mas_deepr_eden.sft.grounding import (
+    citation_problems,
+    find_in_evidence,
+    plain_text,
+    unsupported_numbers,
+    urls_in,
+)
 from mas_deepr_eden.sft.schema import PromptItem, Role, RubricItem, SFTRecord
 
 logger = logging.getLogger(__name__)
@@ -77,11 +83,14 @@ _TAINTING_RECORD_REASONS = frozenset(
         "removed_invalid_calls",
         "uncited_finding",
         "unseen_url",
+        "unsupported_number",
     }
 )
 _PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
 SHORT_JUDGE_PATH = _PROMPTS / "judge_short.yaml"
 LONG_JUDGE_PATH = _PROMPTS / "judge_long.yaml"
+GROUNDED_JUDGE_PATH = _PROMPTS / "judge_grounded.yaml"
+_SUPPORTED_RE = re.compile(r"supported:\W*(yes|no)\b")
 _VERDICT_RE = re.compile(r"correct:\W*(yes|no)\b")
 _ITEM_PREFIX = re.compile(r"^\s*(?:[-*•]|\d+[.)]|and\b)\s*", re.IGNORECASE)
 _NUMBERED_LINE = re.compile(r"^\s*\d+[.)]\s*\S", re.MULTILINE)
@@ -155,6 +164,11 @@ class FilterConfig(BaseModel):
     require_shown_sources: bool = False
     # Reject a trace with a tool call that no written reason comes before.
     require_call_reasons: bool = False
+    # Every number in a Browser finding must appear in its evidence.
+    require_grounded_numbers: bool = False
+    # A short final answer must be in the tool results (text match, else judge).
+    require_grounded_answer: bool = False
+    grounding_evidence_chars: int = Field(default=80_000, ge=1000)
     reject_trajectory_on_browser_error: bool = True
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
@@ -176,6 +190,9 @@ class FilterConfig(BaseModel):
     judge_concurrency: int = Field(default=8, ge=1)
     judge_timeout_s: float = 300.0
     judge_retry_attempts: int = Field(default=4, ge=1)
+    # USD per million tokens, for the cost in telemetry (0 = not tracked).
+    judge_input_price_per_mtok: float = Field(default=0.0, ge=0.0)
+    judge_output_price_per_mtok: float = Field(default=0.0, ge=0.0)
     run_id: str = Field(default_factory=lambda: time.strftime("filter-%Y%m%d-%H%M%S"))
 
     def stats_path(self) -> Path:
@@ -324,6 +341,7 @@ def record_reject_reasons(
     allow_failed_last_call: bool = False,
     require_shown_sources: bool = False,
     require_call_reasons: bool = False,
+    require_grounded_numbers: bool = False,
 ) -> list[str]:
     """Reasons to drop one record (empty list = keep)."""
     reasons: list[str] = []
@@ -377,6 +395,8 @@ def record_reject_reasons(
         and any(m.tool_calls and not (m.content or "").strip() for m in record.messages)
     ):
         reasons.append("call_without_reason")
+    if require_grounded_numbers and unsupported_numbers(record):
+        reasons.append("unsupported_number")
     if record.role == "browser" and n_tool_calls(record) == 0:
         reasons.append("browser_no_tool_calls")
     if (
@@ -435,6 +455,7 @@ class Scored:
     trajectory: Trajectory
     score: float
     method: str  # em_f1 | list_f1 | judge_short | rubrics | default_rubrics | ungraded
+    grounding: str | None = None  # exact | words | judge (short answers only)
 
 
 def select_best(scored: Sequence[Scored], *, threshold: float) -> Scored | None:
@@ -555,6 +576,10 @@ class Judge(Protocol):
         self, *, question: str, response: str, question_id: str
     ) -> bool: ...
 
+    async def grade_grounded(
+        self, *, question: str, answer: str, evidence: str, question_id: str
+    ) -> bool: ...
+
 
 @cache
 def short_judge_template() -> str:
@@ -600,6 +625,68 @@ def parse_long_verdict(text: str) -> bool | None:
     return all(verdicts[key][-1] == wanted for key, wanted in _LONG_PASS.items())
 
 
+@cache
+def grounded_judge_template() -> str:
+    """The ``judge_grounded.yaml`` prompt template."""
+    text = GROUNDED_JUDGE_PATH.read_text(encoding="utf-8")
+    return str(yaml.safe_load(text)["template"])
+
+
+def grounded_judge_prompt(*, question: str, answer: str, evidence: str) -> str:
+    return grounded_judge_template().format(
+        question=question, answer=answer, evidence=evidence
+    )
+
+
+def parse_grounded_verdict(text: str) -> bool | None:
+    matches = _SUPPORTED_RE.findall(text.lower())
+    return matches[-1] == "yes" if matches else None
+
+
+def tool_evidence(trajectory: Trajectory, *, max_chars: int) -> str:
+    """All Browser tool results of a trajectory, readable, capped at
+    ``max_chars`` (each result gets an equal share when over the cap)."""
+    results = [
+        plain_text(m.content or "")
+        for record in trajectory.by_role("browser")
+        for m in record.messages
+        if m.role == "tool" and (m.content or "").strip()
+    ]
+    if not results:
+        return ""
+    share = max_chars // len(results)
+    return "\n\n---\n\n".join(r[:share] for r in results)
+
+
+async def answer_grounding(
+    trajectory: Trajectory,
+    item: PromptItem,
+    *,
+    cfg: FilterConfig,
+    judge: Judge | None,
+) -> str | None:
+    """How a short answer is backed by the tool results: ``exact``/``words``
+    (found as text, list: every item), ``judge`` (judge says supported), or
+    ``None`` (not supported). Findings don't count: they may come from memory.
+    """
+    answer = extract_final_answer(final_answer_text(trajectory)).strip()
+    evidence = tool_evidence(trajectory, max_chars=cfg.grounding_evidence_chars)
+    haystack = f"{item.prompt}\n{evidence}"
+    parts = split_list_answer(answer) if list_entries(item) else [answer]
+    matches = [find_in_evidence(part, haystack) for part in parts if part]
+    if matches and all(matches):
+        return "exact" if all(m == "exact" for m in matches) else "words"
+    if judge is None or not evidence:
+        return None
+    supported = await judge.grade_grounded(
+        question=item.prompt,
+        answer=answer,
+        evidence=evidence,
+        question_id=item.question_id,
+    )
+    return "judge" if supported else None
+
+
 class UnparseableVerdictError(ValueError):
     """Judge reply without a verdict line; worth another try."""
 
@@ -631,6 +718,8 @@ class MasDeeprJudge:
             self_hosted=cfg.judge_self_hosted,
             api_base_url=None if cfg.judge_self_hosted else cfg.judge_base_url,
             api_key_env=cfg.judge_api_key_env,
+            input_price_per_mtok=cfg.judge_input_price_per_mtok,
+            output_price_per_mtok=cfg.judge_output_price_per_mtok,
         )
         settings = Settings(
             slm_base_url=cfg.judge_base_url,
@@ -694,6 +783,14 @@ class MasDeeprJudge:
         prompt = long_judge_prompt(question=question, response=response)
         return await self._majority(prompt, parse_long_verdict, question_id)
 
+    async def grade_grounded(
+        self, *, question: str, answer: str, evidence: str, question_id: str
+    ) -> bool:
+        prompt = grounded_judge_prompt(
+            question=question, answer=answer, evidence=evidence
+        )
+        return await self._majority(prompt, parse_grounded_verdict, question_id)
+
     async def _majority(
         self, prompt: str, parse: Callable[[str], bool | None], question_id: str
     ) -> bool:
@@ -749,6 +846,7 @@ class FilterStats(BaseModel):
     kept_by_role: dict[str, int] = Field(default_factory=dict)
     kept_by_origin: dict[str, int] = Field(default_factory=dict)
     score_methods: dict[str, int] = Field(default_factory=dict)
+    answer_grounding: dict[str, int] = Field(default_factory=dict)  # kept, by match
     trajectory_rejects: dict[str, int] = Field(default_factory=dict)
     record_rejects: dict[str, int] = Field(default_factory=dict)
     balance_drops: dict[str, int] = Field(default_factory=dict)
@@ -764,6 +862,7 @@ class TrajectoryVerdict(BaseModel):
     reason: str | None = None  # trajectory-level reject reason
     score: float | None = None
     method: str | None = None
+    grounding: str | None = None  # how the short answer was found in evidence
     record_rejects: dict[str, list[str]] = Field(default_factory=dict)  # id->why
 
 
@@ -784,28 +883,54 @@ async def score_trajectory(
     judge: Judge | None,
 ) -> Scored | str:
     """Score one structurally valid trajectory; a ``str`` is a reject reason."""
+    if item.answer is None:
+        return await _score_long(trajectory, item, cfg=cfg, judge=judge)
+    scored = await _score_short(trajectory, item, cfg=cfg, judge=judge)
+    if not cfg.require_grounded_answer or scored.score < _threshold(item, cfg):
+        return scored
+    grounding = await answer_grounding(trajectory, item, cfg=cfg, judge=judge)
+    if grounding is None:
+        return "ungrounded_answer"
+    scored.grounding = grounding
+    return scored
+
+
+async def _score_short(
+    trajectory: Trajectory,
+    item: PromptItem,
+    *,
+    cfg: FilterConfig,
+    judge: Judge | None,
+) -> Scored:
+    """Correctness against the gold answer (``item.answer`` is set)."""
+    assert item.answer is not None
     answer = final_answer_text(trajectory)
-    if item.answer is not None:
-        entries = list_entries(item)
-        if entries:
-            score, method = score_list(answer, entries), "list_f1"
-        else:
-            score = score_short_form(answer, item.answer, item.answer_aliases)
-            method = "em_f1"
-        if (
-            score < _threshold(item, cfg)
-            and cfg.short_judge_fallback
-            and judge is not None
-        ):
-            correct = await judge.grade_short(
-                question=item.prompt,
-                gold=item.answer,
-                response=answer,
-                question_id=item.question_id,
-            )
-            if correct:
-                return Scored(trajectory, 1.0, "judge_short")
-        return Scored(trajectory, score, method)
+    entries = list_entries(item)
+    if entries:
+        score, method = score_list(answer, entries), "list_f1"
+    else:
+        score = score_short_form(answer, item.answer, item.answer_aliases)
+        method = "em_f1"
+    if score < _threshold(item, cfg) and cfg.short_judge_fallback and judge is not None:
+        correct = await judge.grade_short(
+            question=item.prompt,
+            gold=item.answer,
+            response=answer,
+            question_id=item.question_id,
+        )
+        if correct:
+            return Scored(trajectory, 1.0, "judge_short")
+    return Scored(trajectory, score, method)
+
+
+async def _score_long(
+    trajectory: Trajectory,
+    item: PromptItem,
+    *,
+    cfg: FilterConfig,
+    judge: Judge | None,
+) -> Scored | str:
+    answer = final_answer_text(trajectory)
     rubrics: Sequence[RubricItem]
     if item.rubrics:
         rubrics, method = item.rubrics, "rubrics"
@@ -914,11 +1039,13 @@ async def filter_records(
             scored[outcome.trajectory.question_id].append(outcome)
             verdicts[trajectory.key].score = round(outcome.score, 4)
             verdicts[trajectory.key].method = outcome.method
+            verdicts[trajectory.key].grounding = outcome.grounding
 
     # 3: best trajectory per question
     kept: list[SFTRecord] = []
     kept_scores: defaultdict[str, list[float]] = defaultdict(list)
     methods: Counter[str] = Counter()
+    groundings: Counter[str] = Counter()
     for question_id, candidates in scored.items():
         threshold = _threshold(items[question_id], cfg)
         best = select_best(candidates, threshold=threshold)
@@ -949,6 +1076,7 @@ async def filter_records(
                 allow_failed_last_call=cfg.allow_failed_last_call,
                 require_shown_sources=cfg.require_shown_sources,
                 require_call_reasons=cfg.require_call_reasons,
+                require_grounded_numbers=cfg.require_grounded_numbers,
             )
             if reasons:
                 rec_rejects.update(reasons)
@@ -968,6 +1096,8 @@ async def filter_records(
             if survivors:
                 kept.extend(survivors)
                 kept_scores[best.trajectory.source].append(best.score)
+                if best.grounding:
+                    groundings[best.grounding] += 1
                 verdict.kept = True
             else:
                 verdict.reason = "all_records_rejected"
@@ -983,6 +1113,7 @@ async def filter_records(
             allow_failed_last_call=cfg.allow_failed_last_call,
             require_shown_sources=cfg.require_shown_sources,
             require_call_reasons=cfg.require_call_reasons,
+            require_grounded_numbers=cfg.require_grounded_numbers,
         )
         if reasons:
             rec_rejects.update(f"rewrite:{r}" for r in reasons)
@@ -1021,6 +1152,7 @@ async def filter_records(
         source.mean_kept_score = round(sum(values) / len(values), 4) if values else None
         stats.source_yield[source_name] = round(source.question_yield, 4)
     stats.score_methods = dict(methods)
+    stats.answer_grounding = dict(groundings)
     stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
     stats.record_rejects = dict(rec_rejects)
     stats.balance_drops = balance

@@ -1,7 +1,10 @@
-"""Are the URLs an agent cites ones it was actually shown?"""
+"""Are the URLs and facts an agent states ones it was actually shown?"""
 
+import html
 import json
 import re
+import unicodedata
+from typing import Literal
 from urllib.parse import unquote
 
 from mas_deepr_eden.sft.schema import SFTRecord
@@ -70,3 +73,66 @@ def citation_problems(record: SFTRecord) -> list[str]:
     if cited - shown:
         problems.append("unseen_url")
     return problems
+
+
+# -- facts the evidence must contain -----------------------------------------
+
+_NUMBER_RE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?!\w)")
+_ARTICLES = re.compile(r"\b(?:a|an|the)\b")
+_DIGIT_COMMA = re.compile(r"(?<=\d),(?=\d{3}\b)")
+
+
+def plain_text(text: str) -> str:
+    """Tool results are JSON (``\\u2013``, ``\\n``) and snippets HTML (``&#039;``)."""
+    text = _UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    text = text.replace("\\n", "\n").replace('\\"', '"').replace("\\/", "/")
+    return html.unescape(text)
+
+
+def numbers_in(text: str) -> set[str]:
+    """Numbers of 2+ digits outside URLs (years, counts, dates), commas dropped:
+    ``8,491,079`` == ``8491079``."""
+    text = _URL_RE.sub(" ", plain_text(text))
+    found = {n.replace(",", "").rstrip(",") for n in _NUMBER_RE.findall(text)}
+    return {n for n in found if sum(c.isdigit() for c in n) >= 2}
+
+
+def normalize(text: str) -> str:
+    """Lower-case ASCII words: accents folded, punctuation and articles dropped."""
+    text = unicodedata.normalize("NFKD", plain_text(text))
+    text = text.encode("ascii", "ignore").decode().lower()
+    text = _DIGIT_COMMA.sub("", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(_ARTICLES.sub(" ", text).split())
+
+
+def evidence_text(record: SFTRecord) -> str:
+    """What the record was shown: user turns and tool results."""
+    return "\n".join(
+        m.content or "" for m in record.messages if m.role in ("user", "tool")
+    )
+
+
+def unsupported_numbers(record: SFTRecord) -> set[str]:
+    """Numbers in a Browser finding that its evidence never showed: a year or
+    count from the model's memory (Newfield "born 1889"; the page said 1899)."""
+    if record.role != "browser" or not record.messages:
+        return set()
+    shown = numbers_in(evidence_text(record))
+    return numbers_in(record.messages[-1].content or "") - shown
+
+
+Match = Literal["exact", "words"]
+
+
+def find_in_evidence(answer: str, evidence: str) -> Match | None:
+    """``exact``: the normalized answer is a phrase of the evidence; ``words``:
+    every word of it occurs there, in any order; ``None``: not found."""
+    wanted = normalize(answer)
+    if not wanted or wanted in ("yes", "no"):
+        return None  # yes/no can't be found as text
+    have = normalize(evidence)
+    if f" {wanted} " in f" {have} ":
+        return "exact"
+    words = set(have.split())
+    return "words" if all(w in words for w in wanted.split()) else None

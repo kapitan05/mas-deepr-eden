@@ -151,6 +151,8 @@ class FakeJudge:
         self.correct = correct
         self.rubric_calls: list[tuple[str, int]] = []
         self.short_calls = 0
+        self.grounded_calls = 0
+        self.grounded = True
 
     async def grade_rubrics(
         self,
@@ -173,6 +175,12 @@ class FakeJudge:
         self, *, question: str, response: str, question_id: str
     ) -> bool:
         return self.correct
+
+    async def grade_grounded(
+        self, *, question: str, answer: str, evidence: str, question_id: str
+    ) -> bool:
+        self.grounded_calls += 1
+        return self.grounded
 
 
 # -- trajectory helpers -------------------------------------------------------
@@ -822,3 +830,51 @@ async def test_judge_takes_the_majority(
     )
     assert verdict is expected
     assert len(replies) - len(queue) == calls
+
+
+def test_unsupported_number_rejected() -> None:
+    def reasons(final: str, shown: str) -> list[str]:
+        record = _rec("q", "browser", final, middle=[_call(), _tool(shown)])
+        return record_reject_reasons(record, require_grounded_numbers=True)
+
+    page = '[{"snippet": "Sam Newfield (December 6, 1899 \\u2013 1964), 8,491,079"}]'
+    assert reasons("Born December 6, 1899; 8491079 people. https://u", page) == []
+    assert "unsupported_number" in reasons("Born December 6, 1889.", page)
+    assert reasons("He made 1 film.", page) == []  # single digits are not checked
+
+
+@pytest.mark.asyncio
+async def test_short_answer_must_be_in_tool_results(tmp_path: Path) -> None:
+    def traj(qid: str, answer: str, shown: str) -> list[SFTRecord]:
+        records = _trajectory(qid, answer)
+        browser = _rec(qid, "browser", "finding", middle=[_call(), _tool(shown)])
+        return [records[0], browser, records[-1]]
+
+    hit = '[{"snippet": "Zhou Enlai&#039;s wife, Deng Yingchao, born in Nanning"}]'
+    records = [
+        *traj("exact", "Deng Yingchao", hit),
+        *traj("words", "Yingchao Deng", hit),
+        *traj("memory", "Zhuo Lin", hit),
+    ]
+    items = {
+        q: _item(q, a)
+        for q, a in [
+            ("exact", "Deng Yingchao"),
+            ("words", "Yingchao Deng"),
+            ("memory", "Zhuo Lin"),
+        ]
+    }
+    cfg = _cfg(tmp_path, require_grounded_answer=True)
+    judge = FakeJudge({})
+    judge.grounded = False
+    result = await filter_records(records, items, cfg=cfg, judge=judge)
+    verdicts = {v.question_id: v for v in result.verdicts}
+    assert verdicts["exact"].kept and verdicts["exact"].grounding == "exact"
+    assert verdicts["words"].kept and verdicts["words"].grounding == "words"
+    assert verdicts["memory"].reason == "ungrounded_answer"
+    assert judge.grounded_calls >= 1
+    assert result.stats.answer_grounding == {"exact": 1, "words": 1}
+
+    judge.grounded = True  # the judge finds it ("American" -> "United States")
+    result = await filter_records(records, items, cfg=cfg, judge=judge)
+    assert {v.question_id: v.grounding for v in result.verdicts}["memory"] == "judge"

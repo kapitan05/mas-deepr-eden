@@ -19,9 +19,18 @@ allow_failed_last_call: true
 require_shown_sources: true
 # The student must learn to write a reason before every tool call.
 require_call_reasons: true
+# Facts must come from the evidence, not the teacher's memory. Browser: every
+# number (year, count) in a finding must be in its tool results or prompt.
+require_grounded_numbers: true
+# Short final answer: found in the tool results as text (exact phrase or all
+# words), else prompts/judge_grounded.yaml decides; unsupported -> dropped.
+require_grounded_answer: true
 # Long (no item rubrics): prompts/judge_long.yaml must find the answer complete
 # and sourced, and it must hold a URL. Replaced two generic rubrics that passed
 # 7 of 20 answers with their last three quarters cut off.
 ungraded_policy: judge_long
 long_score_threshold: 0.999
 judge_votes: 3
+# W&B Inference gpt-oss-120b list price (USD / 1M tokens), for telemetry cost.
+judge_input_price_per_mtok: 0.15
+judge_output_price_per_mtok: 0.60
