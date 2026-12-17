@@ -156,7 +156,7 @@ fi
 
 # -- unfiltered dataset first (raw records stay untouched; filtering is extra)
 uv run python -m mas_deepr_eden.sft.export_llamafactory --records "$OUT"/records-*.jsonl \
-  --out-dir "${SFT_RAW_OUT:-$REPO/runs/data/sft-raw}" --dataset-name mas_deepr_sft_raw \
+  --out-dir "${SFT_RAW_OUT:-${SFT_OUT:-$REPO/runs/data/sft}-raw}" --dataset-name mas_deepr_sft_raw \
   --max-tokens 16384 --val-fraction 0.05 || echo "raw export failed"
 # -- judge: hosted, or gpt-oss-120b on GPU 0 once the teacher is gone
 read -r JIN JOUT <<< "$JUDGE_PRICES"
