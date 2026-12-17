@@ -687,6 +687,9 @@ async def answer_grounding(
     return "judge" if supported else None
 
 
+_NOTE_CHARS = 1500  # tail of each judge reply kept in the verdict
+
+
 class UnparseableVerdictError(ValueError):
     """Judge reply without a verdict line; worth another try."""
 
@@ -734,6 +737,8 @@ class MasDeeprJudge:
             spec=spec, settings=settings, tracker=tracker, raise_on_parse_error=True
         )
         self._attempts = cfg.judge_retry_attempts
+        # question_id -> judge replies, so a verdict can say why (trace viewer)
+        self.notes: defaultdict[str, list[str]] = defaultdict(list)
         self._votes = cfg.judge_votes
 
     def _retrying(self) -> AsyncRetrying:
@@ -806,9 +811,9 @@ class MasDeeprJudge:
     ) -> bool:
         async for attempt in self._retrying():
             with attempt:
-                verdict = parse(
-                    await self._client._run(prompt, question_id=question_id)
-                )
+                reply = await self._client._run(prompt, question_id=question_id)
+                verdict = parse(reply)
+                self.notes[question_id].append(reply.strip()[-_NOTE_CHARS:])
                 if verdict is None:
                     raise UnparseableVerdictError("unparseable judge verdict")
                 return verdict
@@ -863,6 +868,7 @@ class TrajectoryVerdict(BaseModel):
     score: float | None = None
     method: str | None = None
     grounding: str | None = None  # how the short answer was found in evidence
+    judge_notes: list[str] = Field(default_factory=list)  # judge replies (tails)
     record_rejects: dict[str, list[str]] = Field(default_factory=dict)  # id->why
 
 
@@ -1156,6 +1162,9 @@ async def filter_records(
     stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
     stats.record_rejects = dict(rec_rejects)
     stats.balance_drops = balance
+    notes: Mapping[str, list[str]] = getattr(judge, "notes", {})
+    for verdict in verdicts.values():
+        verdict.judge_notes = list(notes.get(verdict.question_id, []))
     kept_ids = {r.record_id for r in kept}
     for trajectory in trajectories:
         verdict = verdicts[trajectory.key]

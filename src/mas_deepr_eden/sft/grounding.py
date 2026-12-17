@@ -89,10 +89,13 @@ def plain_text(text: str) -> str:
     return html.unescape(text)
 
 
-def numbers_in(text: str) -> set[str]:
-    """Numbers of 2+ digits outside URLs (years, counts, dates), commas dropped:
-    ``8,491,079`` == ``8491079``."""
-    text = _URL_RE.sub(" ", plain_text(text))
+def numbers_in(text: str, *, in_urls: bool = False) -> set[str]:
+    """Numbers of 2+ digits (years, counts, dates), commas dropped:
+    ``8,491,079`` == ``8491079``. ``in_urls``: also those inside URLs, where
+    evidence shows DOIs, arXiv ids and PMIDs (``doi.org/10.1177/...``)."""
+    text = plain_text(text)
+    if not in_urls:
+        text = _URL_RE.sub(" ", text)
     found = {n.replace(",", "").rstrip(",") for n in _NUMBER_RE.findall(text)}
     return {n for n in found if sum(c.isdigit() for c in n) >= 2}
 
@@ -118,7 +121,7 @@ def unsupported_numbers(record: SFTRecord) -> set[str]:
     count from the model's memory (Newfield "born 1889"; the page said 1899)."""
     if record.role != "browser" or not record.messages:
         return set()
-    shown = numbers_in(evidence_text(record))
+    shown = numbers_in(evidence_text(record), in_urls=True)
     return numbers_in(record.messages[-1].content or "") - shown
 
 

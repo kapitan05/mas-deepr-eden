@@ -841,6 +841,8 @@ def test_unsupported_number_rejected() -> None:
     assert reasons("Born December 6, 1899; 8491079 people. https://u", page) == []
     assert "unsupported_number" in reasons("Born December 6, 1889.", page)
     assert reasons("He made 1 film.", page) == []  # single digits are not checked
+    doi = '[{"url": "https://doi.org/10.1177/17418305261455152"}]'
+    assert reasons("Pilot study (DOI: 10.1177/17418305261455152).", doi) == []
 
 
 @pytest.mark.asyncio

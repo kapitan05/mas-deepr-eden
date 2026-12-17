@@ -116,6 +116,8 @@ function show(t){
   if(t.gold)row('Correct answer',[t.gold,...(t.aliases||[]).filter(a=>a!==t.gold)].join(' | '));
   const v=t.verdict;
   row('Filter',v?`${v.kept?'kept':'rejected: '+v.reason}, graded by ${v.method}, score ${v.score}`:'not judged',v?(v.kept?'ok':'bad'):'');
+  if(v?.grounding)row('Answer in evidence',v.grounding,'');
+  (v?.judge_notes||[]).forEach((n,i)=>row(`Judge note ${i+1}`,n,''));
   const rr=v&&Object.entries(v.record_rejects||{});if(rr?.length)row('Dropped parts',rr.map(([k,x])=>`${k.replace(t.id+':','')}: ${x}`).join('; '),'bad');
   row('Tools used',t.used.join(', ')||'none');if(t.flags.length)row('Problems',t.flags.join(', '),'bad');
   out.push(dl);
