@@ -1,0 +1,25 @@
+# EvalConfig (src/mas_deepr_eden/sft/eval_ckpt.py). Same questions for every
+# checkpoint, the base model (step 0) and the teacher.
+prompts: runs/data/prompts_v2.jsonl
+sets_dir: runs/data/eval
+val_fraction: 0.05      # = export --val-fraction: in-domain set = held-out questions
+n_short: 100            # musique / 2wiki / popqa / bioasq, round robin
+n_long: 100             # openscholar
+n_frames: 100           # stratified by reasoning type (mas-deepr loader)
+n_research_qa: 100      # stratified by domain
+sample_seed: 0
+probe_per_role: 100     # next-turn probe on validation records, per role
+probe_concurrency: 16
+probe_max_tokens: 2048
+probe_temperature: 0.0
+short_threshold: 0.9    # = filter.yaml short_f1_threshold
+list_threshold: 0.8     # = filter.yaml list_f1_threshold
+# Judge grading (grade): FilterConfig overrides; endpoint passed by the job.
+grade:
+  short_judge_fallback: true
+  require_grounded_answer: false   # eval = correctness, not data grounding
+  ungraded_policy: judge_long
+  long_pass: lenient
+  judge_votes: 3
+  judge_concurrency: 32
+keep_best: 2            # eval weights kept: best 2 + KEEP-marked (final)

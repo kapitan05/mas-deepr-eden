@@ -1,0 +1,229 @@
+"""eval_ckpt: eval sets, probe scoring, per-set metrics, selection, prune."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from mas_deepr_eden.sft.eval_ckpt import (
+    EvalConfig,
+    ProbeCase,
+    ProbeReply,
+    aggregate_probe,
+    indomain_set,
+    main,
+    probe_cases,
+    prune,
+    question_to_item,
+    score_probe,
+    score_step,
+    selection_score,
+    step_of,
+)
+from mas_deepr_eden.sft.export_llamafactory import is_validation
+from mas_deepr_eden.sft.schema import ChatMessage, PromptItem, SFTRecord
+from tests.sft.test_filter import _item, _rec, _trajectory
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "wikipedia_search",
+            "parameters": {"type": "object", "required": ["query"]},
+        },
+    }
+]
+
+
+def _pool(n: int) -> list[PromptItem]:
+    sources = ("musique", "2wiki", "popqa", "openscholar")
+    return [
+        PromptItem(
+            question_id=f"q{i}",
+            source=sources[i % 4],
+            prompt="p",
+            kind="long_form" if sources[i % 4] == "openscholar" else "short_form",
+            answer=None if sources[i % 4] == "openscholar" else "a",
+        )
+        for i in range(n)
+    ]
+
+
+def test_indomain_set_uses_only_validation_questions_and_mixes_sources() -> None:
+    picked = indomain_set(_pool(2000), val_fraction=0.05, n_short=12, n_long=5)
+    assert all(is_validation(i.question_id, 0.05) for i in picked)
+    short = [i for i in picked if i.kind == "short_form"]
+    assert len(short) == 12 and len([i for i in picked if i.kind == "long_form"]) == 5
+    assert {i.source for i in short} == {"musique", "2wiki", "popqa"}
+    again = indomain_set(_pool(2000), val_fraction=0.05, n_short=12, n_long=5)
+    assert [i.question_id for i in again] == [i.question_id for i in picked]
+
+
+def test_question_to_item_keeps_rubrics() -> None:
+    rubric = SimpleNamespace(criterion="c", weight=2.0)
+    question = SimpleNamespace(
+        question_id="rqa-1",
+        source="research_qa",
+        prompt="p",
+        answer=None,
+        answer_aliases=[],
+        rubrics=[rubric],
+        split="test",
+    )
+    item = question_to_item(question)
+    assert item.kind == "long_form" and item.rubrics and item.rubrics[0].weight == 2.0
+    frames = question_to_item(
+        SimpleNamespace(**{**vars(question), "rubrics": None, "answer": "x"})
+    )
+    assert frames.kind == "short_form" and frames.answer == "x"
+
+
+def _case(role: str, target: ChatMessage) -> ProbeCase:
+    return ProbeCase(record_id="r", role=role, messages=[], tools=TOOLS, target=target)
+
+
+def test_score_probe_tool_call_checks() -> None:
+    target = ChatMessage.model_validate(
+        {
+            "role": "assistant",
+            "content": "why",
+            "tool_calls": [
+                {"id": "1", "function": {"name": "wikipedia_search", "arguments": "{}"}}
+            ],
+        }
+    )
+    case = _case("browser", target)
+    good = score_probe(
+        case,
+        ProbeReply(
+            content="reason", tool_calls=[("wikipedia_search", '{"query": "x"}')]
+        ),
+    )
+    assert good["action_match"] == 1 and good["args_valid"] == 1
+    assert good["tool_name_valid"] == 1 and good["reason_written"] == 1
+    bad = score_probe(case, ProbeReply(content="", tool_calls=[("web_search", "{")]))
+    assert bad["tool_name_valid"] == 0 and bad["args_valid"] == 0
+    assert bad["reason_written"] == 0
+    missing = score_probe(case, ProbeReply(tool_calls=[("wikipedia_search", "{}")]))
+    assert missing["args_valid"] == 0  # required "query" absent
+    leaked = score_probe(case, ProbeReply(content="<tool_call>{...}"))
+    assert leaked["action_match"] == 0 and leaked["raw_tool_call_text"] == 1
+
+
+def test_score_probe_final_answer_and_aggregate() -> None:
+    case = _case(
+        "synthesizer", ChatMessage(role="assistant", content="FINAL ANSWER: x")
+    )
+    replies = [ProbeReply(content="FINAL ANSWER: y"), ProbeReply(error="Timeout")]
+    metrics = aggregate_probe([case, case], replies)
+    assert metrics["probe/synthesizer/final_answer"] == 1.0
+    assert metrics["probe/all/error"] == 0.5
+    assert metrics["probe/all/n"] == 2.0
+
+
+def test_probe_cases_cut_before_an_assistant_turn() -> None:
+    records = [
+        SFTRecord.model_validate(
+            {
+                **_rec(f"q{i}", "browser", "done").model_dump(),
+                "record_id": f"q{i}:browser:0",
+            }
+        )
+        for i in range(5)
+    ]
+    cases = probe_cases(records, per_role=3)
+    assert len(cases) == 3
+    for case in cases:
+        assert case.target.role == "assistant"
+        assert case.messages and case.messages[-1].role != "assistant"
+
+
+def _write(path: Path, rows: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(r + "\n" for r in rows))
+
+
+def test_score_step_counts_missing_questions_as_wrong(tmp_path: Path) -> None:
+    sets = tmp_path / "sets"
+    items = [_item("a", "Paris"), _item("b", "Rome"), _item("c", "Oslo")]
+    items.append(
+        PromptItem(question_id="d", source="openscholar", prompt="q", kind="long_form")
+    )
+    _write(sets / "indomain.jsonl", [i.model_dump_json() for i in items])
+    records = (
+        _trajectory("a", "Paris")
+        + _trajectory("b", "Berlin")
+        + _trajectory("d", "See https://x.org/p for details")
+    )
+    step = tmp_path / "eval" / "step-150"
+    _write(
+        step / "gen" / "indomain" / "records-00000.jsonl",
+        [r.model_dump_json() for r in records],
+    )
+    (step / "probe.json").write_text(json.dumps({"probe/all/n": 3.0}))
+    metrics = score_step(step, EvalConfig(sets_dir=sets))
+    assert metrics["eval/indomain/short/acc"] == pytest.approx(1 / 3)  # c never ran
+    assert metrics["eval/indomain/ran"] == pytest.approx(3 / 4)
+    assert metrics["eval/indomain/long/answered_cited"] == 1.0
+    assert metrics["eval/indomain/by_source/musique"] == pytest.approx(
+        metrics["eval/indomain/short/score"]
+    )
+    assert metrics["probe/all/n"] == 3.0
+    assert "select/interim" not in metrics  # frames / research_qa missing
+
+
+def test_selection_score_needs_every_part() -> None:
+    parts = {
+        "eval/indomain/short/acc": 0.4,
+        "eval/frames/short/acc": 0.2,
+        "eval/indomain/long/answered_cited": 0.9,
+        "eval/research_qa/long/answered_cited": 0.7,
+    }
+    assert selection_score(parts, graded=False) == pytest.approx(0.55)
+    assert selection_score({}, graded=True) is None
+
+
+def test_prune_keeps_best_final_and_marked(tmp_path: Path) -> None:
+    root = tmp_path / "evals"
+    for step, score in ((100, 0.1), (200, 0.5), (300, 0.3), (400, 0.2), (500, 0.0)):
+        d = root / f"step-{step}"
+        d.mkdir(parents=True)
+        (d / "model.safetensors").write_text("w")
+        (d / "metrics.json").write_text(json.dumps({"select/interim": score}))
+    (root / "step-400" / "KEEP").write_text("")
+    final = root / "step-600-final"
+    final.mkdir()
+    (final / "model.safetensors").write_text("w")
+    (final / "metrics.json").write_text(json.dumps({"select/interim": 0.0}))
+    prune(root, keep=2)
+    left = sorted(p.parent.name for p in root.glob("*/model.safetensors"))
+    assert left == ["step-200", "step-300", "step-400", "step-600-final"]
+    assert step_of(final) == 600
+
+
+def test_cli_score_eval_root_writes_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    sets = tmp_path / "sets"
+    _write(sets / "frames.jsonl", [_item("f1", "x").model_dump_json()])
+    step = tmp_path / "evals" / "step-10"
+    _write(
+        step / "gen" / "frames" / "records-00000.jsonl",
+        [r.model_dump_json() for r in _trajectory("f1", "x")],
+    )
+    assert (
+        main(
+            [
+                "score",
+                "--eval-root",
+                str(tmp_path / "evals"),
+                "--set",
+                f"sets_dir={sets}",
+            ]
+        )
+        == 0
+    )
+    metrics = json.loads((step / "metrics.json").read_text())
+    assert metrics["eval/frames/short/acc"] == 1.0

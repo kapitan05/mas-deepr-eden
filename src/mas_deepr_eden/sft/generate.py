@@ -114,6 +114,9 @@ class GenerateConfig(BaseModel):
     # user namespaces, probe job 2057487). GRPO runs without it too, so the
     # student is trained and evaluated with the same tool set.
     supports_code_exec: bool = False
+    # Student spec (checkpoint evals, = GRPO): the last allowed turn keeps the
+    # tools in the request (prefix-preserving guard). Teacher runs: False.
+    final_turn_keeps_tools: bool = False
     llm_request_timeout_s: float = 600.0
     llm_max_retries: int = 3
 
@@ -792,6 +795,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
         api_key_env=cfg.teacher_api_key_env,
         supports_native_tools=True,
         supports_code_exec=cfg.supports_code_exec,
+        final_turn_keeps_tools=cfg.final_turn_keeps_tools,
     )
     tracker = TelemetryTracker(
         sink=cfg.out_dir / "telemetry" / "llm_calls.jsonl",

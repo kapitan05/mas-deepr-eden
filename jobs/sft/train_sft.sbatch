@@ -1,8 +1,14 @@
 #!/bin/bash
-# Full SFT with LLaMA-Factory (pinned, LF_REV) on 2 GPUs. Auto-resumes from the last
-# checkpoint in OUTPUT_DIR (overwrite_output_dir=false); chains itself when
-# the 1-day limit approaches. Export first:
-#   python -m mas_deepr_eden.sft.export_llamafactory --records ... --out-dir $DATA_DIR
+# Full SFT with LLaMA-Factory (pinned, LF_REV) on 2 GPUs, DR-Tulu recipe
+# (sft/configs/qwen3-4b-sft.yaml). Auto-resumes from the last checkpoint in
+# OUTPUT_DIR (overwrite_output_dir=false); stops cleanly before the 1-day
+# limit -> resubmit (or pre-submit: sbatch --dependency=afterany:<id> ...).
+# Every checkpoint is exported for evals (OUTPUT_DIR/evals/step-N/READY);
+# run jobs/sft/eval_watch.sh on the login node to evaluate them.
+#   python -m mas_deepr_eden.sft.export_llamafactory ... --out-dir $DATA_DIR
+#   sbatch jobs/sft/train_sft.sbatch
+# Pilot: OUTPUT_DIR=runs/sft/pilot SAVE_STEPS=20 \
+#   EXTRA_ARGS="num_train_epochs=1 max_samples=9000" sbatch jobs/sft/train_sft.sbatch
 #SBATCH -A 22-stud-2627-z
 #SBATCH -p student
 #SBATCH --gres=gpu:rtx6000:2
@@ -17,9 +23,14 @@ set -uo pipefail
 DATA_DIR=${DATA_DIR:-$REPO/runs/data/sft}
 OUTPUT_DIR=${OUTPUT_DIR:-$REPO/runs/sft/qwen3-4b}
 CFG=${CFG:-$REPO/sft/configs/qwen3-4b-sft.yaml}
+case "$DATA_DIR" in /*) ;; *) DATA_DIR=$REPO/$DATA_DIR ;; esac
+case "$OUTPUT_DIR" in /*) ;; *) OUTPUT_DIR=$REPO/$OUTPUT_DIR ;; esac
+SAVE_STEPS=${SAVE_STEPS:-}        # = eval_steps; from the pilot's steps/epoch
+EXTRA_ARGS=${EXTRA_ARGS:-}        # more key=value overrides for llamafactory-cli
 LF=$REPO/sft/llama-factory
 # Pinned: 885a4ca is the commit whose render + loss mask was verified (ledger P1).
 LF_REV=${LF_REV:-885a4ca}
+test -s "$DATA_DIR/dataset_info.json" || { echo "no dataset in $DATA_DIR (export first)"; exit 1; }
 [ -d "$LF/.git" ] || git clone -q https://github.com/hiyouga/LLaMA-Factory.git "$LF" || exit 1
 if ! git -C "$LF" cat-file -e "$LF_REV^{commit}" 2>/dev/null; then
   git -C "$LF" fetch -q --unshallow origin 2>/dev/null || git -C "$LF" fetch -q origin
@@ -34,13 +45,57 @@ uv pip install -e "$LF[metrics]" "transformers==5.17.0" "deepspeed>=0.17" liger-
 python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.get_arch_list())"
 
 cd "$REPO"
+mkdir -p "$OUTPUT_DIR/evals"
+# -- W&B: one run per OUTPUT_DIR across chained jobs (+ metadata on first job)
+export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden}
+PYTHONPATH=$REPO/src python -m mas_deepr_eden.sft.wandb_meta --output-dir "$OUTPUT_DIR" \
+  --data-dir "$DATA_DIR" --config "$CFG" --repo "$REPO" --lf-rev "$LF_REV" \
+  > "$OUTPUT_DIR/wandb.env" || { echo "wandb_meta failed"; exit 1; }
+set -a; . "$OUTPUT_DIR/wandb.env"; set +a
+echo "W&B run $WANDB_RUN_ID (evals: $SFT_EVAL_RUN_ID)"
+
+# -- checkpoint export for evals: consolidated bf16 weights (ZeRO-3
+# stage3_gather_16bit_weights_on_model_save) + config/tokenizer, copied once
+# trainer_state.json has been still for 60 s (written after the weights).
+export_ckpt() {  # export_ckpt SRC STEP
+  local d=$OUTPUT_DIR/evals/step-$2
+  [ -f "$d/READY" ] && return 0
+  mkdir -p "$d"
+  cp "$1"/*.safetensors "$d"/ 2>/dev/null || return 1
+  cp "$1"/*.json "$1"/*.txt "$1"/*.jinja "$d"/ 2>/dev/null
+  touch "$d/READY"; echo "$(date +%T) exported $(basename "$1") -> evals/step-$2"
+}
+( while sleep 60; do
+    for c in "$OUTPUT_DIR"/checkpoint-*; do
+      [ -f "$c/trainer_state.json" ] || continue
+      age=$(( $(date +%s) - $(stat -c %Y "$c/trainer_state.json") ))
+      [ "$age" -ge 60 ] && export_ckpt "$c" "${c##*-}"
+    done
+  done ) &
+WATCH_PID=$!
+
 export FORCE_TORCHRUN=1 NPROC_PER_NODE=2 NNODES=1
 # If NCCL hangs on PCIe P2P: export NCCL_P2P_DISABLE=1 (smoke: P2P was fine).
+STEP_ARGS=(); [ -n "$SAVE_STEPS" ] && STEP_ARGS=(save_steps="$SAVE_STEPS" eval_steps="$SAVE_STEPS")
+# shellcheck disable=SC2086
 llamafactory-cli train "$CFG" dataset_dir="$DATA_DIR" output_dir="$OUTPUT_DIR" \
-  deepspeed="$REPO/sft/configs/ds_z3.json" &
+  deepspeed="$REPO/sft/configs/ds_z3.json" run_name="$SFT_RUN_NAME" \
+  "${STEP_ARGS[@]}" $EXTRA_ARGS &
 TPID=$!
 # On the pre-timeout signal: stop training (last save_steps ckpt is kept) and chain.
-trap 'kill $TPID 2>/dev/null; sleep 30; echo "stopped; resubmit (no sbatch on compute nodes): sbatch --dependency=afterany:$SLURM_JOB_ID $0"; exit 0' USR1
+trap 'kill $TPID 2>/dev/null; sleep 30; kill $WATCH_PID 2>/dev/null; echo "stopped; resubmit (no sbatch on compute nodes): sbatch --dependency=afterany:$SLURM_JOB_ID $0"; exit 0' USR1
 wait $TPID; RC=$?
-[ $RC -eq 0 ] && echo "training finished -> $OUTPUT_DIR" || echo "train rc=$RC"
+while [ $RC -gt 128 ] && kill -0 $TPID 2>/dev/null; do wait $TPID; RC=$?; done
+sleep 70; kill $WATCH_PID 2>/dev/null   # let the watcher export the last checkpoint
+if [ $RC -eq 0 ]; then
+  # Final model (OUTPUT_DIR root) -> evals/step-<last>, never pruned.
+  LAST=$(python -c "import json,sys;print(json.load(open(sys.argv[1]))['global_step'])" \
+    "$OUTPUT_DIR/trainer_state.json" 2>/dev/null)
+  if [ -n "$LAST" ]; then
+    export_ckpt "$OUTPUT_DIR" "$LAST"; touch "$OUTPUT_DIR/evals/step-$LAST/KEEP"
+  fi
+  touch "$OUTPUT_DIR/TRAIN_DONE"; echo "training finished -> $OUTPUT_DIR (final step $LAST)"
+else
+  echo "train rc=$RC"
+fi
 exit $RC

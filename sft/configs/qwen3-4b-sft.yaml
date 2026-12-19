@@ -1,8 +1,15 @@
 # Full-parameter SFT, Qwen3-4B-Instruct-2507, 2x RTX PRO 6000 (ZeRO-3).
-# dataset_dir / output_dir / deepspeed are overridden on the CLI by
-# jobs/sft/train_sft.sbatch (key=value args to llamafactory-cli).
-# Key names follow LLaMA-Factory examples/train_full/*.yaml -- UNVERIFIED
-# against the HEAD installed on Eden; run a 0.6B smoke first.
+# Recipe = DR-Tulu SFT (rlresearch/dr-tulu sft/llama-factory/train/
+# qwen3-8B-sft-final.yaml + DR-Tulu-SFT-8B trainer_state/training_args):
+#   lr 4e-5 cosine, warmup 0.1, 5 epochs, global batch 128, cutoff 16384,
+#   no packing, wd 0, max_grad_norm 1.0, adamw_torch, seed 42, ZeRO-3 bf16.
+# Deviations (documented): 4B Instruct-2507 no-think base (teacher data has
+# no thinking); upstream LF observation masking instead of the fork's
+# <tool_output> span masking (same effect, ledger P1); Liger + sdpa (memory,
+# same loss); eval loss per role + checkpoints for evals (DR-Tulu: none);
+# transformers 5 averages loss over tokens across devices.
+# dataset_dir / output_dir / deepspeed / run_name are overridden on the CLI
+# by jobs/sft/train_sft.sbatch (key=value args to llamafactory-cli).
 
 ### model
 model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
@@ -16,40 +23,46 @@ do_train: true
 finetuning_type: full
 deepspeed: sft/configs/ds_z3.json
 
-### dataset (tool_output/observation turns are label-masked by the template)
+### dataset (observation turns are label-masked by the template, ledger P1)
 dataset: mas_deepr_sft
 dataset_dir: data/sft
 template: qwen3_nothink
-eval_dataset: mas_deepr_sft_val   # 5% of questions, split by export
-cutoff_len: 16384
+# One eval loss per role (export writes <name>_val_<role>, <=300 rows each).
+eval_dataset: mas_deepr_sft_val_manager,mas_deepr_sft_val_browser,mas_deepr_sft_val_synthesizer
+eval_on_each_dataset: true
+cutoff_len: 16384            # export already drops longer rows (no truncation)
 overwrite_cache: true
-preprocessing_num_workers: 8
-dataloader_num_workers: 2
+preprocessing_num_workers: 16
+dataloader_num_workers: 4
 
 ### output
 output_dir: runs/sft/qwen3-4b
 logging_steps: 5
-save_steps: 200
-save_total_limit: 1          # ZeRO-3 ckpt incl. optimizer ~50GB; keep 1 on Lustre
+save_steps: 150              # ~0.5 epoch at ~40k rows; set from the pilot (SAVE_STEPS)
+save_total_limit: 1          # ZeRO-3 ckpt incl. optimizer ~56GB; keep 1 on Lustre
 save_only_model: false       # needed to resume across 1-day jobs
 plot_loss: true
 overwrite_output_dir: false  # false => auto-resume from last checkpoint
 report_to: wandb
-run_name: mas-deepr-qwen3-4b-sft
+run_name: sft-qwen3-4b
+include_num_input_tokens_seen: true
 
 ### eval
 eval_strategy: steps
-eval_steps: 200
+eval_steps: 150              # = save_steps: one val-loss point per checkpoint
 per_device_eval_batch_size: 1
 
 ### train
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 16   # x2 GPUs = 32 sequences / step
-learning_rate: 1.0e-5
-num_train_epochs: 3.0
+gradient_accumulation_steps: 64   # x2 GPUs = 128 sequences / step (DR-Tulu)
+learning_rate: 4.0e-5
+num_train_epochs: 5.0
 lr_scheduler_type: cosine
-warmup_steps: 0.05   # transformers 5 dropped warmup_ratio (float<1 = ratio)
+warmup_steps: 0.1   # transformers 5 dropped warmup_ratio (float<1 = ratio)
 weight_decay: 0.0
+max_grad_norm: 1.0
+optim: adamw_torch
+seed: 42
 bf16: true
 gradient_checkpointing: true
 ddp_timeout: 3600

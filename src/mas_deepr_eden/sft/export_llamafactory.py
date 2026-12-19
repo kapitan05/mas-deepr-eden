@@ -30,13 +30,14 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
 
 from pydantic import BaseModel, Field
 
-from mas_deepr_eden.sft.schema import ChatMessage, SFTRecord, ToolCall
+from mas_deepr_eden.sft.schema import ChatMessage, Role, SFTRecord, ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -224,8 +225,14 @@ def _format_function(value: str) -> str:
     return prefix + "\n".join(f"<tool_call>\n{text}\n</tool_call>" for text in rendered)
 
 
-def render_qwen3_nothink(row: ShareGPTRow) -> str:
-    """Text LLaMA-Factory trains on for ``row`` with template ``qwen3_nothink``."""
+def render_segments(row: ShareGPTRow) -> list[tuple[str, bool]]:
+    """``render_qwen3_nothink`` as (text, trained) pieces.
+
+    ``trained`` marks the assistant turns (``gpt`` / ``function_call``) up to
+    and including ``<|im_end|>``; LLaMA-Factory 885a4ca also trains the
+    ``\n`` after it (ledger P1), kept here in the untrained piece that
+    follows. Everything else (system, user, tool results) gets no loss.
+    """
     turns = list(row["conversations"])
     system = ""
     if turns and turns[0]["from"] == "system":
@@ -248,23 +255,35 @@ def render_qwen3_nothink(row: ShareGPTRow) -> str:
         if not system:
             tool_text = tool_text.lstrip("\n")
 
-    out: list[str] = []
+    out: list[tuple[str, bool]] = []
     if system or tool_text:
-        out.append(f"<|im_start|>system\n{system}{tool_text}<|im_end|>\n")
+        out.append((f"<|im_start|>system\n{system}{tool_text}<|im_end|>\n", False))
     for turn in turns:
         value = turn["value"]
         if turn["from"] == "human":
-            out.append(f"<|im_start|>user\n{value}<|im_end|>\n<|im_start|>assistant\n")
+            out.append(
+                (f"<|im_start|>user\n{value}<|im_end|>\n<|im_start|>assistant\n", False)
+            )
         elif turn["from"] == "observation":
             out.append(
-                f"<|im_start|>user\n<tool_response>\n{value}\n</tool_response>"
-                "<|im_end|>\n<|im_start|>assistant\n"
+                (
+                    f"<|im_start|>user\n<tool_response>\n{value}\n</tool_response>"
+                    "<|im_end|>\n<|im_start|>assistant\n",
+                    False,
+                )
             )
         elif turn["from"] == "function_call":
-            out.append(f"{_format_function(value)}<|im_end|>\n")
+            out.append((f"{_format_function(value)}<|im_end|>", True))
+            out.append(("\n", False))
         else:
-            out.append(f"{value}<|im_end|>\n")
-    return "".join(out)
+            out.append((f"{value}<|im_end|>", True))
+            out.append(("\n", False))
+    return out
+
+
+def render_qwen3_nothink(row: ShareGPTRow) -> str:
+    """Text LLaMA-Factory trains on for ``row`` with template ``qwen3_nothink``."""
+    return "".join(text for text, _ in render_segments(row))
 
 
 # -- chat-template check ------------------------------------------------
@@ -459,6 +478,128 @@ def export_records(
     return counts
 
 
+# -- splits + stats ---------------------------------------------------------
+
+ROLES: tuple[Role, ...] = ("manager", "browser", "synthesizer")
+
+
+def read_question_ids(path: Path) -> set[str]:
+    """``question_id`` of every JSONL line (PromptItem / Question files)."""
+    with path.open(encoding="utf-8") as handle:
+        return {str(json.loads(line)["question_id"]) for line in handle if line.strip()}
+
+
+def _stable_key(text: str, seed: int = 0) -> str:
+    return hashlib.sha256(f"{seed}:{text}".encode()).hexdigest()
+
+
+def split_parts(
+    records: Sequence[SFTRecord],
+    *,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    val_fraction: float = 0.0,
+    val_per_role_max: int | None = None,
+    exclude_questions: frozenset[str] = frozenset(),
+) -> dict[str, list[SFTRecord]]:
+    """Dataset name -> records.
+
+    ``exclude_questions`` (held-out eval questions) appear in no part. With
+    ``val_fraction`` the validation questions go to ``<name>_val`` and, per
+    role, to ``<name>_val_<role>`` (at most ``val_per_role_max`` records each,
+    a stable sample) -- one eval loss per role in LLaMA-Factory
+    (``eval_on_each_dataset``).
+    """
+    kept = [r for r in records if r.question_id not in exclude_questions]
+    if val_fraction <= 0:
+        return {dataset_name: kept}
+    held_out = {
+        r.question_id for r in kept if is_validation(r.question_id, val_fraction)
+    }
+    val = [r for r in kept if r.question_id in held_out]
+    parts = {
+        dataset_name: [r for r in kept if r.question_id not in held_out],
+        dataset_name + VAL_SUFFIX: val,
+    }
+    for role in ROLES:
+        role_rows = sorted(
+            (r for r in val if r.role == role), key=lambda r: _stable_key(r.record_id)
+        )
+        if val_per_role_max is not None:
+            role_rows = role_rows[:val_per_role_max]
+        if role_rows:
+            parts[f"{dataset_name}{VAL_SUFFIX}_{role}"] = role_rows
+    return parts
+
+
+def _quantiles(values: Sequence[int]) -> dict[str, float]:
+    if not values:
+        return {}
+    ordered = sorted(values)
+
+    def q(fraction: float) -> float:
+        return float(ordered[min(len(ordered) - 1, int(fraction * len(ordered)))])
+
+    return {
+        "mean": round(sum(ordered) / len(ordered), 1),
+        "p50": q(0.5),
+        "p90": q(0.9),
+        "p99": q(0.99),
+        "max": float(ordered[-1]),
+    }
+
+
+def _trained_chars(row: ShareGPTRow) -> tuple[int, int]:
+    """(assistant chars, all chars) of the rendered row: share of the text
+    that gets loss (observations, prompts and the system block don't)."""
+    segments = render_segments(row)
+    trained = sum(len(text) for text, is_trained in segments if is_trained)
+    return trained, sum(len(text) for text, _ in segments)
+
+
+def dataset_stats(records: Sequence[SFTRecord], data_file: Path) -> dict[str, object]:
+    """Composition and size of one exported part (numbers only, no text)."""
+    by_role: Counter[str] = Counter(r.role for r in records)
+    by_source: Counter[str] = Counter(r.source for r in records)
+    by_kind: Counter[str] = Counter(
+        str(r.metadata.get("kind", "unknown")) for r in records
+    )
+    tokens = [r.n_tokens for r in records if r.n_tokens is not None]
+    tokens_by_role = {
+        role: _quantiles([r.n_tokens for r in records if r.role == role and r.n_tokens])
+        for role in ROLES
+    }
+    browser_calls = [
+        sum(len(m.tool_calls or []) for m in r.messages)
+        for r in records
+        if r.role == "browser"
+    ]
+    trained = total = 0
+    for record in records:
+        try:
+            got, size = _trained_chars(to_sharegpt(record))
+        except ExportError:
+            continue
+        trained, total = trained + got, total + size
+    digest = hashlib.sha256()
+    if data_file.exists():
+        with data_file.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    return {
+        "records": len(records),
+        "questions": len({r.question_id for r in records}),
+        "by_role": dict(by_role),
+        "by_source": dict(by_source),
+        "by_kind": dict(by_kind),
+        "tokens": _quantiles(tokens),
+        "tokens_total": sum(tokens),
+        "tokens_by_role": tokens_by_role,
+        "browser_tool_calls": _quantiles(browser_calls),
+        "trained_char_share": round(trained / total, 4) if total else None,
+        "sha256": digest.hexdigest(),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--records", type=Path, nargs="+", required=True)
@@ -477,6 +618,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=0.0,
         help="share of questions written to <dataset-name>_val instead",
     )
+    parser.add_argument(
+        "--val-per-role-max",
+        type=int,
+        default=300,
+        help="cap of each <dataset-name>_val_<role> set (per-role eval loss)",
+    )
+    parser.add_argument(
+        "--exclude-questions",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="JSONL files whose question_ids (eval sets) are left out entirely",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
@@ -486,19 +640,22 @@ def main(argv: Sequence[str] | None = None) -> None:
             records.extend(
                 SFTRecord.model_validate_json(line) for line in handle if line.strip()
             )
-    parts = {args.dataset_name: records}
-    if args.val_fraction > 0:
-        held_out = {
-            r.question_id
-            for r in records
-            if is_validation(r.question_id, args.val_fraction)
-        }
-        parts = {
-            args.dataset_name: [r for r in records if r.question_id not in held_out],
-            args.dataset_name + VAL_SUFFIX: [
-                r for r in records if r.question_id in held_out
-            ],
-        }
+    excluded: set[str] = set()
+    for path in args.exclude_questions:
+        excluded |= read_question_ids(path)
+    parts = split_parts(
+        records,
+        dataset_name=args.dataset_name,
+        val_fraction=args.val_fraction,
+        val_per_role_max=args.val_per_role_max,
+        exclude_questions=frozenset(excluded),
+    )
+    stats: dict[str, object] = {
+        "excluded_questions": len(excluded),
+        "excluded_records": sum(1 for r in records if r.question_id in excluded),
+        "max_tokens": args.max_tokens,
+        "val_fraction": args.val_fraction,
+    }
     for name, part in parts.items():
         counts = export_records(
             part,
@@ -509,6 +666,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             template_check=not args.skip_template_check,
         )
         logger.info("exported %s %s -> %s", name, json.dumps(counts), args.out_dir)
+        kept_path = args.out_dir / f"{name}.records.jsonl"
+        with kept_path.open(encoding="utf-8") as handle:
+            kept = [
+                SFTRecord.model_validate_json(line) for line in handle if line.strip()
+            ]
+        stats[name] = {
+            "export": counts,
+            **dataset_stats(kept, args.out_dir / f"{name}.jsonl"),
+        }
+    (args.out_dir / "dataset_stats.json").write_text(
+        json.dumps(stats, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":
