@@ -776,8 +776,10 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
         init_tracing,
     )
 
+    from mas_deepr_eden.sft import mcp_patch
     from mas_deepr_eden.sft.recorder import ExchangeRecorder, JsonlSink
 
+    mcp_patch.apply()
     get_memory_strategy(cfg.memory)  # fail fast on an unknown key
     init_tracing(f"{project_name()}-traces")
     spec = ModelSpec(
