@@ -74,7 +74,7 @@ export_ckpt() {  # export_ckpt SRC STEP
   done ) &
 WATCH_PID=$!
 
-export FORCE_TORCHRUN=1 NPROC_PER_NODE=2 NNODES=1
+export FORCE_TORCHRUN=1 NPROC_PER_NODE=${NPROC:-2} NNODES=1   # NPROC=1 + --gres=gpu:rtx6000:1 for smokes
 # If NCCL hangs on PCIe P2P: export NCCL_P2P_DISABLE=1 (smoke: P2P was fine).
 STEP_ARGS=(); [ -n "$SAVE_STEPS" ] && STEP_ARGS=(save_steps="$SAVE_STEPS" eval_steps="$SAVE_STEPS")
 # shellcheck disable=SC2086

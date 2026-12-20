@@ -59,7 +59,8 @@ fi
 start_mcp "$REPO/logs/mcp-eval-$SLURM_JOB_ID.log" || exit 1
 for S in $SETS; do
   test -s "$REPO/runs/data/eval/$S.jsonl" || { echo "missing eval set $S (build-sets)"; continue; }
-  uv run python -m mas_deepr_eden.sft.generate --config "$REPO/sft/configs/eval_gen.yaml" \
+  # OBS_WANDB=0: no per-set live W&B run; metrics go to the eval run below.
+  OBS_WANDB=0 uv run python -m mas_deepr_eden.sft.generate --config "$REPO/sft/configs/eval_gen.yaml" \
     --set prompts="$REPO/runs/data/eval/$S.jsonl" --set out_dir="$STEP_DIR/gen/$S" \
     --set exchanges_path="$STEP_DIR/gen/$S/exchanges.jsonl" \
     --set teacher_base_urls="$URL" --set mcp_server_url="$MCP_URL" \
