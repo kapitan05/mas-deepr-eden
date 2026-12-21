@@ -573,28 +573,21 @@ def read_run_stats(gen_dir: Path) -> dict[str, float]:
     return out
 
 
-def selection_score(metrics: Mapping[str, float], *, graded: bool) -> float | None:
-    """Checkpoint-selection score, fixed before the run (plan step 8).
+def progress_score(metrics: Mapping[str, float], *, graded: bool) -> float | None:
+    """Test-subset progress summary (DR-Tulu style): fixed FRAMES/ResearchQA
+    subsets, same questions at every evaluated checkpoint. Only shows that SFT
+    improves; never used to pick the final model (= end of training).
 
-    No judge: mean of in-domain short acc, FRAMES acc, and answered-with-
-    citation for the two long sets. Graded: in-domain short acc + long
-    judge score, FRAMES acc, ResearchQA rubric score.
+    No judge: FRAMES acc + ResearchQA answered-with-citation. Graded: FRAMES
+    acc + ResearchQA rubric score.
     """
     pre = "graded" if graded else "eval"
-    if graded:
-        keys = (
-            f"{pre}/indomain/short/acc",
-            f"{pre}/indomain/long/score",
-            f"{pre}/frames/short/acc",
-            f"{pre}/research_qa/long/score",
-        )
-    else:
-        keys = (
-            f"{pre}/indomain/short/acc",
-            f"{pre}/frames/short/acc",
-            f"{pre}/indomain/long/answered_cited",
-            f"{pre}/research_qa/long/answered_cited",
-        )
+    keys = (
+        f"{pre}/frames/short/acc",
+        f"{pre}/research_qa/long/score"
+        if graded
+        else f"{pre}/research_qa/long/answered_cited",
+    )
     values = [metrics[k] for k in keys if k in metrics]
     return statistics.mean(values) if len(values) == len(keys) else None
 
@@ -622,9 +615,9 @@ def score_step(step_dir: Path, cfg: EvalConfig) -> dict[str, float]:
         metrics.update(score_set(name, items, records, outcomes, cfg))
         for key, value in read_run_stats(gen_dir).items():
             metrics[f"eval/{name}/run/{key}"] = value
-    select = selection_score(metrics, graded=False)
+    select = progress_score(metrics, graded=False)
     if select is not None:
-        metrics["select/interim"] = select
+        metrics["progress/interim"] = select
     return metrics
 
 
@@ -662,9 +655,9 @@ def grade_step(
                 if "/records/" not in k and "/browser/" not in k
             }
         )
-    select = selection_score(metrics, graded=True)
+    select = progress_score(metrics, graded=True)
     if select is not None:
-        metrics["select/graded"] = select
+        metrics["progress/graded"] = select
     return metrics
 
 
@@ -722,13 +715,13 @@ def read_identity(output_dir: Path | None) -> tuple[str, str] | None:
 
 def prune(eval_root: Path, *, keep: int) -> list[Path]:
     """Delete weights of evaluated checkpoints except the best ``keep`` (by
-    graded, else interim selection score), ``final`` and ``KEEP``-marked."""
+    graded, else interim progress score), ``final`` and ``KEEP``-marked."""
     ranked: list[tuple[float, Path]] = []
     for step_dir in sorted(eval_root.glob("step-*")):
         score = None
         for name, key in (
-            ("graded.json", "select/graded"),
-            ("metrics.json", "select/interim"),
+            ("graded.json", "progress/graded"),
+            ("metrics.json", "progress/interim"),
         ):
             path = step_dir / name
             if path.exists():

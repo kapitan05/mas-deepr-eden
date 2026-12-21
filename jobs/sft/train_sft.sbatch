@@ -3,8 +3,10 @@
 # (sft/configs/qwen3-4b-sft.yaml). Auto-resumes from the last checkpoint in
 # OUTPUT_DIR (overwrite_output_dir=false); stops cleanly before the 1-day
 # limit -> resubmit (or pre-submit: sbatch --dependency=afterany:<id> ...).
-# Every checkpoint is exported for evals (OUTPUT_DIR/evals/step-N/READY);
-# run jobs/sft/eval_watch.sh on the login node to evaluate them.
+# Eval weights (OUTPUT_DIR/evals/step-N/READY, KEEP): the first checkpoint
+# at or past each epoch in EXPORT_EPOCHS, plus the final model. They are
+# evaluated after training (jobs/sft/eval_watch.sh, login node), DR-Tulu
+# style: fixed test-benchmark subsets, progress only, final = last step.
 #   python -m mas_deepr_eden.sft.export_llamafactory ... --out-dir $DATA_DIR
 #   sbatch jobs/sft/train_sft.sbatch
 # Pilot: OUTPUT_DIR=runs/sft/pilot SAVE_STEPS=20 \
@@ -27,6 +29,7 @@ case "$DATA_DIR" in /*) ;; *) DATA_DIR=$REPO/$DATA_DIR ;; esac
 case "$OUTPUT_DIR" in /*) ;; *) OUTPUT_DIR=$REPO/$OUTPUT_DIR ;; esac
 SAVE_STEPS=${SAVE_STEPS:-}        # = eval_steps; from the pilot's steps/epoch
 EXTRA_ARGS=${EXTRA_ARGS:-}        # more key=value overrides for llamafactory-cli
+EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}  # + final -> 3 evaluated checkpoints (5 epochs)
 LF=$REPO/sft/llama-factory
 # Pinned: 885a4ca is the commit whose render + loss mask was verified (ledger P1).
 LF_REV=${LF_REV:-885a4ca}
@@ -63,13 +66,19 @@ export_ckpt() {  # export_ckpt SRC STEP
   mkdir -p "$d"
   cp "$1"/*.safetensors "$d"/ 2>/dev/null || return 1
   cp "$1"/*.json "$1"/*.txt "$1"/*.jinja "$d"/ 2>/dev/null
-  touch "$d/READY"; echo "$(date +%T) exported $(basename "$1") -> evals/step-$2"
+  touch "$d/KEEP" "$d/READY"; echo "$(date +%T) exported $(basename "$1") -> evals/step-$2"
 }
+ckpt_epoch() { python -c "import json,sys;print(int(json.load(open(sys.argv[1]))['epoch']+1e-6))" "$1/trainer_state.json" 2>/dev/null; }
 ( while sleep 60; do
     for c in "$OUTPUT_DIR"/checkpoint-*; do
       [ -f "$c/trainer_state.json" ] || continue
       age=$(( $(date +%s) - $(stat -c %Y "$c/trainer_state.json") ))
-      [ "$age" -ge 60 ] && export_ckpt "$c" "${c##*-}"
+      [ "$age" -ge 60 ] || continue
+      ep=$(ckpt_epoch "$c"); [ -n "$ep" ] || continue
+      for E in $EXPORT_EPOCHS; do   # first checkpoint at/after epoch E
+        [ "$ep" -ge "$E" ] && [ ! -f "$OUTPUT_DIR/evals/epoch-$E" ] || continue
+        export_ckpt "$c" "${c##*-}" && echo "${c##*-}" > "$OUTPUT_DIR/evals/epoch-$E"
+      done
     done
   done ) &
 WATCH_PID=$!
@@ -92,7 +101,7 @@ if [ $RC -eq 0 ]; then
   LAST=$(python -c "import json,sys;print(json.load(open(sys.argv[1]))['global_step'])" \
     "$OUTPUT_DIR/trainer_state.json" 2>/dev/null)
   if [ -n "$LAST" ]; then
-    export_ckpt "$OUTPUT_DIR" "$LAST"; touch "$OUTPUT_DIR/evals/step-$LAST/KEEP"
+    export_ckpt "$OUTPUT_DIR" "$LAST"
   fi
   touch "$OUTPUT_DIR/TRAIN_DONE"; echo "training finished -> $OUTPUT_DIR (final step $LAST)"
 else

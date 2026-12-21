@@ -29,7 +29,7 @@ case "$SFT_OUT" in /*) ;; *) SFT_OUT=$REPO/$SFT_OUT ;; esac
 MODEL=${MODEL:-$STEP_DIR}                       # HF id for the base model (step 0)
 DATA_DIR=${DATA_DIR:-$REPO/runs/data/sft}
 VAL_RECORDS=${VAL_RECORDS:-$DATA_DIR/mas_deepr_sft_val.records.jsonl}
-SETS=${SETS:-indomain frames research_qa}
+SETS=${SETS:-frames research_qa}   # fixed test subsets (indomain: optional)
 EVAL_CFG=$REPO/sft/configs/eval_ckpt.yaml
 mkdir -p "$STEP_DIR"
 . "$REPO/jobs/sft/_mas_env.sh"

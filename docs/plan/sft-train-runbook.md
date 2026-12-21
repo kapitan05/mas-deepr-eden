@@ -44,13 +44,15 @@ Deviations from DR-Tulu:
    - Read the tokens/s, steps/epoch and peak memory.
    - Check that the per-role eval loss is logged in W&B.
    - Test resume: kill after a save, then resubmit.
-   - **Go if** in-domain short accuracy and tool-call validity are at least the step-0 values, with no rise in invented tools or leaks. Otherwise compare lr 1e-5.
+   - **Go if** val loss (per role) falls and tool-call validity on the probe is at least the step-0 value, with no rise in invented tools or leaks. Otherwise compare lr 1e-5.
 6. **Full run:** `sbatch jobs/sft/train_sft.sbatch`. Chain with `sbatch --dependency=afterany:<id> jobs/sft/train_sft.sbatch`.
    - Login node: `nohup jobs/sft/eval_watch.sh runs/sft/qwen3-4b > logs/eval-watch.log 2>&1 &`
-   - It submits one eval per checkpoint (one at a time per run) and a judge grading job every 3 scored checkpoints and at the end.
-7. **Choose the checkpoint.** Take the best `select/graded`; on a tie, take the later checkpoint.
-   - `select/graded` = mean of in-domain short accuracy, in-domain long judge score, FRAMES accuracy and ResearchQA rubric score.
-   - Then run the full benchmarks for that checkpoint, the base model and the teacher.
+   - During training: only the in-trainer val loss per role (overfitting check). Nothing else uses the GPUs.
+   - The train job exports eval weights at epochs `EXPORT_EPOCHS` (default 1 and 3) plus the final model.
+   - After `TRAIN_DONE`, the watcher evaluates step 0 (base) and those 3 checkpoints, one at a time, then submits one judge grading job.
+7. **Final model = last step** (DR-Tulu: no checkpoint selection, so no choosing on test data).
+   - Evals use fixed test-benchmark subsets (FRAMES 100, ResearchQA 100), same questions each time, as in DR-Tulu's ablations. `progress/graded` = mean of FRAMES accuracy and ResearchQA rubric score; it only shows that SFT improves.
+   - Then run the full benchmarks for the final model, the base model and the teacher.
 
 ## Where things are
 - **Training:** W&B run `<run>` (id in `OUTPUT_DIR/wandb_run.json`). It logs config, git revisions, versions, `data/*` stats, a dataset artifact reference, and `data/samples_trained_green` (trained spans highlighted).
@@ -58,7 +60,7 @@ Deviations from DR-Tulu:
   - `probe/<role>/*`: next-turn validity;
   - `eval/<set>/*`: no judge;
   - `graded/<set>/*`: judge;
-  - `select/*`: selection scores.
+  - `progress/*`: test-subset progress (not used for selection).
 - **Per checkpoint:** `OUTPUT_DIR/evals/step-N/` holds `probe.json`, `gen/<set>/` (records, exchanges), `metrics.json` and `graded.json`.
-  - Weights are pruned to the best 2, plus any checkpoint with a `KEEP` file (the final model gets one).
+  - All exported eval weights are `KEEP`-marked (3 × 8 GB).
 - **Storage:** one full ZeRO-3 checkpoint is about 56 GB (`save_total_limit: 1`); each eval copy is about 8 GB. Watch the Lustre quota; `~/hf` is 86 GB.

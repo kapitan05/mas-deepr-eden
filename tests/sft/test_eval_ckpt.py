@@ -14,11 +14,11 @@ from mas_deepr_eden.sft.eval_ckpt import (
     indomain_set,
     main,
     probe_cases,
+    progress_score,
     prune,
     question_to_item,
     score_probe,
     score_step,
-    selection_score,
     step_of,
 )
 from mas_deepr_eden.sft.export_llamafactory import is_validation
@@ -170,18 +170,18 @@ def test_score_step_counts_missing_questions_as_wrong(tmp_path: Path) -> None:
         metrics["eval/indomain/short/score"]
     )
     assert metrics["probe/all/n"] == 3.0
-    assert "select/interim" not in metrics  # frames / research_qa missing
+    assert "progress/interim" not in metrics  # frames / research_qa missing
 
 
-def test_selection_score_needs_every_part() -> None:
+def test_progress_score_needs_every_part() -> None:
     parts = {
-        "eval/indomain/short/acc": 0.4,
-        "eval/frames/short/acc": 0.2,
-        "eval/indomain/long/answered_cited": 0.9,
-        "eval/research_qa/long/answered_cited": 0.7,
+        "eval/frames/short/acc": 0.4,
+        "eval/research_qa/long/answered_cited": 0.8,
+        "eval/indomain/short/acc": 0.0,  # not part of the score
     }
-    assert selection_score(parts, graded=False) == pytest.approx(0.55)
-    assert selection_score({}, graded=True) is None
+    assert progress_score(parts, graded=False) == pytest.approx(0.6)
+    assert progress_score({"eval/frames/short/acc": 0.4}, graded=False) is None
+    assert progress_score({}, graded=True) is None
 
 
 def test_prune_keeps_best_final_and_marked(tmp_path: Path) -> None:
@@ -190,12 +190,12 @@ def test_prune_keeps_best_final_and_marked(tmp_path: Path) -> None:
         d = root / f"step-{step}"
         d.mkdir(parents=True)
         (d / "model.safetensors").write_text("w")
-        (d / "metrics.json").write_text(json.dumps({"select/interim": score}))
+        (d / "metrics.json").write_text(json.dumps({"progress/interim": score}))
     (root / "step-400" / "KEEP").write_text("")
     final = root / "step-600-final"
     final.mkdir()
     (final / "model.safetensors").write_text("w")
-    (final / "metrics.json").write_text(json.dumps({"select/interim": 0.0}))
+    (final / "metrics.json").write_text(json.dumps({"progress/interim": 0.0}))
     prune(root, keep=2)
     left = sorted(p.parent.name for p in root.glob("*/model.safetensors"))
     assert left == ["step-200", "step-300", "step-400", "step-600-final"]
