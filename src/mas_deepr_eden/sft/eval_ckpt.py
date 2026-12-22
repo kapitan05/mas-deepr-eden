@@ -434,6 +434,21 @@ def _threshold(item: PromptItem, cfg: EvalConfig) -> float:
     )
 
 
+_NOT_GRADED = frozenset({"ungraded", "no_judge"})
+
+
+def _counted_score(
+    outcome: Scored | str | None, item: PromptItem, *, judged: bool
+) -> float | None:
+    """Score a question counts with, or None when it is left out (long
+    answer and no judge ran on it). Short: anything not scored is 0."""
+    if isinstance(outcome, Scored):
+        return None if outcome.method in _NOT_GRADED else outcome.score
+    if item.kind == "short_form" or (judged and outcome not in _NOT_GRADED):
+        return 0.0
+    return None
+
+
 async def _scores(
     trajectories: Sequence[Trajectory],
     items: Mapping[str, PromptItem],
@@ -475,8 +490,15 @@ def score_set(
     cfg: EvalConfig,
     *,
     prefix: str = "eval",
+    judged: bool = False,
 ) -> dict[str, float]:
-    """Metrics of one eval set. Questions that never ran count as 0."""
+    """Metrics of one eval set. Questions that never ran count as 0.
+
+    Long answers get a score only from a judge: without one (``judged``
+    False) they are left out of ``long/score``; with one, a long question
+    that failed or never ran counts 0 (else a checkpoint that breaks on most
+    of ResearchQA would outscore a sound one).
+    """
     out: dict[str, float] = {}
     trajectories = {t.question_id: t for t in reversed(group_trajectories(records))}
     planned = list(items.values())
@@ -510,9 +532,8 @@ def score_set(
         cited: list[float] = []
         for item in group:
             outcome = outcomes.get(item.question_id)
-            score = outcome.score if isinstance(outcome, Scored) else 0.0
-            method = outcome.method if isinstance(outcome, Scored) else None
-            if method not in ("ungraded", None) or kind == "short":
+            score = _counted_score(outcome, item, judged=judged)
+            if score is not None:
                 scores.append(score)
                 correct.append(float(score >= _threshold(item, cfg)))
             trajectory = trajectories.get(item.question_id)
@@ -526,11 +547,9 @@ def score_set(
 
     by_source: defaultdict[str, list[float]] = defaultdict(list)
     for item in planned:
-        outcome = outcomes.get(item.question_id)
-        if isinstance(outcome, Scored) and outcome.method != "ungraded":
-            by_source[item.source].append(outcome.score)
-        elif item.kind == "short_form":
-            by_source[item.source].append(0.0)
+        score = _counted_score(outcomes.get(item.question_id), item, judged=judged)
+        if score is not None:
+            by_source[item.source].append(score)
     for source, values in by_source.items():
         out[f"{p}/by_source/{source}"] = statistics.mean(values)
 
@@ -650,7 +669,7 @@ def grade_step(
             {
                 k: v
                 for k, v in score_set(
-                    name, items, records, outcomes, cfg, prefix="graded"
+                    name, items, records, outcomes, cfg, prefix="graded", judged=True
                 ).items()
                 if "/records/" not in k and "/browser/" not in k
             }
@@ -800,11 +819,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step_dir is not None:
         steps = [args.step_dir]
     elif args.eval_root is not None:
+        # grade: only evals that finished (scored -> metrics.json); a
+        # half-run gen/ would bake failures into graded.json.
+        need = "metrics.json" if args.command == "grade" else "gen"
         target = "graded.json" if args.command == "grade" else "metrics.json"
         steps = [
             d
             for d in sorted(args.eval_root.glob("step-*"), key=step_of)
-            if (d / "gen").exists() and not (d / target).exists()
+            if (d / need).exists() and not (d / target).exists()
         ]
     else:
         parser.error("need --step-dir or --eval-root")

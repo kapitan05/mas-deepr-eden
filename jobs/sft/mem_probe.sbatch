@@ -40,6 +40,7 @@ for M in Qwen/Qwen3-4B-Instruct-2507 Qwen/Qwen3-8B; do
       model_name_or_path=$M dataset=long dataset_dir=$D output_dir=$OUT $X cutoff_len=$L \
       max_steps=3 num_train_epochs=1 gradient_accumulation_steps=1 save_steps=100000 \
       report_to=none overwrite_output_dir=true logging_steps=1 plot_loss=false \
+      eval_dataset=null eval_strategy='"no"' \
       > $LOCAL/run.log 2>&1
     RC=$?; kill $MON 2>/dev/null
     P0=$(awk '{print $1}' $PK | sort -n | tail -1); P1=$(awk '{print $2}' $PK | sort -n | tail -1)

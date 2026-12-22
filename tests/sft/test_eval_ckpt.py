@@ -18,10 +18,12 @@ from mas_deepr_eden.sft.eval_ckpt import (
     prune,
     question_to_item,
     score_probe,
+    score_set,
     score_step,
     step_of,
 )
 from mas_deepr_eden.sft.export_llamafactory import is_validation
+from mas_deepr_eden.sft.filter import Scored, group_trajectories
 from mas_deepr_eden.sft.schema import ChatMessage, PromptItem, SFTRecord
 from tests.sft.test_filter import _item, _rec, _trajectory
 
@@ -171,6 +173,31 @@ def test_score_step_counts_missing_questions_as_wrong(tmp_path: Path) -> None:
     )
     assert metrics["probe/all/n"] == 3.0
     assert "progress/interim" not in metrics  # frames / research_qa missing
+
+
+def test_graded_long_failures_count_zero() -> None:
+    """Judged: a long question that failed or never ran scores 0, not skipped
+    (1 x 0.8 + 3 failures = 0.2, not 0.8). No judge: no long score at all."""
+    items = {q: _item(q, None, source="research_qa") for q in ("a", "b", "c", "d")}
+    records = [
+        r
+        for q in ("a", "b", "c")
+        for r in _trajectory(q, "See https://x.org", source="research_qa")
+    ]
+    ran = {t.question_id: t for t in group_trajectories(records)}
+    judged: dict[str, Scored | str] = {
+        "a": Scored(ran["a"], 0.8, "rubrics"),
+        "b": "no_synthesizer",
+        "c": "grading_error",
+    }  # d never ran
+    cfg = EvalConfig()
+    graded = score_set("research_qa", items, records, judged, cfg, judged=True)
+    assert graded["eval/research_qa/long/score"] == pytest.approx(0.2)
+    assert graded["eval/research_qa/by_source/research_qa"] == pytest.approx(0.2)
+    no_judge: dict[str, Scored | str] = {"a": "no_judge", "b": "no_synthesizer"}
+    interim = score_set("research_qa", items, records, no_judge, cfg)
+    assert "eval/research_qa/long/score" not in interim
+    assert "eval/research_qa/by_source/research_qa" not in interim
 
 
 def test_progress_score_needs_every_part() -> None:

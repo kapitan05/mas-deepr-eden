@@ -204,6 +204,7 @@ def log_metadata(
     dataset_name: str,
     revisions: dict[str, str],
     n_samples: int,
+    cli_args: str = "",
 ) -> None:
     import yaml
 
@@ -225,6 +226,8 @@ def log_metadata(
         resume="allow",
         config={
             "train": train_cfg,
+            # key=value overrides on top of the YAML (pilot max_samples, ...)
+            "cli_overrides": cli_args.split(),
             "git": revisions,
             "versions": package_versions(),
             "dataset_name": dataset_name,
@@ -268,6 +271,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lf-rev")
     parser.add_argument("--prefix", default="sft-qwen3-4b")
     parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument(
+        "--cli-args", default="", help="llamafactory-cli key=value overrides"
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 
@@ -288,6 +294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dataset_name=args.dataset_name,
                 revisions=git_revisions(args.repo, args.lf_rev),
                 n_samples=args.samples,
+                cli_args=args.cli_args,
             )
             identity = identity.model_copy(update={"meta_logged": True})
             save_identity(args.output_dir, identity)

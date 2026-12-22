@@ -17,6 +17,7 @@ from mas_deepr_eden.sft.export_llamafactory import (
     load_tokenizer,
     main,
     render_qwen3_nothink,
+    split_parts,
     to_sharegpt,
 )
 from mas_deepr_eden.sft.schema import (
@@ -424,3 +425,27 @@ def test_per_role_val_sets_are_capped_and_eval_questions_excluded(
     assert train["by_kind"] == {"short_form": train["records"]}
     assert 0 < train["trained_char_share"] < 1
     assert len(train["sha256"]) == 64
+
+
+def test_train_part_is_question_shuffled_and_stable() -> None:
+    """Generation writes source blocks; LF max_samples takes a prefix
+    unshuffled -> the train part must mix sources, keep questions whole."""
+    records = [
+        record.model_copy(
+            update={
+                "question_id": f"{source}-{i}",
+                "record_id": f"{source}-{i}:{record.role}:0",
+                "source": source,
+            }
+        )
+        for source in ("2wiki", "bioasq", "musique", "openscholar")
+        for i in range(50)
+        for record in (_browser_record(), _manager_record())
+    ]
+    train = split_parts(records)["mas_deepr_sft"]
+    assert len(train) == len(records)
+    assert len({r.source for r in train[:40]}) == 4  # a prefix mixes sources
+    questions = [r.question_id for r in train]
+    assert all(questions[k] == questions[k + 1] for k in range(0, len(train), 2))
+    again = split_parts(list(reversed(records)))["mas_deepr_sft"]
+    assert [r.record_id for r in again] == [r.record_id for r in train]

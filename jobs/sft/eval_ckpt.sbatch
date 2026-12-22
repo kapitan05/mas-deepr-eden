@@ -57,6 +57,7 @@ fi
 
 # -- 2. agentic runs (resumable: done questions are skipped on resubmit)
 start_mcp "$REPO/logs/mcp-eval-$SLURM_JOB_ID.log" || exit 1
+FAILED=""
 for S in $SETS; do
   test -s "$REPO/runs/data/eval/$S.jsonl" || { echo "missing eval set $S (build-sets)"; continue; }
   # OBS_WANDB=0: no per-set live W&B run; metrics go to the eval run below.
@@ -64,9 +65,14 @@ for S in $SETS; do
     --set prompts="$REPO/runs/data/eval/$S.jsonl" --set out_dir="$STEP_DIR/gen/$S" \
     --set exchanges_path="$STEP_DIR/gen/$S/exchanges.jsonl" \
     --set teacher_base_urls="$URL" --set mcp_server_url="$MCP_URL" \
-    --set run_id="eval-$(basename "$STEP_DIR")-$S" || echo "generate $S rc=$?"
+    --set run_id="eval-$(basename "$STEP_DIR")-$S"
+  RC=$?; [ $RC -eq 0 ] || { echo "generate $S rc=$RC"; FAILED="$FAILED $S"; }
 done
 cleanup_pids "${PIDS[@]}"; PIDS=()
+# rc 2 (aborted: server down) / 3 (stopped) / crash = questions not run. Do not
+# score: they would count 0 and metrics.json would block a rerun. Resubmit the
+# same command; done questions are skipped.
+[ -z "$FAILED" ] || { echo "generate incomplete:$FAILED -> not scored; resubmit"; exit 1; }
 
 # -- 3. score (no judge) + W&B, 4. prune weights
 uv run python -m mas_deepr_eden.sft.eval_ckpt score --config "$EVAL_CFG" \

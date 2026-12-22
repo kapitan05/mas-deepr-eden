@@ -64,5 +64,9 @@ max_grad_norm: 1.0
 optim: adamw_torch
 seed: 42
 bf16: true
-gradient_checkpointing: true
+# Gradient checkpointing is ON via LLaMA-Factory (disable_gradient_checkpointing:
+# false, its default). Do NOT add HF `gradient_checkpointing: true`: then
+# transformers 5.17 calls LF's patched gradient_checkpointing_enable() again
+# with every_n_layers= -> TypeError at startup with clean LF 885a4ca
+# (sft-smoke 1965511/1968307).
 ddp_timeout: 3600

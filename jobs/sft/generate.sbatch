@@ -105,7 +105,8 @@ export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
 (cd "$SRC" && uv sync --frozen) || exit 1
 MAS_DIR=$HOME/mas-deepr; [ -n "${CODE_REV:-}" ] && MAS_DIR=$LOCAL/mas-deepr
 [ -d "$MAS_DIR" ] || git clone -q https://github.com/kapitan05/mas-deepr.git "$MAS_DIR"
-(cd "$MAS_DIR" && git fetch -q && git checkout -q "$MAS_DEEPR_REV") || exit 1
+[ "$(git -C "$MAS_DIR" rev-parse HEAD 2>/dev/null)" = "$MAS_DEEPR_REV" ] \
+  || (cd "$MAS_DIR" && git fetch -q && git checkout -q "$MAS_DEEPR_REV") || exit 1
 echo "mas-deepr rev $MAS_DEEPR_REV"
 # Test an unpushed mas-deepr: MAS_DEEPR_SRC=<dir>/src shadows the locked one.
 if [ -n "${MAS_DEEPR_SRC:-}" ]; then

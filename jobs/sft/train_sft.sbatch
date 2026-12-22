@@ -68,16 +68,29 @@ cd "$SRC"
 mkdir -p "$HOME_OUT/evals" "$HOME_OUT/resume" "$NODE_OUT"
 df -h /tmp | tail -1
 # -- resume: node-local checkpoint if this node has one, else the home copy
-latest() { ls -d "$1"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -t- -k2 -n | tail -1; }
+# sort -V: paths hold '-' (mrazantsau-sft), so sort -t- -k2 -n was lexicographic.
+latest() { ls -d "$1"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -V | tail -1; }
+# A save cut by a kill leaves checkpoint-N without trainer_state.json (HF
+# writes it last). HF get_last_checkpoint takes the highest N regardless ->
+# resume would crash; drop it so the previous complete checkpoint is used.
+for c in "$NODE_OUT"/checkpoint-*; do
+  [ -d "$c" ] && [ ! -f "$c/trainer_state.json" ] || continue
+  echo "$(date +%T) removing incomplete $(basename "$c") (save was cut)"; rm -rf "$c"
+done
+rm -rf "$NODE_OUT/.restore"
 if [ -z "$(latest "$NODE_OUT")" ] && [ -n "$(latest "$HOME_OUT/resume")" ]; then
   C=$(latest "$HOME_OUT/resume")
   echo "$(date +%T) restoring $(basename "$C") from home -> node"
-  cp -r "$C" "$NODE_OUT"/ || { echo "restore failed"; exit 1; }
+  # Via a hidden name: LF only resumes from a fully copied checkpoint-N.
+  cp -r "$C" "$NODE_OUT/.restore" && mv "$NODE_OUT/.restore" "$NODE_OUT/$(basename "$C")" \
+    || { echo "restore failed"; rm -rf "$NODE_OUT/.restore"; exit 1; }
 fi
 # -- W&B: one run per RUN across chained jobs (+ metadata on first job)
 export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} WANDB_DIR=$LOCAL/wandb
+STEP_ARGS=(); [ -n "$SAVE_STEPS" ] && STEP_ARGS=(save_steps="$SAVE_STEPS" eval_steps="$SAVE_STEPS")
 python -m mas_deepr_eden.sft.wandb_meta --output-dir "$HOME_OUT" \
   --data-dir "$DATA_DIR" --config "$CFG" --repo "$SRC" --lf-rev "$LF_REV" \
+  --prefix "sft-$RUN" --cli-args "${STEP_ARGS[*]} $EXTRA_ARGS nproc=${NPROC:-2}" \
   > "$HOME_OUT/wandb.env" || { echo "wandb_meta failed"; exit 1; }
 set -a; . "$HOME_OUT/wandb.env"; set +a
 echo "W&B run $WANDB_RUN_ID (evals: $SFT_EVAL_RUN_ID)"
@@ -129,16 +142,35 @@ WATCH_PID=$!
 
 export FORCE_TORCHRUN=1 NPROC_PER_NODE=${NPROC:-2} NNODES=1   # NPROC=1 + --gres=gpu:rtx6000:1 for smokes
 # If NCCL hangs on PCIe P2P: export NCCL_P2P_DISABLE=1 (smoke: P2P was fine).
-STEP_ARGS=(); [ -n "$SAVE_STEPS" ] && STEP_ARGS=(save_steps="$SAVE_STEPS" eval_steps="$SAVE_STEPS")
+# Own process group (setsid; no fork: a background job of a non-interactive
+# shell is no group leader, so $! is the group id): llamafactory-cli runs
+# torchrun via subprocess.run and does not pass SIGTERM on, so killing only its
+# pid left torchrun + workers training (and saving) until Slurm's SIGKILL.
 # shellcheck disable=SC2086
-llamafactory-cli train "$CFG" dataset_dir="$DATA_DIR" output_dir="$NODE_OUT" \
+setsid llamafactory-cli train "$CFG" dataset_dir="$DATA_DIR" output_dir="$NODE_OUT" \
   deepspeed="$SRC/sft/configs/ds_z3.json" run_name="$SFT_RUN_NAME" \
   "${STEP_ARGS[@]}" $EXTRA_ARGS &
 TPID=$!
-# Pre-timeout signal (15 min left): stop training and exit -> resubmit. A copy
-# the watcher already started keeps running (if cut, the older home copy stays). Resubmitting with
-# -w <this node> resumes from the node-local checkpoint (fastest, always newest).
-trap 'kill $TPID 2>/dev/null; sleep 30; kill $WATCH_PID 2>/dev/null; echo "stopped on $(hostname); resubmit (no sbatch on compute nodes): sbatch -w $(hostname) --dependency=afterany:$SLURM_JOB_ID jobs/sft/train_sft.sbatch"; exit 0' USR1
+saving() {  # a checkpoint-N without trainer_state.json is being written
+  local c; for c in "$NODE_OUT"/checkpoint-*; do
+    [ -d "$c" ] && [ ! -f "$c/trainer_state.json" ] && return 0
+  done; return 1
+}
+# Pre-timeout signal (15 min left): let a running save finish (<=10 min), then
+# stop the whole group and exit -> resubmit. A cut save is dropped at the next
+# start; a cut home copy leaves the older one. Resubmitting with -w <this node>
+# resumes from the node-local checkpoint (fastest, always newest).
+stop_training() {
+  local t=0
+  while saving && [ $t -lt 600 ]; do sleep 10; t=$((t + 10)); done
+  [ $t -gt 0 ] && echo "$(date +%T) waited ${t}s for a checkpoint save"
+  kill -TERM -- -"$TPID" 2>/dev/null
+  for _ in $(seq 24); do kill -0 -- -"$TPID" 2>/dev/null || break; sleep 5; done
+  kill -KILL -- -"$TPID" 2>/dev/null; kill "$WATCH_PID" 2>/dev/null
+  echo "stopped on $(hostname); resubmit (no sbatch on compute nodes): sbatch -w $(hostname) --dependency=afterany:$SLURM_JOB_ID jobs/sft/train_sft.sbatch"
+  exit 0
+}
+trap stop_training USR1
 wait $TPID; RC=$?
 while [ $RC -gt 128 ] && kill -0 $TPID 2>/dev/null; do wait $TPID; RC=$?; done
 sleep 70; kill $WATCH_PID 2>/dev/null   # let the watcher handle the last checkpoint

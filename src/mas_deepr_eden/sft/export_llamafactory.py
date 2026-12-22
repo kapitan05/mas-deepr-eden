@@ -508,18 +508,28 @@ def split_parts(
     role, to ``<name>_val_<role>`` (at most ``val_per_role_max`` records each,
     a stable sample) -- one eval loss per role in LLaMA-Factory
     (``eval_on_each_dataset``).
+
+    The training part is in stable hash order of question (records of one
+    question together): generation writes source by source, and
+    LLaMA-Factory's ``max_samples`` takes the first N rows unshuffled, so a
+    pilot on a prefix would otherwise see one source only. Hash order makes
+    any prefix a random sample of whole questions; full training shuffles
+    every epoch anyway.
     """
     kept = [r for r in records if r.question_id not in exclude_questions]
-    if val_fraction <= 0:
-        return {dataset_name: kept}
     held_out = {
-        r.question_id for r in kept if is_validation(r.question_id, val_fraction)
+        r.question_id
+        for r in kept
+        if val_fraction > 0 and is_validation(r.question_id, val_fraction)
     }
+    train = sorted(
+        (r for r in kept if r.question_id not in held_out),
+        key=lambda r: (_stable_key(r.question_id, seed=1), r.record_id),
+    )
+    if val_fraction <= 0:
+        return {dataset_name: train}
     val = [r for r in kept if r.question_id in held_out]
-    parts = {
-        dataset_name: [r for r in kept if r.question_id not in held_out],
-        dataset_name + VAL_SUFFIX: val,
-    }
+    parts = {dataset_name: train, dataset_name + VAL_SUFFIX: val}
     for role in ROLES:
         role_rows = sorted(
             (r for r in val if r.role == role), key=lambda r: _stable_key(r.record_id)

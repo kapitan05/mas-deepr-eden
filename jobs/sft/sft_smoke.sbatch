@@ -42,6 +42,7 @@ cd "$REPO"
 FORCE_TORCHRUN=1 NPROC_PER_NODE=2 NNODES=1 llamafactory-cli train sft/configs/qwen3-4b-sft.yaml \
   model_name_or_path=Qwen/Qwen3-0.6B dataset=toy dataset_dir=$D output_dir=$LOCAL/out \
   deepspeed=$REPO/sft/configs/ds_z3.json max_steps=8 num_train_epochs=1 cutoff_len=2048 \
-  gradient_accumulation_steps=2 save_steps=1000 report_to=none overwrite_output_dir=true
+  gradient_accumulation_steps=2 save_steps=1000 report_to=none overwrite_output_dir=true \
+  eval_dataset=null eval_strategy='"no"'   # toy data has no val sets; quoted: bare no = YAML false
 RC=$?; echo "llamafactory rc=$RC"; ls $LOCAL/out 2>/dev/null | head
 exit $RC

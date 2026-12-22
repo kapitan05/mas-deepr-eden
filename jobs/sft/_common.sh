@@ -12,6 +12,10 @@ if [ ! -d "$UV_CACHE_DIR" ]; then  # first job here: start from the fullest old 
     && cp -al "$OLD_CACHE" "$UV_CACHE_DIR.$$" && mv -T "$UV_CACHE_DIR.$$" "$UV_CACHE_DIR"
 fi
 export HF_HOME=$HOME/hf                  # weights persist on Lustre
+# datasets' arrow caches + .filelock files stay node-local: on Lustre they hung
+# load_dataset on a dead OST and eat the 200k-file quota (LF re-tokenizes each
+# run anyway: overwrite_cache). Explicit, so it ignores later HF_HOME changes.
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$LOCAL/hf-datasets}
 export WANDB_DIR=$REPO/runs/wandb; mkdir -p "$WANDB_DIR"   # W&B local files (gitignored runs/)
 export PLAYWRIGHT_BROWSERS_PATH=$HOME/pw-browsers   # crawl4ai Chromium (fetch_page)
 export LD_LIBRARY_PATH=$HOME/chromium-libs/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}   # Chromium libs (no root)
