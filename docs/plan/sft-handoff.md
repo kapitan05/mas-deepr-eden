@@ -56,11 +56,19 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
   - Direct ssh to compute nodes is refused.
 - Cluster: stud-2/3 have 2× RTX PRO 6000 96 GB each. stud-1 is CPU only (drained 2026-12-22). 1-day job limit. Never use the 08-dyp account. The other users' 1-GPU jobs are ahead in the queue.
 
+## Review fixes (2026-12-22, commit c9ba877)
+- LF clean 885a4ca + HF `gradient_checkpointing: true` crashed (`every_n_layers`): key removed, LF enables GC itself.
+- Export: train part in hash order of question, so a pilot `max_samples` prefix mixes sources (generation order is source blocks).
+- Graded evals: failed/unrun long-form questions count 0 (were skipped). Grade only steps with `metrics.json`; eval job does not score after a failed generate.
+- `train_sft.sbatch`: training in its own process group; USR1 waits for a running save (<=10 min), stops the whole group; incomplete `checkpoint-*` (no `trainer_state.json`) dropped at start; restore via hidden dir; `latest()` used a broken sort.
+- Node-local `HF_DATASETS_CACHE` and mas-deepr clone; grade job submitted with singleton; smoke/mem_probe disable eval (`eval_strategy='"no"'`: bare `no` is YAML false).
+- Eden HDD pool: `setstripe -p SSD` had been set only on top dirs; old subdirs (`jobs/sft`, `src`, `sft/configs`, ...) kept HDD and their files sat on OST 200-203. Reads hung even with the OST shown FULL (OST 201 EVICTED). All dirs under `~/mas-deepr-eden` and `~/hf` now default SSD; the 299 HDD files were moved (rename only) to `~/hdd-quarantine/` and restored from git + the Mac backup. Old probe/pilot outputs under `runs/gen` still sit on HDD (unused).
+
 ## Queue (2026-12-22)
 | Job | What |
 |---|---|
 | 2070934 | Generation |
-| 2070939 | Smoke train: 0.6B, 30 steps; tests W&B, per-role validation loss, eval export, resume copy, HF push |
+| 2070940 | Smoke train (new script): 0.6B, 30 steps, `EXPORT_EPOCHS=0`; tests GC fix, W&B, per-role validation loss, mid-run + final export, resume copy, HF push |
 | 2070938 | Eden cleanup |
 | 2070935 | Old du job stuck COMPLETING on stud-2 (needs admins) |
 
