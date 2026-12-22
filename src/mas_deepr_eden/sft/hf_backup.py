@@ -1,4 +1,5 @@
-"""Off-cluster backup of job outputs to a PRIVATE Hugging Face dataset repo.
+"""Off-cluster backup of job outputs to a PRIVATE Hugging Face repo (dataset
+for generated data, model for SFT weights; free plan: 100 GB private storage).
 
 Eden's Lustre home can hang for hours (2026-12-20..22), so jobs write to
 node-local disk and push their outputs here; restore anywhere with
@@ -34,13 +35,14 @@ def push(
     repo: str,
     path_in_repo: str,
     patterns: list[str] | None,
+    repo_type: str = "dataset",
 ) -> None:
-    """Create the private dataset repo if needed and upload ``folder``."""
-    api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+    """Create the private repo if needed and upload ``folder``."""
+    api.create_repo(repo, repo_type=repo_type, private=True, exist_ok=True)
     api.upload_folder(
         folder_path=folder,
         repo_id=repo,
-        repo_type="dataset",
+        repo_type=repo_type,
         path_in_repo=path_in_repo,
         allow_patterns=patterns,
         commit_message=f"backup {path_in_repo} {time.strftime('%F %T')}",
@@ -57,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True, help="<user>/<dataset name>")
     parser.add_argument("--path-in-repo", required=True)
     parser.add_argument("--allow", nargs="*", default=None, help="glob patterns")
+    parser.add_argument("--repo-type", choices=("dataset", "model"), default="dataset")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     if not os.environ.get("HF_TOKEN"):
@@ -66,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("no such dir %s", args.dir)
         return 2
     start = time.monotonic()
-    push(HfApi(), args.dir, args.repo, args.path_in_repo, args.allow)
+    push(HfApi(), args.dir, args.repo, args.path_in_repo, args.allow, args.repo_type)
     log.info(
         "hf backup ok %s -> %s:%s (%.0f MB local, %.0f s)",
         args.dir,

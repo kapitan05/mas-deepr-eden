@@ -34,13 +34,13 @@ Deviations from DR-Tulu:
    `MODEL=Qwen/Qwen3-4B-Instruct-2507 sbatch -J sft-eval-qwen3-4b --dependency=singleton jobs/sft/eval_ckpt.sbatch runs/sft/qwen3-4b/evals/step-0 runs/sft/qwen3-4b`
 4. **Smoke** (0.6B, 1 GPU, about 1 h):
    ```
-   DATA_DIR=runs/data/sft-smoke OUTPUT_DIR=runs/sft/smoke SAVE_STEPS=10 NPROC=1 \
+   DATA_DIR=runs/data/sft-smoke RUN=smoke SAVE_STEPS=10 NPROC=1 \
      EXTRA_ARGS="model_name_or_path=Qwen/Qwen3-0.6B max_steps=30 gradient_accumulation_steps=4" \
      sbatch --gres=gpu:rtx6000:1 -t 01:30:00 jobs/sft/train_sft.sbatch
    ```
    Then evaluate one checkpoint with `SETS=frames` and `eval_ckpt.sbatch runs/sft/smoke/evals/step-10 runs/sft/smoke`.
 5. **Pilot** (1 epoch, about 2k questions):
-   `OUTPUT_DIR=runs/sft/pilot SAVE_STEPS=<~steps/epoch/2> EXTRA_ARGS="num_train_epochs=1 max_samples=9000" sbatch jobs/sft/train_sft.sbatch`
+   `RUN=pilot SAVE_STEPS=<~steps/epoch/2> EXTRA_ARGS="num_train_epochs=1 max_samples=9000" sbatch jobs/sft/train_sft.sbatch`
    - Read the tokens/s, steps/epoch and peak memory.
    - Check that the per-role eval loss is logged in W&B.
    - Test resume: kill after a save, then resubmit.
@@ -55,12 +55,17 @@ Deviations from DR-Tulu:
    - Then run the full benchmarks for the final model, the base model and the teacher.
 
 ## Where things are
-- **Training:** W&B run `<run>` (id in `OUTPUT_DIR/wandb_run.json`). It logs config, git revisions, versions, `data/*` stats, a dataset artifact reference, and `data/samples_trained_green` (trained spans highlighted).
+- **Training:** W&B run `<run>` (id in `runs/sft/<run>/wandb_run.json`). It logs config, git revisions, versions, `data/*` stats, a dataset artifact reference, and `data/samples_trained_green` (trained spans highlighted).
 - **Evals:** W&B run `<run>-eval`, x-axis `train/global_step`:
   - `probe/<role>/*`: next-turn validity;
   - `eval/<set>/*`: no judge;
   - `graded/<set>/*`: judge;
   - `progress/*`: test-subset progress (not used for selection).
-- **Per checkpoint:** `OUTPUT_DIR/evals/step-N/` holds `probe.json`, `gen/<set>/` (records, exchanges), `metrics.json` and `graded.json`.
+- **Per checkpoint:** `runs/sft/<run>/evals/step-N/` holds `probe.json`, `gen/<set>/` (records, exchanges), `metrics.json` and `graded.json`.
   - All exported eval weights are `KEEP`-marked (3 × 8 GB).
 - **Storage:** one full ZeRO-3 checkpoint is about 56 GB (`save_total_limit: 1`); each eval copy is about 8 GB. Watch the Lustre quota; `~/hf` is 86 GB.
+
+## Storage (since the 2026-12-20 Lustre outage)
+- Full ZeRO-3 checkpoints (~56 GB) live on the training node's disk (`/tmp/$USER-sft/<run>`); only the latest is copied to `runs/sft/<run>/resume/` on home (old copy deleted first, so home peaks at 56 GB). Resubmit with `-w <node>` to resume from the node copy; any other node restores from home.
+- Eval weights (8 GB each: epochs in `EXPORT_EPOCHS` + final) go to `runs/sft/<run>/evals/` and to the private HF model repo `HF_MODEL_REPO` (default `<hf user>/sft-<run>`; HF free plan = 100 GB private).
+- Project folders use the Lustre SSD pool (`lfs setstripe -p SSD`); the HDD pool (OST 200-203) is the one that hung.
