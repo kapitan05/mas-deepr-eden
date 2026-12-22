@@ -9,8 +9,8 @@
 #               checkpoints (~56 GB each, save_total_limit 1 -> 2 coexist only
 #               while saving). Survives between jobs on the same node.
 #   home (SSD)  runs/sft/<run>/resume/checkpoint-N   ONLY the latest full
-#               checkpoint (old one deleted first -> peak 56 GB), so any node
-#               can resume after the job limit or a node reboot.
+#               checkpoint (copy-then-delete -> peak 112 GB), so any node can
+#               resume after the job limit or a node reboot.
 #               runs/sft/<run>/evals/step-N   8 GB bf16 weights for evals:
 #               the first checkpoint at/after each epoch in EXPORT_EPOCHS + the
 #               final model; also pushed to the private HF model repo
@@ -68,7 +68,7 @@ cd "$SRC"
 mkdir -p "$HOME_OUT/evals" "$HOME_OUT/resume" "$NODE_OUT"
 df -h /tmp | tail -1
 # -- resume: node-local checkpoint if this node has one, else the home copy
-latest() { ls -d "$1"/checkpoint-* 2>/dev/null | sort -t- -k2 -n | tail -1; }
+latest() { ls -d "$1"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -t- -k2 -n | tail -1; }
 if [ -z "$(latest "$NODE_OUT")" ] && [ -n "$(latest "$HOME_OUT/resume")" ]; then
   C=$(latest "$HOME_OUT/resume")
   echo "$(date +%T) restoring $(basename "$C") from home -> node"
@@ -97,15 +97,19 @@ export_ckpt() {  # export_ckpt SRC STEP
       && touch "$d/ON_HF" || echo "$(date +%T) HF push of step-$2 FAILED"
   fi
 }
-# -- latest full checkpoint -> home/resume (delete old first: peak 56 GB)
+# -- latest full checkpoint -> home/resume. Copy-then-delete: the old copy is
+# removed only once the new one is COMPLETE, so home always holds a resumable
+# checkpoint (peak 2 x 56 GB; fits since the judge weights left home).
 mirror_ckpt() {  # mirror_ckpt CKPT_DIR
   local n; n=$(basename "$1")
   [ -f "$HOME_OUT/resume/$n/COMPLETE" ] && return 0
-  rm -rf "$HOME_OUT"/resume/checkpoint-*
-  if timeout -s KILL 3600 cp -r "$1" "$HOME_OUT/resume/$n"; then
-    touch "$HOME_OUT/resume/$n/COMPLETE"; echo "$(date +%T) resume copy $n -> home"
+  rm -rf "$HOME_OUT/resume/$n.part"
+  if timeout -s KILL 3600 cp -r "$1" "$HOME_OUT/resume/$n.part" \
+      && touch "$HOME_OUT/resume/$n.part/COMPLETE" && mv "$HOME_OUT/resume/$n.part" "$HOME_OUT/resume/$n"; then
+    for o in "$HOME_OUT"/resume/checkpoint-*; do [ "$o" = "$HOME_OUT/resume/$n" ] || rm -rf "$o"; done
+    echo "$(date +%T) resume copy $n -> home"
   else
-    rm -rf "$HOME_OUT/resume/$n"; echo "$(date +%T) resume copy $n FAILED (node copy kept)"
+    rm -rf "$HOME_OUT/resume/$n.part"; echo "$(date +%T) resume copy $n FAILED (older home copy kept)"
   fi
 }
 ckpt_epoch() { python -c "import json,sys;print(int(json.load(open(sys.argv[1]))['epoch']+1e-6))" "$1/trainer_state.json" 2>/dev/null; }
@@ -131,9 +135,8 @@ llamafactory-cli train "$CFG" dataset_dir="$DATA_DIR" output_dir="$NODE_OUT" \
   deepspeed="$SRC/sft/configs/ds_z3.json" run_name="$SFT_RUN_NAME" \
   "${STEP_ARGS[@]}" $EXTRA_ARGS &
 TPID=$!
-# Pre-timeout signal (15 min left): stop training and exit -> resubmit. No new
-# home copy here (a copy cut by the time limit would leave home without any);
-# a copy the watcher already started keeps running. Resubmitting with
+# Pre-timeout signal (15 min left): stop training and exit -> resubmit. A copy
+# the watcher already started keeps running (if cut, the older home copy stays). Resubmitting with
 # -w <this node> resumes from the node-local checkpoint (fastest, always newest).
 trap 'kill $TPID 2>/dev/null; sleep 30; kill $WATCH_PID 2>/dev/null; echo "stopped on $(hostname); resubmit (no sbatch on compute nodes): sbatch -w $(hostname) --dependency=afterany:$SLURM_JOB_ID jobs/sft/train_sft.sbatch"; exit 0' USR1
 wait $TPID; RC=$?

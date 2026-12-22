@@ -16,6 +16,9 @@ set -uo pipefail
 SFT_OUT=${1:?usage: grade_evals.sbatch SFT_OUTPUT_DIR}
 case "$SFT_OUT" in /*) ;; *) SFT_OUT=$REPO/$SFT_OUT ;; esac
 JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}
+# Judge weights (~65 GB) on node-local disk, not the 200 GB home quota: the
+# first job on a node downloads them, later jobs there reuse them.
+export HF_HOME=${JUDGE_HF_HOME:-/tmp/$USER-hf}; mkdir -p "$HF_HOME"
 . "$REPO/jobs/sft/_mas_env.sh"
 PIDS=(); trap 'cleanup_pids "${PIDS[@]}"' EXIT
 export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} FLASHINFER_WORKSPACE_BASE=$LOCAL
@@ -26,7 +29,7 @@ uv run --no-project --python 3.12 --with "$VLLM_SPEC" --with "$VLLM_EXTRA" \
   vllm serve "$JUDGE_MODEL" --port "$P" --max-model-len 65536 \
   --gpu-memory-utilization 0.92 $ATTN > "$REPO/logs/vllm-grade-$SLURM_JOB_ID.log" 2>&1 &
 PIDS+=($!)
-wait_http "http://localhost:$P/health" "${PIDS[-1]}" 1500 \
+wait_http "http://localhost:$P/health" "${PIDS[-1]}" 3600 \
   || { echo "judge failed to start"; tail -40 "$REPO/logs/vllm-grade-$SLURM_JOB_ID.log"; exit 1; }
 cd "$REPO"
 uv run python -m mas_deepr_eden.sft.eval_ckpt grade --config sft/configs/eval_ckpt.yaml \

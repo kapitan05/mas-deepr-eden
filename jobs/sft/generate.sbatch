@@ -37,8 +37,9 @@ VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
 JUDGE_URL=${JUDGE_URL:-}
 JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}; JUDGE_KEY_ENV=${JUDGE_KEY_ENV:-WANDB_API_KEY}
 JUDGE_PRICES=${JUDGE_PRICES:-0 0}
-# Weights too big for the 200G home quota go to node-local disk.
-[ -n "${TEACHER_HF_HOME:-}" ] && export HF_HOME=$TEACHER_HF_HOME && mkdir -p "$HF_HOME"
+# Teacher + judge weights (124 + 65 GB) go to node-local disk, never the 200G
+# home quota (reused by later jobs on the same node).
+export HF_HOME=${TEACHER_HF_HOME:-/tmp/$USER-hf}; mkdir -p "$HF_HOME"; SERVE_TIMEOUT=${SERVE_TIMEOUT:-3600}
 PROMPTS=${1:-${PROMPTS:-runs/data/prompts_v2.jsonl}}
 case "$PROMPTS" in /*) ;; *) PROMPTS=$REPO/$PROMPTS ;; esac   # jobs cd around
 OUT=${OUT:-$REPO/runs/gen/v2}
