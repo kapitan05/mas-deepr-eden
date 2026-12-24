@@ -49,6 +49,7 @@ from tenacity import (
 from mas_deepr_eden.sft.export_llamafactory import is_validation
 from mas_deepr_eden.sft.filter import (
     FINAL_ANSWER_MARKER,
+    MCP_FAILURE_MARKER,
     FilterConfig,
     Judge,
     Scored,
@@ -110,6 +111,10 @@ class EvalConfig(BaseModel):
         }
     )
     keep_best: int = 2
+    # Tool-server health: share of tool calls that failed in transport (not
+    # the model's arguments) above this = infrastructure broke during the
+    # run -> score writes metrics.suspect.json instead, exit 2 (rerun).
+    max_mcp_failed_share: float = 0.25
 
 
 def load_config(path: Path | None, overrides: Sequence[str] = ()) -> EvalConfig:
@@ -568,6 +573,14 @@ def score_set(
             reasons_per_record[reason] += 1
     for reason, count in reasons_per_record.items():
         out[f"{p}/records/{reason}"] = count / max(1, len(records))
+    # Tool-server health, apart from the model: the MCP client marks every
+    # failure "[mcp_call_failed: <Type>: ...]"; ToolError = the tool ran and
+    # refused (bad arguments: the model's fault), any other type = transport.
+    calls = [m.content or "" for r in records for m in r.messages if m.role == "tool"]
+    if calls:
+        transport = sum(1 for c in calls if _transport_failure(c))
+        out[f"{p}/tools/calls"] = float(len(calls))
+        out[f"{p}/tools/transport_failed"] = transport / len(calls)
     browsers = [r for r in records if r.role == "browser"]
     if browsers:
         out[f"{p}/browser/tool_calls_mean"] = statistics.mean(
@@ -778,7 +791,8 @@ def prune(eval_root: Path, *, keep: int) -> list[Path]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument(
-        "command", choices=["build-sets", "probe", "score", "grade", "prune"]
+        "command",
+        choices=["build-sets", "probe", "score", "grade", "prune", "log", "summary"],
     )
     parser.add_argument(
         "--config", type=Path, default=Path("sft/configs/eval_ckpt.yaml")
@@ -827,6 +841,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("probe: %d cases", len(cases))
         return 0
 
+    if args.command == "log":
+        return log_existing(args, identity)
+    if args.command == "summary":
+        if args.eval_root is None:
+            logger.error("summary needs --eval-root")
+            return 1
+        text = summary_tsv(args.eval_root)
+        print(text, end="")
+        atomic_write_text(args.eval_root / "SUMMARY.tsv", text)
+        return 0
+
     steps: list[Path]
     if args.step_dir is not None:
         steps = [args.step_dir]
@@ -849,6 +874,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     for step_dir in steps:
         if args.command == "score":
             metrics, out_name, label = score_step(step_dir, cfg), "metrics.json", "eval"
+            broken = infra_problems(metrics, cfg)
+            if broken:
+                atomic_write_text(
+                    step_dir / "metrics.suspect.json",
+                    json.dumps(metrics, indent=2, sort_keys=True),
+                )
+                logger.error(
+                    "%s: tool server failed during the run (%s): not scored, "
+                    "metrics.suspect.json; rerun the eval",
+                    step_dir.name,
+                    ", ".join(broken),
+                )
+                return 2
         else:
             metrics = grade_step(step_dir, cfg, judge_overrides)
             out_name, label = "graded.json", "graded"
@@ -856,14 +894,106 @@ def main(argv: Sequence[str] | None = None) -> int:
             step_dir / out_name, json.dumps(metrics, indent=2, sort_keys=True)
         )
         logger.info("%s %s: %d metrics", label, step_dir.name, len(metrics))
-        if identity is not None:
-            log_wandb(
-                metrics,
-                step=step_of(step_dir),
-                run_id=identity[0],
-                group=identity[1],
-                label=label,
-            )
+        _log_step(step_dir, metrics, label, identity)
+    return 0
+
+
+def _transport_failure(content: str) -> bool:
+    if not content.startswith(MCP_FAILURE_MARKER):
+        return False
+    kind = content[len(MCP_FAILURE_MARKER) :].lstrip(": ").split(":", 1)[0]
+    return kind.strip() != "ToolError"
+
+
+SUMMARY_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("interim", "progress/interim"),
+    ("graded", "progress/graded"),
+    ("frames_acc", "eval/frames/short/acc"),
+    ("rqa_cited", "eval/research_qa/long/answered_cited"),
+    ("rqa_score", "graded/research_qa/long/score"),
+    ("indomain_short", "eval/indomain/short/acc"),
+    ("indomain_long", "graded/indomain/long/score"),
+    ("probe_action", "probe/all/action_match"),
+    ("tools_failed", "eval/frames/tools/transport_failed"),
+)
+
+
+def summary_tsv(eval_root: Path) -> str:
+    """One row per step dir: state + headline numbers (blank = not yet)."""
+    header = ["step", "state", *(name for name, _ in SUMMARY_COLUMNS)]
+    lines = ["\t".join(header)]
+    for d in sorted(eval_root.glob("step-*"), key=step_of):
+        values: dict[str, float] = {}
+        for name in ("probe.json", "metrics.json", "graded.json"):
+            if (d / name).exists():
+                values.update(json.loads((d / name).read_text(encoding="utf-8")))
+        state = (
+            "graded"
+            if (d / "graded.json").exists()
+            else "scored"
+            if (d / "metrics.json").exists()
+            else "SUSPECT"
+            if (d / "metrics.suspect.json").exists()
+            else "running"
+            if (d / ".lock").exists()
+            else "todo"
+        )
+        cells = [d.name, state]
+        cells += [
+            f"{values[key]:.3f}" if key in values else "" for _, key in SUMMARY_COLUMNS
+        ]
+        lines.append("\t".join(cells))
+    return "\n".join(lines) + "\n"
+
+
+def infra_problems(metrics: Mapping[str, float], cfg: EvalConfig) -> list[str]:
+    """Sets whose tool calls failed in transport too often to trust scores."""
+    return [
+        f"{key}={value:.2f}"
+        for key, value in sorted(metrics.items())
+        if key.endswith("/tools/transport_failed") and value > cfg.max_mcp_failed_share
+    ]
+
+
+def _log_step(
+    step_dir: Path,
+    metrics: Mapping[str, float],
+    label: str,
+    identity: tuple[str, str] | None,
+) -> None:
+    """W&B point + marker ``.wandb_<label>`` (``log`` skips marked steps)."""
+    if identity is None:
+        logger.info("%s %s: no W&B run yet (log later)", label, step_dir.name)
+        return
+    if log_wandb(
+        metrics,
+        step=step_of(step_dir),
+        run_id=identity[0],
+        group=identity[1],
+        label=label,
+    ):
+        (step_dir / f".wandb_{label}").touch()
+
+
+def log_existing(args: argparse.Namespace, identity: tuple[str, str] | None) -> int:
+    """W&B points for results written before the SFT run's W&B identity
+    existed (the base model, step 0, is evaluated before training)."""
+    if identity is None:
+        logger.error("log: no wandb_run.json in --sft-output-dir")
+        return 1
+    if args.step_dir is not None:
+        steps = [args.step_dir]
+    elif args.eval_root is not None:
+        steps = sorted(args.eval_root.glob("step-*"), key=step_of)
+    else:
+        logger.error("log needs --step-dir or --eval-root")
+        return 1
+    for step_dir in steps:
+        for name, label in (("metrics.json", "eval"), ("graded.json", "graded")):
+            path = step_dir / name
+            if path.exists() and not (step_dir / f".wandb_{label}").exists():
+                metrics = json.loads(path.read_text(encoding="utf-8"))
+                _log_step(step_dir, metrics, label, identity)
     return 0
 
 

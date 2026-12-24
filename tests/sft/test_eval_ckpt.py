@@ -290,3 +290,115 @@ def test_grade_with_dead_judge_writes_no_graded_json(
     with pytest.raises(eval_ckpt.GradingFailedError):
         eval_ckpt.grade_step(step, cfg, {"judge_base_url": "http://localhost:9/v1"})
     assert not (step / "graded.json").exists()
+
+
+def test_score_refuses_when_the_tool_server_broke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Most browser calls failed in transport -> metrics.suspect.json, exit 2."""
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    sets = tmp_path / "sets"
+    _write(
+        sets / "frames.jsonl", [_item(f"f{i}", "x").model_dump_json() for i in range(3)]
+    )
+    step = tmp_path / "evals" / "step-7"
+    failed = "[mcp_call_failed: ConnectError]"
+    _write(
+        step / "gen" / "frames" / "records-00000.jsonl",
+        [
+            r.model_dump_json()
+            for i in range(3)
+            for r in _trajectory(f"f{i}", "x")
+            if r.role != "browser"
+        ]
+        + [
+            _rec(
+                f"f{i}",
+                "browser",
+                "finding",
+                middle=[
+                    {
+                        "role": "assistant",
+                        "content": "why",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "function": {
+                                    "name": "wikipedia_search",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "content": failed, "tool_call_id": "c1"},
+                ],
+            ).model_dump_json()
+            for i in range(3)
+        ],
+    )
+    cfg_path = tmp_path / "eval.yaml"
+    cfg_path.write_text(f"sets_dir: {sets}\n")
+    rc = main(["score", "--config", str(cfg_path), "--step-dir", str(step)])
+    assert rc == 2
+    assert not (step / "metrics.json").exists()
+    suspect = json.loads((step / "metrics.suspect.json").read_text())
+    assert suspect["eval/frames/tools/transport_failed"] == 1.0
+
+
+def test_tool_errors_are_the_models_fault_not_the_servers() -> None:
+    from mas_deepr_eden.sft.eval_ckpt import _transport_failure
+
+    assert _transport_failure("[mcp_call_failed: ConnectError: refused]")
+    assert _transport_failure("[mcp_call_failed: ReadTimeout: ]")
+    assert not _transport_failure("[mcp_call_failed: ToolError: bad query]")
+    assert not _transport_failure("Paris is the capital")
+
+
+def test_log_backfills_wandb_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 0 is scored before the SFT run exists; `log` sends it later."""
+    from mas_deepr_eden.sft import eval_ckpt
+
+    calls: list[tuple[int, str]] = []
+
+    def fake_log(
+        metrics: object, *, step: int, run_id: str, group: str, label: str
+    ) -> bool:
+        calls.append((step, label))
+        return True
+
+    monkeypatch.setattr(eval_ckpt, "log_wandb", fake_log)
+    sft = tmp_path / "sft"
+    step0 = sft / "evals" / "step-0"
+    step0.mkdir(parents=True)
+    (step0 / "metrics.json").write_text(json.dumps({"progress/interim": 0.1}))
+    (step0 / "graded.json").write_text(json.dumps({"progress/graded": 0.2}))
+    (sft / "wandb_run.json").write_text(json.dumps({"run_id": "r1", "group": "g"}))
+    args = ["log", "--eval-root", str(sft / "evals"), "--sft-output-dir", str(sft)]
+    assert main(args) == 0 and calls == [(0, "eval"), (0, "graded")]
+    assert main(args) == 0 and len(calls) == 2  # markers: not sent twice
+    assert main(["log", "--eval-root", str(sft / "evals")]) == 1  # no identity
+
+
+def test_summary_rows_show_state_and_numbers(tmp_path: Path) -> None:
+    root = tmp_path / "evals"
+    for name in ("step-0", "step-300", "step-1000", "step-1500-final"):
+        (root / name).mkdir(parents=True)
+    (root / "step-0" / "metrics.json").write_text(
+        json.dumps({"progress/interim": 0.25})
+    )
+    (root / "step-0" / "graded.json").write_text(json.dumps({"progress/graded": 0.5}))
+    (root / "step-300" / "metrics.suspect.json").write_text("{}")
+    (root / "step-1000" / ".lock").mkdir()
+    rc = main(["summary", "--eval-root", str(root)])
+    assert rc == 0
+    rows = [r.split("\t") for r in (root / "SUMMARY.tsv").read_text().splitlines()]
+    assert rows[0][:4] == ["step", "state", "interim", "graded"]
+    assert [r[:2] for r in rows[1:]] == [
+        ["step-0", "graded"],
+        ["step-300", "SUSPECT"],
+        ["step-1000", "running"],
+        ["step-1500-final", "todo"],
+    ]
+    assert rows[1][2:4] == ["0.250", "0.500"]
