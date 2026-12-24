@@ -1,0 +1,21 @@
+{
+  "train_batch_size": "auto",
+  "train_micro_batch_size_per_gpu": "auto",
+  "gradient_accumulation_steps": "auto",
+  "gradient_clipping": "auto",
+  "zero_allow_untested_optimizer": true,
+  "fp16": {
+    "enabled": "auto"
+  },
+  "bf16": {
+    "enabled": "auto"
+  },
+  "data_types": {
+    "grad_accum_dtype": "fp32"
+  },
+  "zero_optimization": {
+    "stage": 1,
+    "reduce_bucket_size": 500000000,
+    "allgather_bucket_size": 500000000
+  }
+}

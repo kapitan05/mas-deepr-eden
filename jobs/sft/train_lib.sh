@@ -1,0 +1,510 @@
+# Sourced by train_sft.sbatch after _common.sh. Read when the job STARTS, so
+# queued jobs pick up fixes. One job does whatever the run needs next:
+#   0. guards: TRAIN_FAILED (needs a human: exit 1); TRAIN_DONE (-> 7)
+#   1. data (DATA_CHECK=1): data_ready.py decides; export (CPU) or judge +
+#      filter + export; generation incomplete -> this job runs generation
+#      (GEN_FALLBACK=1, jobs/sft/generate.sbatch with FILTER=1) and stops
+#   2. LLaMA-Factory venv; package versions frozen by the first job
+#      (lf-constraints.txt) so every chained job trains on the same stack
+#   3. plan (first job): steps/epoch from the data -> save/eval steps
+#   4. ZeRO A/B (first job): z3/z2/z1 on the longest + random rows; the
+#      fastest that saves, fits and matches z3's losses -> zero.env
+#   5. train: explicit resume from the newest complete checkpoint (node-local,
+#      else the home copy); first job: stop at the first checkpoint, resume,
+#      compare loss + lr at the same step (resume_test.json)
+#   6. watcher (every minute): status.json, progress.tsv, NaN guard,
+#      exports (EXPORT_EPOCHS + final -> evals/step-N), home checkpoint copy
+#   7. after TRAIN_DONE: checkpoint evals on this job's GPUs (eval_lib.sh)
+# Everything that happened, across jobs: runs/sft/<run>/events.log.
+
+RUN=${RUN:-qwen3-4b}
+DATA_DIR=${DATA_DIR:-$REPO/runs/data/sft}
+case "$DATA_DIR" in /*) ;; *) DATA_DIR=$REPO/$DATA_DIR ;; esac
+HOME_OUT=$REPO/runs/sft/$RUN                 # small files + latest full checkpoint
+NODE_OUT=${NODE_OUT:-/tmp/$USER-sft/$RUN}    # LF output_dir (node-local)
+DATA_CHECK=${DATA_CHECK:-1}                  # 0: only need dataset_info.json (smoke)
+GEN_FALLBACK=${GEN_FALLBACK:-1}
+PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
+GEN_DIR=${GEN_DIR:-$REPO/runs/gen/v2}
+EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl}
+EXTRA_ARGS=${EXTRA_ARGS:-}                   # more key=value overrides for LF
+EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}          # + final; 0 = first checkpoint seen
+GLOBAL_BATCH=${GLOBAL_BATCH:-512}            # rows/update (config: 1 x 256 x 2 GPUs)
+EPOCHS=${EPOCHS:-5}
+AB=${AB:-1}; AB_STAGES=${AB_STAGES:-z3 z2 z1}; AB_STEPS=${AB_STEPS:-4}; AB_GA=${AB_GA:-8}
+RESUME_TEST=${RESUME_TEST:-1}
+EVAL_AFTER=${EVAL_AFTER:-1}; EVAL_MIN_LEFT_S=${EVAL_MIN_LEFT_S:-7200}
+MIRROR_EVERY_S=${MIRROR_EVERY_S:-7200}
+WATCH_S=${WATCH_S:-60}; AB_TIMEOUT_S=${AB_TIMEOUT_S:-1500}; CKPT_QUIET_S=${CKPT_QUIET_S:-60}
+LOGGING_STEPS=${LOGGING_STEPS:-5}            # = config logging_steps
+LF_REV=${LF_REV:-885a4ca}                    # render + loss mask verified (ledger P1)
+HF_MODEL_REPO=${HF_MODEL_REPO:-${HF_BACKUP_REPO:+${HF_BACKUP_REPO%%/*}/sft-$RUN}}
+NPROC=${NPROC:-$(awk -F, '{print NF}' <<< "${CUDA_VISIBLE_DEVICES:-0,1}")}
+JOB_T0=$(date +%s)
+PHASE=start; STOPPED=0; BG_PID=; TPID=; WATCH_PID=
+
+tlog() { echo "$(date +%F' '%T) [train $PHASE] $*"; }
+event() {  # one line per milestone, kept across jobs
+  tlog "$*"; echo "$(date +%F' '%T) job=${SLURM_JOB_ID:-manual} node=$(hostname) $*" >> "$HOME_OUT/events.log"
+}
+
+job_left_s() {  # seconds until the job's time limit
+  local end=${SLURM_JOB_END_TIME:-}
+  if [ -z "$end" ] && command -v scontrol > /dev/null; then
+    end=$(scontrol show job "${SLURM_JOB_ID:-0}" 2>/dev/null | grep -o 'EndTime=[^ ]*' | cut -d= -f2)
+    [ -n "$end" ] && end=$(date -d "$end" +%s 2>/dev/null)
+  fi
+  [ -n "$end" ] || end=$(( JOB_T0 + ${JOB_LIMIT_S:-85800} ))
+  echo $(( end - $(date +%s) ))
+}
+
+run_bg() {  # run_bg CMD...: own process group, interruptible wait -> rc
+  setsid "$@" &
+  BG_PID=$!
+  local rc
+  while true; do wait "$BG_PID"; rc=$?; kill -0 "$BG_PID" 2>/dev/null || break; done
+  BG_PID=
+  return "$rc"
+}
+
+alive() {  # alive PID: running (an exited, not yet reaped child is not alive)
+  [ -n "$1" ] && [ -e "/proc/$1" ] && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != Z ]
+}
+
+group_alive() {  # a process of group PGID still runs (zombies do not count)
+  ps -eo pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/ {found=1} END {exit !found}'
+}
+
+stop_group() {  # stop_group PID: TERM the whole group, KILL after 120 s
+  [ -n "$1" ] || return 0
+  kill -TERM -- -"$1" 2>/dev/null || return 0
+  for _ in $(seq 120); do group_alive "$1" || break; sleep 1; done
+  kill -KILL -- -"$1" 2>/dev/null
+  return 0
+}
+
+# -- checkpoints --------------------------------------------------------------
+
+# sort -V: names hold '-' (mrazantsau-sft), sort -t- -k2 -n was lexicographic.
+latest() { ls -d "$1"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -V | tail -1; }
+ckpt_complete() {  # HF writes trainer_state.json last; then CKPT_QUIET_S of quiet
+  [ -n "$1" ] && [ -f "$1/trainer_state.json" ] \
+    && [ $(( $(date +%s) - $(stat -c %Y "$1/trainer_state.json") )) -ge "$CKPT_QUIET_S" ]
+}
+saving() {  # a checkpoint-N without trainer_state.json is being written
+  local c; for c in "$NODE_OUT"/checkpoint-*; do
+    [ -d "$c" ] && [ ! -f "$c/trainer_state.json" ] && return 0
+  done; return 1
+}
+json_get() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))$2)" "$1" 2>/dev/null; }
+
+prune_cut_checkpoints() {  # a save cut by a kill would make resume crash
+  local c
+  for c in "$NODE_OUT"/checkpoint-*; do
+    [ -d "$c" ] && [ ! -f "$c/trainer_state.json" ] || continue
+    event "removing incomplete $(basename "$c") (save was cut)"; rm -rf "$c"
+  done
+}
+
+restore_from_home() {  # newest home copy -> node, if the node has none
+  local c
+  [ -z "$(latest "$NODE_OUT")" ] || return 0
+  c=$(latest "$HOME_OUT/resume"); [ -n "$c" ] && [ -f "$c/COMPLETE" ] || return 0
+  event "restoring $(basename "$c") from home -> node"
+  rm -rf "$NODE_OUT/.restore"
+  cp -r "$c" "$NODE_OUT/.restore" && mv "$NODE_OUT/.restore" "$NODE_OUT/$(basename "$c")" \
+    || { rm -rf "$NODE_OUT/.restore"; event "restore FAILED"; return 1; }
+  # one trainer log across nodes (LF appends to it on resume)
+  [ -f "$NODE_OUT/trainer_log.jsonl" ] || cp "$HOME_OUT/trainer_log.jsonl" "$NODE_OUT/" 2>/dev/null
+  return 0
+}
+
+export_ckpt() {  # export_ckpt SRC STEP: bf16 weights + tokenizer -> evals/step-N
+  local d=$HOME_OUT/evals/step-$2
+  [ -f "$d/READY" ] && return 0
+  mkdir -p "$d"
+  timeout -s KILL 1800 cp "$1"/*.safetensors "$d"/ || { event "export step-$2 FAILED"; return 1; }
+  cp "$1"/*.json "$1"/*.txt "$1"/*.jinja "$d"/ 2>/dev/null
+  rm -f "$d/trainer_state.json"
+  touch "$d/KEEP" "$d/READY"; event "exported $(basename "$1") -> evals/step-$2"
+  if [ -n "$HF_MODEL_REPO" ] && [ -n "${HF_TOKEN:-}" ]; then
+    timeout -s KILL 3600 "$PYP" -m mas_deepr_eden.sft.hf_backup --dir "$d" --repo "$HF_MODEL_REPO" \
+      --repo-type model --path-in-repo "step-$2" --allow '*.safetensors' '*.json' '*.txt' '*.jinja' \
+      && touch "$d/ON_HF" || event "HF push of step-$2 FAILED"
+  fi
+}
+
+mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old)
+  local n; n=$(basename "$1")
+  [ -f "$HOME_OUT/resume/$n/COMPLETE" ] && return 0
+  rm -rf "$HOME_OUT/resume/$n.part"
+  if timeout -s KILL 3600 cp -r "$1" "$HOME_OUT/resume/$n.part" \
+      && touch "$HOME_OUT/resume/$n.part/COMPLETE" && mv "$HOME_OUT/resume/$n.part" "$HOME_OUT/resume/$n"; then
+    local o; for o in "$HOME_OUT"/resume/checkpoint-*; do [ "$o" = "$HOME_OUT/resume/$n" ] || rm -rf "$o"; done
+    event "home copy of $n"
+  else
+    # e.g. rotated away by save_total_limit mid-copy: the next one is tried
+    rm -rf "$HOME_OUT/resume/$n.part"; event "home copy of $n FAILED (older copy kept)"; return 1
+  fi
+}
+
+# -- 1. data ------------------------------------------------------------------
+
+data_ready() {
+  python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$PROMPTS" \
+    --gen-dir "$GEN_DIR" --filtered "$GEN_DIR/filtered.jsonl" --data-dir "$DATA_DIR" \
+    --exclude "$EXCLUDE"
+}
+
+project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
+  [ -n "${PROJECT_ENV:-}" ] && return 0
+  . "$REPO/jobs/sft/_mas_env.sh" || return 1
+  PYP=$UV_PROJECT_ENVIRONMENT/bin/python; PY=$PYP
+  . "$REPO/jobs/sft/eval_lib.sh"
+  PROJECT_ENV=1
+}
+
+export_data() {
+  project_env || return 1
+  event "export $GEN_DIR/filtered.jsonl -> $DATA_DIR (excluding $(basename "$EXCLUDE"))"
+  run_bg "$PYP" -m mas_deepr_eden.sft.export_llamafactory --records "$GEN_DIR/filtered.jsonl" \
+    --out-dir "$DATA_DIR" --max-tokens 16384 --val-fraction 0.05 --exclude-questions "$EXCLUDE"
+}
+
+filter_data() {  # judge on GPU 0, resumable filter (score cache)
+  project_env || return 1
+  local url pid rc
+  event "filter: serving judge $JUDGE_MODEL"
+  # shellcheck disable=SC2046
+  HF_HOME=$JUDGE_HF_HOME serve judge "$JUDGE_MODEL" 0 3600 --max-model-len 65536 \
+    --gpu-memory-utilization 0.92 $(attn_flag) || return 1
+  url=$SERVE_URL; pid=$SERVE_PID
+  run_bg "$PYP" -m mas_deepr_eden.sft.filter --config "$SRC/sft/configs/filter.yaml" \
+    --set records="[$GEN_DIR]" --set prompts="$PROMPTS" --set out="$GEN_DIR/filtered.jsonl" \
+    --set judge_model="$JUDGE_MODEL" --set judge_base_url="$url" \
+    --set judge_self_hosted=true --set judge_concurrency=32
+  rc=$?; stop_server "$pid"; event "filter rc=$rc"
+  return "$rc"
+}
+attn_flag() {
+  local a; a=$(cat "$REPO/runs/vllm_backend_gptoss" 2>/dev/null)
+  [ -n "$a" ] && [ "$a" != default ] && echo "--attention-backend $a"
+}
+
+data_stage() {
+  PHASE=data
+  if [ "$DATA_CHECK" != 1 ]; then
+    test -s "$DATA_DIR/dataset_info.json" || { event "no dataset in $DATA_DIR"; return 1; }
+    return 0
+  fi
+  local rc tries=0
+  while [ $tries -lt 3 ]; do
+    tries=$((tries + 1))
+    data_ready > "$LOCAL/data_ready.json"; rc=$?
+    tlog "data_ready rc=$rc $(cat "$LOCAL/data_ready.json")"
+    case $rc in
+      0) return 0 ;;
+      10) export_data || return 1 ;;
+      11) filter_data || return 1; [ "$STOPPED" = 1 ] && return 1 ;;
+      12) if [ "$GEN_FALLBACK" = 1 ]; then
+            event "generation incomplete -> this job runs generation (+ filter + export)"
+            export FILTER=1 SFT_EXPORT_EXCLUDE_QUESTIONS=$EXCLUDE OUT=$GEN_DIR
+            exec bash "$SRC/jobs/sft/generate.sbatch" "$PROMPTS"
+          fi
+          event "generation incomplete; nothing to train on"; return 1 ;;
+      *) event "data_ready rc=$rc: missing input"; return 1 ;;
+    esac
+  done
+  event "data still not ready after export/filter"; return 1
+}
+
+# -- 2. LLaMA-Factory environment ---------------------------------------------
+
+lf_env() {
+  PHASE=env
+  LF=$LOCAL/llama-factory; LFV=$LOCAL/lf-venv
+  git clone -q https://github.com/hiyouga/LLaMA-Factory.git "$LF" && git -C "$LF" checkout -q "$LF_REV" \
+    || { event "cannot check out LLaMA-Factory $LF_REV"; return 1; }
+  uv venv -q --python 3.12 "$LFV" || return 1
+  # torch 2.15.0 + deepspeed 0.20.0 = the stack of the working memory probe 1984209
+  # (LF 885a4ca lists deepspeed<=0.18.4, but 0.18.4 never ran with this torch).
+  local pkgs=(-e "$LF[metrics]" "transformers==5.17.0" "torch==2.15.0" "deepspeed==0.20.0" liger-kernel wandb tenacity)
+  local cons=$HOME_OUT/lf-constraints.txt
+  if [ -s "$cons" ]; then
+    uv pip install -q --python "$LFV/bin/python" "${pkgs[@]}" -c "$cons" || return 1
+  else
+    uv pip install -q --python "$LFV/bin/python" "${pkgs[@]}" || return 1
+    uv pip freeze --python "$LFV/bin/python" --exclude-editable > "$cons.tmp" && mv "$cons.tmp" "$cons"
+    event "froze LLaMA-Factory env -> lf-constraints.txt ($(wc -l < "$cons") packages)"
+  fi
+  "$LFV/bin/python" -c "import torch,transformers,deepspeed;print('torch',torch.__version__,'cuda',torch.version.cuda,'transformers',transformers.__version__,'deepspeed',deepspeed.__version__)"
+  PYP=${PYP:-$LFV/bin/python}
+}
+
+lf_train() {  # lf_train OUT_DIR DS KEY=VALUE...: background, own group -> TPID
+  local out=$1 ds=$2; shift 2   # later KEY=VALUE wins (OmegaConf dotlist)
+  PATH=$LFV/bin:$PATH FORCE_TORCHRUN=1 NPROC_PER_NODE=$NPROC NNODES=1 RECORD_VRAM=1 \
+    setsid "$LFV/bin/llamafactory-cli" train "$CFG" output_dir="$out" \
+    deepspeed="$SRC/sft/configs/ds_$ds.json" "$@" &
+  TPID=$!
+  echo "$TPID" > "$LOCAL/tpid"
+}
+
+wait_tpid() {  # -> LF's exit code (signal-safe wait)
+  local rc
+  while true; do wait "$TPID"; rc=$?; kill -0 "$TPID" 2>/dev/null || break; done
+  return "$rc"
+}
+
+# -- 3. plan, 4. ZeRO A/B -----------------------------------------------------
+
+plan_stage() {
+  PHASE=plan
+  if [ ! -s "$HOME_OUT/train_plan.env" ]; then
+    if [ -n "${SAVE_STEPS:-}" ]; then
+      printf 'PLAN_SAVE_STEPS=%s\nPLAN_EVAL_STEPS=%s\n' "$SAVE_STEPS" "${EVAL_STEPS:-$SAVE_STEPS}" \
+        > "$HOME_OUT/train_plan.env"
+    else
+      PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor plan \
+        --stats "$DATA_DIR/dataset_stats.json" --global-batch "$GLOBAL_BATCH" --epochs "$EPOCHS" \
+        > "$HOME_OUT/train_plan.env.tmp" && mv "$HOME_OUT/train_plan.env.tmp" "$HOME_OUT/train_plan.env" \
+        || { event "plan failed"; return 1; }
+    fi
+    event "plan: $(tr '\n' ' ' < "$HOME_OUT/train_plan.env")"
+  fi
+  . "$HOME_OUT/train_plan.env"
+}
+
+zero_ab() {
+  PHASE=zero-ab
+  if [ -s "$HOME_OUT/zero.env" ]; then . "$HOME_OUT/zero.env"; tlog "ZeRO $ZERO (decided earlier)"; return 0; fi
+  if [ -n "${ZERO:-}" ] || [ "$AB" != 1 ]; then
+    ZERO=${ZERO:-z3}; echo "ZERO=$ZERO" > "$HOME_OUT/zero.env"; event "ZeRO $ZERO (set, no A/B)"; return 0
+  fi
+  local ab=$LOCAL/ab z runs=() choice mem
+  PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor ab-data \
+    --data-dir "$DATA_DIR" --out-dir "$ab/data" || { event "A/B data failed"; return 1; }
+  for z in $AB_STAGES; do
+    [ "$STOPPED" = 1 ] && return 1
+    mkdir -p "$ab/$z"; tlog "A/B $z: $AB_STEPS steps x $AB_GA micro-batches on the longest+random rows"
+    ( while true; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits >> "$ab/$z/mem_samples"; sleep 2; done ) &
+    mem=$!
+    # EXTRA_ARGS first: the A/B's own settings win (a smoke's max_steps, GA)
+    # shellcheck disable=SC2086
+    lf_train "$ab/$z/output" "$z" $EXTRA_ARGS dataset=mas_deepr_sft_ab dataset_dir="$ab/data" \
+      eval_dataset=null eval_strategy='"no"' max_steps="$AB_STEPS" save_steps="$AB_STEPS" \
+      logging_steps=1 gradient_accumulation_steps="$AB_GA" report_to=none \
+      overwrite_output_dir=true run_name="ab-$z" > "$ab/$z/lf.log" 2>&1
+    ( sleep "$AB_TIMEOUT_S"; kill -TERM -- -"$TPID" 2>/dev/null ) & local guard=$!
+    wait_tpid; echo $? > "$ab/$z/rc"
+    kill "$guard" "$mem" 2>/dev/null
+    sort -n "$ab/$z/mem_samples" 2>/dev/null | tail -1 > "$ab/$z/mem_peak_mib"
+    grep -E "Error|error:|Traceback" "$ab/$z/lf.log" | tail -3
+    runs+=(--run "$z:$ab/$z")
+    # 56 GB of optimizer state + weights; trainer_state.json stays ("saved")
+    rm -rf "$ab/$z"/output/checkpoint-*/global_step* "$ab/$z"/output/checkpoint-*/*.safetensors \
+      "$ab/$z"/output/*.safetensors
+  done
+  mkdir -p "$HOME_OUT/zero_ab"
+  for z in $AB_STAGES; do cp "$ab/$z/lf.log" "$HOME_OUT/zero_ab/$z.log" 2>/dev/null; done
+  choice=$(PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor zero-ab "${runs[@]}" \
+    --out "$HOME_OUT/zero_ab.json" 2> "$LOCAL/zero_ab.txt")
+  cat "$LOCAL/zero_ab.txt"; cat "$LOCAL/zero_ab.txt" >> "$HOME_OUT/events.log"
+  if [ -z "$choice" ]; then
+    event "A/B: no ZeRO stage passed (see zero_ab.json + zero_ab/*.log) -> TRAIN_FAILED"
+    echo "zero A/B: nothing passed" > "$HOME_OUT/TRAIN_FAILED"; return 1
+  fi
+  ZERO=$choice; echo "ZERO=$ZERO" > "$HOME_OUT/zero.env"; event "A/B chose ZeRO $ZERO"
+  rm -rf "$ab"
+}
+
+# -- 5./6. train + watcher ----------------------------------------------------
+
+watcher() {  # background: status, NaN guard, exports, home copy, trainer logs
+  local last_mirror=0 last_progress=0 c ep E now st
+  while sleep "$WATCH_S"; do
+    now=$(date +%s)
+    if [ -f "$NODE_OUT/trainer_log.jsonl" ]; then
+      PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor status \
+        --log "$NODE_OUT/trainer_log.jsonl" --out "$HOME_OUT/status.json" > "$LOCAL/status.line"
+      st=$?
+      if [ "$st" -eq 3 ]; then
+        event "NaN/inf loss: $(cat "$LOCAL/status.line") -> stopping (TRAIN_FAILED)"
+        echo "nan loss: $(cat "$LOCAL/status.line")" > "$HOME_OUT/TRAIN_FAILED"
+        stop_group "$(cat "$LOCAL/tpid")"; return
+      fi
+      if [ $((now - last_progress)) -ge 600 ]; then
+        last_progress=$now
+        python3 - "$HOME_OUT/status.json" "$HOME_OUT/progress.tsv" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)" <<'EOF'
+import json, os, sys
+s = json.load(open(sys.argv[1])); path = sys.argv[2]
+cols = ["time", "step", "total_steps", "epoch", "loss", "lr", "tokens_per_s",
+        "seconds_per_step", "eta_hours", "last_eval_loss"]
+new = not os.path.exists(path)
+with open(path, "a") as f:
+    if new:
+        f.write("\t".join(cols + ["gpu_mem_mib"]) + "\n")
+    f.write("\t".join(str(s.get(c, "")) for c in cols) + f"\t{sys.argv[3]}\n")
+EOF
+      fi
+      rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
+    fi
+    c=$(latest "$NODE_OUT"); ckpt_complete "$c" || continue
+    ep=$(json_get "$c/trainer_state.json" "['epoch']+1e-6" | cut -d. -f1)
+    for E in $EXPORT_EPOCHS; do              # first checkpoint at/after epoch E
+      [ -n "$ep" ] && [ "$ep" -ge "$E" ] && [ ! -f "$HOME_OUT/evals/epoch-$E" ] || continue
+      export_ckpt "$c" "${c##*-}" && echo "${c##*-}" > "$HOME_OUT/evals/epoch-$E"
+    done
+    if [ $((now - last_mirror)) -ge "$MIRROR_EVERY_S" ] && [ ! -f "$HOME_OUT/resume/$(basename "$c")/COMPLETE" ]; then
+      mirror_ckpt "$c" && last_mirror=$(date +%s)
+    fi
+    cp "$c/trainer_state.json" "$HOME_OUT/trainer_state.json" 2>/dev/null
+  done
+}
+
+main_args() {
+  MAIN_ARGS=(run_name="$SFT_RUN_NAME" save_steps="$PLAN_SAVE_STEPS" eval_steps="$PLAN_EVAL_STEPS")
+  local c; c=$(latest "$NODE_OUT")
+  [ -n "$c" ] && [ -f "$c/trainer_state.json" ] && MAIN_ARGS+=(resume_from_checkpoint="$c")
+}
+
+resume_test() {  # first job: stop after the first checkpoint, resume, compare
+  local c ck next t=0 poll=$(( WATCH_S < 30 ? WATCH_S : 30 ))
+  while alive "$TPID"; do
+    c=$(latest "$NODE_OUT"); ckpt_complete "$c" && break; sleep "$poll"
+  done
+  alive "$TPID" || { tlog "resume test skipped: training ended before a checkpoint"; return 0; }
+  ck=${c##*-}; next=$(( (ck / LOGGING_STEPS + 1) * LOGGING_STEPS ))
+  tlog "resume test: checkpoint-$ck complete; waiting for the step-$next log"
+  until PYTHONPATH=$SRC/src python3 -c "
+import sys; from pathlib import Path
+from mas_deepr_eden.sft.train_monitor import read_log, train_entries, step_of
+sys.exit(0 if any(step_of(e) >= $next for e in train_entries(read_log(Path('$NODE_OUT/trainer_log.jsonl')))) else 1)"; do
+    alive "$TPID" || { tlog "resume test skipped: training ended"; return 0; }
+    sleep "$poll"
+  done
+  while saving; do sleep 5; done
+  stop_group "$TPID"; wait "$TPID" 2>/dev/null
+  # resume from what is newest NOW (a save may have landed meanwhile)
+  c=$(latest "$NODE_OUT"); ck=${c##*-}
+  event "resume test: stopped; resuming from checkpoint-$ck"
+  main_args
+  # shellcheck disable=SC2086
+  lf_train "$NODE_OUT" "$ZERO" dataset_dir="$DATA_DIR" "${MAIN_ARGS[@]}" $EXTRA_ARGS
+  until PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor resume-check \
+      --log "$NODE_OUT/trainer_log.jsonl" --ckpt-step "$ck" --out "$LOCAL/resume_test.json" \
+      > "$LOCAL/resume.line" 2>&1; do
+    grep -q 'no resumed segment yet\|has no logged step yet' "$LOCAL/resume.line" || break
+    alive "$TPID" || break
+    t=$((t + poll)); [ $t -lt 3600 ] || break; sleep "$poll"
+  done
+  if grep -q '"ok": true' "$LOCAL/resume.line"; then
+    cp "$LOCAL/resume_test.json" "$HOME_OUT/resume_test.json"
+    event "resume test PASSED: $(cat "$LOCAL/resume.line")"
+  elif grep -q 'no pre-stop log at step' "$LOCAL/resume.line"; then
+    event "resume test inconclusive (a save landed before the stop): $(cat "$LOCAL/resume.line"); next job repeats it"
+  else
+    cp "$LOCAL/resume_test.json" "$HOME_OUT/resume_test.json" 2>/dev/null
+    event "resume test FAILED: $(cat "$LOCAL/resume.line") (training continues; check before the next job)"
+    touch "$HOME_OUT/RESUME_FAILED"
+  fi
+}
+
+train_stage() {
+  PHASE=train
+  mkdir -p "$NODE_OUT" "$HOME_OUT/evals" "$HOME_OUT/resume"
+  prune_cut_checkpoints
+  restore_from_home || return 1
+  export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden} WANDB_DIR=$LOCAL/wandb
+  PYTHONPATH=$SRC/src "$LFV/bin/python" -m mas_deepr_eden.sft.wandb_meta --output-dir "$HOME_OUT" \
+    --data-dir "$DATA_DIR" --config "$CFG" --repo "$SRC" --lf-rev "$LF_REV" --prefix "sft-$RUN" \
+    --cli-args "zero=$ZERO save_steps=$PLAN_SAVE_STEPS eval_steps=$PLAN_EVAL_STEPS nproc=$NPROC $EXTRA_ARGS" \
+    > "$HOME_OUT/wandb.env" || { event "wandb_meta failed"; return 1; }
+  set -a; . "$HOME_OUT/wandb.env"; set +a
+  main_args
+  event "train: ZeRO $ZERO, save/eval every $PLAN_SAVE_STEPS/$PLAN_EVAL_STEPS steps, ${MAIN_ARGS[*]: -1}"
+  watcher & WATCH_PID=$!
+  # shellcheck disable=SC2086
+  lf_train "$NODE_OUT" "$ZERO" dataset_dir="$DATA_DIR" "${MAIN_ARGS[@]}" $EXTRA_ARGS
+  if [ "$RESUME_TEST" = 1 ] && [ ! -f "$HOME_OUT/resume_test.json" ]; then resume_test; fi
+  wait_tpid; local rc=$?
+  [ "$STOPPED" = 1 ] && return 0
+  sleep $((WATCH_S + 10)); kill "$WATCH_PID" 2>/dev/null; WATCH_PID=
+  rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
+  if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then event "training stopped: $(cat "$HOME_OUT/TRAIN_FAILED")"; return 1; fi
+  if [ $rc -ne 0 ]; then event "LLaMA-Factory rc=$rc"; return "$rc"; fi
+  local last; last=$(json_get "$NODE_OUT/trainer_state.json" "['global_step']")
+  [ -n "$last" ] && export_ckpt "$NODE_OUT" "$last" || { event "final export failed"; return 1; }
+  cp "$NODE_OUT/trainer_state.json" "$HOME_OUT/" 2>/dev/null
+  touch "$HOME_OUT/TRAIN_DONE"; event "TRAIN_DONE (final step $last)"
+  # full checkpoints are not needed once the final weights are exported
+  [ -f "$HOME_OUT/evals/step-$last/READY" ] && rm -rf "$HOME_OUT"/resume/checkpoint-* "$NODE_OUT"/checkpoint-*
+  return 0
+}
+
+# -- 7. evals -----------------------------------------------------------------
+
+eval_stage() {
+  PHASE=eval
+  [ "$EVAL_AFTER" = 1 ] || return 0
+  local left; left=$(job_left_s)
+  [ "$left" -ge "$EVAL_MIN_LEFT_S" ] || { tlog "evals: only ${left}s left -> next job"; return 0; }
+  project_env || return 1
+  [ -s "$HOME_OUT/evals/step-0/MODEL_ID" ] || { mkdir -p "$HOME_OUT/evals/step-0"; echo "${BASE_MODEL:-Qwen/Qwen3-4B-Instruct-2507}" > "$HOME_OUT/evals/step-0/MODEL_ID"; }
+  event "evals on GPUs ${CUDA_VISIBLE_DEVICES:-0,1}"
+  IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0,1}"
+  eval_all "$HOME_OUT" "${gpus[@]}"; local rc=$?
+  event "evals rc=$rc: $(tr '\n' ' ' < "$HOME_OUT/evals/SUMMARY.tsv" 2>/dev/null | cut -c1-400)"
+  return "$rc"
+}
+
+# -- stop + main --------------------------------------------------------------
+
+on_stop() {  # USR1 (15 min before the limit) / TERM
+  STOPPED=1
+  event "stop signal in phase $PHASE"
+  case $PHASE in
+    train)
+      local t=0
+      while saving && [ $t -lt 600 ]; do sleep 10; t=$((t + 10)); done
+      [ $t -gt 0 ] && tlog "waited ${t}s for a checkpoint save"
+      stop_group "$TPID"; kill "$WATCH_PID" 2>/dev/null
+      rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
+      event "stopped; next job resumes from $(basename "$(latest "$NODE_OUT")")"
+      exit 0 ;;
+    zero-ab) stop_group "$TPID"; exit 0 ;;
+    eval) eval_stop ;;
+    *) stop_group "$BG_PID"; [ -n "${SERVE_PID:-}" ] && kill "$SERVE_PID" 2>/dev/null; exit 0 ;;
+  esac
+}
+
+train_main() {
+  mkdir -p "$HOME_OUT"
+  trap on_stop USR1 TERM
+  trap 'stop_group "$TPID"; kill $WATCH_PID 2>/dev/null; cleanup_pids "${PIDS[@]}"' EXIT
+  PIDS=()
+  SRC=$REPO
+  if [ -n "${CODE_REV:-}" ]; then
+    SRC=$LOCAL/code
+    git clone -q https://github.com/kapitan05/mas-deepr-eden.git "$SRC" && git -C "$SRC" checkout -q "$CODE_REV" \
+      || { echo "cannot clone mas-deepr-eden $CODE_REV"; return 1; }
+  fi
+  export PYTHONPATH=$SRC/src
+  CFG=${CFG:-$SRC/sft/configs/qwen3-4b-sft.yaml}
+  event "job start: run=$RUN code=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo home) gpus=${CUDA_VISIBLE_DEVICES:-?} left=$(job_left_s)s"
+  df -h /tmp | tail -1
+  if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then
+    event "TRAIN_FAILED present ($(cat "$HOME_OUT/TRAIN_FAILED")): needs a fix; exiting"; return 1
+  fi
+  if [ ! -f "$HOME_OUT/TRAIN_DONE" ]; then
+    data_stage || return 1
+    lf_env || return 1
+    plan_stage || return 1
+    zero_ab || return 1
+    train_stage || return 1
+    [ "$STOPPED" = 1 ] && return 0
+  else
+    tlog "TRAIN_DONE already: evaluation only"
+  fi
+  eval_stage
+}

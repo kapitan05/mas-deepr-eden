@@ -1,6 +1,6 @@
-# SFT handoff: decisions + state (2026-12-22)
+# SFT handoff: decisions + state (2026-12-24)
 
-Branch `sft-train-eval` (pushed to GitHub, last commit d8e8601). Plan file:
+Branch `sft-train-eval` (pushed to GitHub). Plan file:
 `~/.claude/plans/my-goal-for-now-luminous-stallman-of-cdb81952-afd6-40df-898c-139d36b8420c.md`.
 Runbook: `docs/plan/sft-train-runbook.md`.
 
@@ -10,23 +10,24 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
 `wiki_paper` scope, `folding` memory). Result = init for GRPO.
 
 ## SFT recipe (DR-Tulu, `sft/configs/qwen3-4b-sft.yaml`)
-- Settings: lr 4e-5, cosine schedule, warmup 0.1 (transformers 5 key: `warmup_steps: 0.1`), 5 epochs; global batch 128 = 1 per device × GA 64 × 2 GPUs.
+- Settings: lr 4e-5, cosine schedule, warmup 0.1 (transformers 5 key: `warmup_steps: 0.1`), 5 epochs; global batch **512 rows** = 1 per device × GA 256 × 2 GPUs (user decision 2026-12-24: ~4 role rows per trajectory, so 512 rows ≈ DR-Tulu's 128 trajectories per update and their ~400-510 updates).
 - Data handling: cutoff 16384, no packing; records longer than the cutoff are **dropped, not truncated**.
-- Optimizer: wd 0, grad-norm 1.0, adamw_torch, seed 42, bf16, ZeRO-3 (`sft/configs/ds_z3.json`).
+- Optimizer: wd 0, grad-norm 1.0, adamw_torch, seed 42, bf16, fp32 gradient accumulation (`data_types.grad_accum_dtype`). ZeRO stage: **A/B in the first job** (z3/z2/z1, user decision 2026-12-24), `sft/configs/ds_z{1,2,3}.json`; ZeRO-1 communicates once per optimizer step (PCIe, no NVLink). Pinned torch 2.15.0 + DeepSpeed 0.20.0 (the working memory probe 1984209; LF lists DeepSpeed <=0.18.4, never run with this torch).
 - Pins: LLaMA-Factory **885a4ca** + transformers 5.17. Loss masking: upstream LF masks `observation` turns, equivalent to DR-Tulu's span masking (verified, ledger P1).
 - Deviations from DR-Tulu (documented):
   - 4B no-think instead of 8B thinking: the teacher, Qwen3-235B-A22B-Instruct-2507 AWQ, emits no think blocks.
   - Liger + sdpa: no FA2 on sm_120.
   - transformers 5 token-averaged loss.
   - Validation loss per role during training: DR-Tulu had no evaluation during training.
-- Hyperparameters: DR-Tulu values, checked by a **pilot** (1 epoch, about 2k questions). Fallback lr 1e-5.
+- Hyperparameters: DR-Tulu values. **No separate pilot** (user decision 2026-12-24): the first job checks itself (A/B speed + memory + losses, resume test, NaN guard, status/progress files); cancel and fix if anything is off. Fallback lr 1e-5.
 
 ## Evaluation (user decision 2026-12-21)
 - **During training:** only in-trainer validation loss per role (`eval_dataset` = `mas_deepr_sft_val_{manager,browser,synthesizer}`, `eval_on_each_dataset`, `eval_steps` = `save_steps`).
-- **After training only** (`jobs/sft/eval_watch.sh` on the login node waits for `TRAIN_DONE`):
+- **Checkpoint evals** (`jobs/sft/eval_all.sbatch`, also run by the training copies after `TRAIN_DONE`; replaces `eval_watch.sh` + `eval_ckpt.sbatch` + `grade_evals.sbatch`):
   - What: base model (step-0) + checkpoints at epochs 1 and 3 (`EXPORT_EPOCHS`) + final.
-  - Sets: fixed **test-benchmark subsets** (FRAMES 100, ResearchQA 100; `eval_ckpt.sbatch` `SETS`), DR-Tulu style. They only show progress; checkpoints are **never selected** on them. Metric `progress/*`.
-  - **Final model = last step.** No FRAMES dev split. The in-domain 200 set (`runs/data/eval/indomain.jsonl`, held out of training) is optional.
+  - Sets: in-domain 200 (held out of training) + fixed **test-benchmark subsets** (FRAMES 100, ResearchQA 100; `EVAL_SETS`), DR-Tulu style. They only show progress; checkpoints are **never selected** on them. Metric `progress/*`.
+  - Base model step 0 runs now (job 2075930, `evals/step-0/MODEL_ID`); its probe is added once the validation records exist; its W&B points are sent once the training run exists.
+  - **Final model = last step.** No FRAMES dev split.
 - Final: full benchmarks for the final model, base, and teacher.
 
 ## Data generation
@@ -64,18 +65,24 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
 - Node-local `HF_DATASETS_CACHE` and mas-deepr clone; grade job submitted with singleton; smoke/mem_probe disable eval (`eval_strategy='"no"'`: bare `no` is YAML false).
 - Eden HDD pool: `setstripe -p SSD` had been set only on top dirs; old subdirs (`jobs/sft`, `src`, `sft/configs`, ...) kept HDD and their files sat on OST 200-203. Reads hung even with the OST shown FULL (OST 201 EVICTED). All dirs under `~/mas-deepr-eden` and `~/hf` now default SSD; the 299 HDD files were moved (rename only) to `~/hdd-quarantine/` and restored from git + the Mac backup. Old probe/pilot outputs under `runs/gen` still sit on HDD (unused).
 
-## Queue (2026-12-22)
+## 2026-12-24: queue-safe pipeline
+- 2,986 more files on the HDD pool (uv, Qwen3-4B/0.6B weights, Chromium + libs, `~/mas-deepr`) moved to SSD with `lfs migrate` (read-only files: chmod, migrate, restore); weights verified against HF checksums.
+- Jobs read their logic at start; `runs/overrides/<job id>.env` changes a queued job (no resubmit: a resubmit or hold resets queue age; held/dependent jobs gain none).
+- Data safety: resumable filter (score cache), dead-judge guards (filter, grade), filter stats carry the kept file's sha256, export provenance (`inputs`, `exclude_files`), `data_ready.py` stage check.
+- Training (`train_lib.sh`): data stage (export / filter / generation fallback), frozen env, plan, ZeRO A/B, resume test, watcher (status, progress, NaN guard), evals after `TRAIN_DONE`. Eval (`eval_lib.sh`): per-GPU workers, step locks, preflight, transport-failure guard, judge phase, `SUMMARY.tsv`.
+- Verified: pytest; bash harnesses with stubs on the Eden login node; CPU check job 2075924 on stud-1 (real venv, real MCP tools incl. Chromium fetch).
+
+## Queue (2026-12-24)
 | Job | What |
 |---|---|
-| 2070934 | Generation |
-| 2070940 | Smoke train (new script): 0.6B, 30 steps, `EXPORT_EPOCHS=0`; tests GC fix, W&B, per-role validation loss, mid-run + final export, resume copy, HF push |
-| 2070938 | Eden cleanup |
-| 2070935 | Old du job stuck COMPLETING on stud-2 (needs admins) |
+| 2070934 | Generation, then (override) judge + filter + export with in-domain exclusion |
+| 2070940 | Smoke: 0.6B, 1 GPU, runs the NEW training logic via its override (A/B, resume test, export) |
+| 2075930 | Base model eval (step 0): 400 questions + judge grading |
+| (chain) | `chain_train.sh 2070934`: 3 training copies pinned to the generation node once it starts |
 
 ## Next
-1. Smoke checks.
-2. Generation finishes → filter → export.
-3. Pilot (`RUN=pilot`, measure tokens/s, steps/epoch → `SAVE_STEPS`; check resume).
-4. Full run + `eval_watch.sh`.
-5. Final benchmarks.
-6. Add ledger rows (`docs/thesis/ledger.md`).
+1. Smoke 2070940 results: `runs/sft/smoke-v2/{events.log,zero_ab.json,resume_test.json,status.json}`.
+2. Generation 2070934 → filter → export (`runs/data/sft/dataset_stats.json`).
+3. Copies train (check the first job's `zero_ab.json`, `resume_test.json`, `progress.tsv`, first val losses).
+4. Evals (`evals/SUMMARY.tsv`), then final benchmarks.
+5. Add ledger rows (`docs/thesis/ledger.md`).

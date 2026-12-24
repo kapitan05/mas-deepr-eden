@@ -21,16 +21,6 @@ export PLAYWRIGHT_BROWSERS_PATH=$HOME/pw-browsers   # crawl4ai Chromium (fetch_p
 export LD_LIBRARY_PATH=$HOME/chromium-libs/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}   # Chromium libs (no root)
 # Secrets (WANDB_API_KEY, HF_TOKEN, ...) come from $REPO/.env, chmod 600.
 if [ -f "$REPO/.env" ]; then set -a; . "$REPO/.env"; set +a; fi
-# Per-job settings read at job START: Slurm froze the job script at
-# submission, so this is how a queued job gets new settings without being
-# resubmitted (which would reset its queue age). runs/overrides/<job id>.env
-# holds plain `export VAR=value` lines; printed into the job log, so no
-# secrets (Eden files are public; secrets stay in .env).
-if [ -n "${SLURM_JOB_ID:-}" ] && [ -f "$REPO/runs/overrides/$SLURM_JOB_ID.env" ]; then
-  echo "overrides from runs/overrides/$SLURM_JOB_ID.env:"
-  sed 's/^/  | /' "$REPO/runs/overrides/$SLURM_JOB_ID.env"
-  . "$REPO/runs/overrides/$SLURM_JOB_ID.env"
-fi
 # Smoke 2025-11-17: vllm 0.34.0 + torch 2.14 imports on sm_120 ONLY with
 # pyopenssl>=25.1 (else AttributeError: module lib has no attribute GEN_EMAIL).
 export VLLM_SPEC=${VLLM_SPEC:-vllm==0.34.0}
@@ -50,3 +40,14 @@ wait_http() {  # wait_http URL PID TIMEOUT_S
   return 1
 }
 cleanup_pids() { for p in "$@"; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; }
+# Per-job settings read at job START: Slurm froze the job script at
+# submission, so this is how a queued job gets new settings without being
+# resubmitted (which would reset its queue age). runs/overrides/<job id>.env
+# holds plain `export VAR=value` lines (last in this file: it can use the
+# helpers above); printed into the job log, so no secrets (Eden files are
+# public; secrets stay in .env).
+if [ -n "${SLURM_JOB_ID:-}" ] && [ -f "$REPO/runs/overrides/$SLURM_JOB_ID.env" ]; then
+  echo "overrides from runs/overrides/$SLURM_JOB_ID.env:"
+  sed 's/^/  | /' "$REPO/runs/overrides/$SLURM_JOB_ID.env"
+  . "$REPO/runs/overrides/$SLURM_JOB_ID.env"
+fi

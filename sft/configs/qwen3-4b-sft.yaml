@@ -1,8 +1,13 @@
-# Full-parameter SFT, Qwen3-4B-Instruct-2507, 2x RTX PRO 6000 (ZeRO-3).
+# Full-parameter SFT, Qwen3-4B-Instruct-2507, 2x RTX PRO 6000 (ZeRO stage
+# chosen per run by a short A/B in the first job: jobs/sft/train_lib.sh).
 # Recipe = DR-Tulu SFT (rlresearch/dr-tulu sft/llama-factory/train/
 # qwen3-8B-sft-final.yaml + DR-Tulu-SFT-8B trainer_state/training_args):
 #   lr 4e-5 cosine, warmup 0.1, 5 epochs, global batch 128, cutoff 16384,
 #   no packing, wd 0, max_grad_norm 1.0, adamw_torch, seed 42, ZeRO-3 bf16.
+# Global batch 512 ROWS (2026-12-24 decision): we split each trajectory into
+# ~4 role rows, so 512 rows ~ 123 trajectories per update and ~400 updates,
+# close to DR-Tulu's 128 trajectories / ~510 updates (128 rows would be 4x
+# their number of updates at the same lr).
 # Deviations (documented): 4B Instruct-2507 no-think base (teacher data has
 # no thinking); upstream LF observation masking instead of the fork's
 # <tool_output> span masking (same effect, ledger P1); Liger + sdpa (memory,
@@ -38,8 +43,8 @@ dataloader_num_workers: 4
 ### output
 output_dir: runs/sft/qwen3-4b
 logging_steps: 5
-save_steps: 150              # ~0.5 epoch at ~40k rows; set from the pilot (SAVE_STEPS)
-save_total_limit: 1          # ZeRO-3 ckpt incl. optimizer ~56GB; keep 1 on Lustre
+save_steps: 20               # job sets ~1/4 epoch from the data size (train_plan.env)
+save_total_limit: 1          # full ckpt incl. optimizer ~56GB; node-local, keep 1
 save_only_model: false       # needed to resume across 1-day jobs
 plot_loss: true
 overwrite_output_dir: false  # false => auto-resume from last checkpoint
@@ -49,12 +54,12 @@ include_num_input_tokens_seen: true
 
 ### eval
 eval_strategy: steps
-eval_steps: 150              # = save_steps: one val-loss point per checkpoint
+eval_steps: 40               # job sets ~1/2 epoch from the data size
 per_device_eval_batch_size: 1
 
 ### train
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 64   # x2 GPUs = 128 sequences / step (DR-Tulu)
+gradient_accumulation_steps: 256  # x2 GPUs x1 = 512 rows / step (see top)
 learning_rate: 4.0e-5
 num_train_epochs: 5.0
 lr_scheduler_type: cosine
