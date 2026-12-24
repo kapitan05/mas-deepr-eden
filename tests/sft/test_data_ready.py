@@ -13,6 +13,7 @@ from mas_deepr_eden.sft.data_ready import (
     NEED_FILTER,
     READY,
     check,
+    file_sha256,
     records_fingerprint,
     shard_files,
 )
@@ -85,6 +86,8 @@ def _fake_filter(layout: dict[str, Path]) -> None:
         "kept_records": 3,
         "kept_questions": 3,
         "records_fingerprint": records_fingerprint(shard_files(layout["gen"])),
+        "out_bytes": layout["filtered"].stat().st_size,
+        "out_sha256": file_sha256(layout["filtered"]),
     }
     layout["filtered"].with_suffix(".stats.json").write_text(json.dumps(stats))
 
@@ -150,9 +153,31 @@ def test_export_must_match_filtered_and_exclusions(layout: dict[str, Path]) -> N
 
     _export(layout)
     layout["filtered"].write_text(_record("q1").model_dump_json() + "\n")
+    _fake_filter_stats_only(layout)
     code, status = _check(layout)
     assert code == NEED_EXPORT
     assert status["export"]["reason"] == "exported from other records"  # type: ignore[index]
+
+
+def _fake_filter_stats_only(layout: dict[str, Path]) -> None:
+    path = layout["filtered"].with_suffix(".stats.json")
+    stats = json.loads(path.read_text())
+    stats["out_bytes"] = layout["filtered"].stat().st_size
+    stats["out_sha256"] = file_sha256(layout["filtered"])
+    path.write_text(json.dumps(stats))
+
+
+def test_partial_copy_of_filtered_needs_filter(layout: dict[str, Path]) -> None:
+    """Mirror cut mid-file: stats say N bytes, the file has fewer."""
+    _fake_filter(layout)
+    data = layout["filtered"].read_bytes()
+    layout["filtered"].write_bytes(data[: len(data) // 2])
+    code, status = _check(layout)
+    assert code == NEED_FILTER
+    assert status["filter"] == {
+        "filtered": False,
+        "reason": "filtered file differs from stats",
+    }
 
 
 def test_missing_input(layout: dict[str, Path]) -> None:

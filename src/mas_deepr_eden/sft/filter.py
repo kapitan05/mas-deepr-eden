@@ -924,6 +924,10 @@ class FilterStats(BaseModel):
     cache_hits: int = 0
     judge_calls: int | None = None
     records_fingerprint: str | None = None
+    # The kept-records file as written: a copy cut short (node -> home
+    # mirror) is caught by data_ready.py before anything is exported from it.
+    out_bytes: int | None = None
+    out_sha256: str | None = None
 
 
 class TrajectoryVerdict(BaseModel):
@@ -1552,9 +1556,10 @@ async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterSta
     cfg.out.parent.mkdir(parents=True, exist_ok=True)
     # Stats last: data_ready.py takes <out>.stats.json as "filter finished".
     cfg.stats_path().unlink(missing_ok=True)
-    atomic_write_text(
-        cfg.out, "".join(r.model_dump_json() + "\n" for r in result.records)
-    )
+    kept = "".join(r.model_dump_json() + "\n" for r in result.records).encode()
+    atomic_write_text(cfg.out, kept.decode())
+    result.stats.out_bytes = len(kept)
+    result.stats.out_sha256 = hashlib.sha256(kept).hexdigest()
     atomic_write_text(
         cfg.verdicts_path(),
         "".join(v.model_dump_json() + "\n" for v in result.verdicts),

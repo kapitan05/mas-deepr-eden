@@ -119,6 +119,12 @@ def filter_status(filtered: Path, gen_dir: Path) -> dict[str, object]:
     if got != want:
         reason = "no records_fingerprint" if got is None else "records changed"
         return {"filtered": False, "reason": reason}
+    size, digest = stats.get("out_bytes"), stats.get("out_sha256")
+    if size is None or digest is None:
+        return {"filtered": False, "reason": "no out_sha256 in stats"}
+    if filtered.stat().st_size != size or file_sha256(filtered) != digest:
+        # e.g. the node -> home copy was cut: never export a partial file
+        return {"filtered": False, "reason": "filtered file differs from stats"}
     return {
         "filtered": True,
         "kept_records": stats.get("kept_records"),

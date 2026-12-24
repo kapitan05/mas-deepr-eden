@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mas_deepr_eden.sft.data_ready import records_fingerprint, shard_files
+from mas_deepr_eden.sft.data_ready import (
+    file_sha256,
+    records_fingerprint,
+    shard_files,
+)
 from mas_deepr_eden.sft.filter import (
     FileScoreCache,
     FilterConfig,
@@ -1018,3 +1022,5 @@ async def test_stats_carry_the_records_fingerprint(tmp_path: Path) -> None:
     on_disk = json.loads(cfg.stats_path().read_text())
     want = records_fingerprint(shard_files(tmp_path / "records"))
     assert stats.records_fingerprint == on_disk["records_fingerprint"] == want
+    assert on_disk["out_bytes"] == cfg.out.stat().st_size
+    assert on_disk["out_sha256"] == file_sha256(cfg.out)
