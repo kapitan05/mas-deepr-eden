@@ -640,6 +640,10 @@ def score_step(step_dir: Path, cfg: EvalConfig) -> dict[str, float]:
     return metrics
 
 
+class GradingFailedError(RuntimeError):
+    """Too many judge failures for a step: its graded.json is not written."""
+
+
 def grade_step(
     step_dir: Path, cfg: EvalConfig, judge_overrides: Row
 ) -> dict[str, float]:
@@ -658,6 +662,7 @@ def grade_step(
     )
     judge = MasDeeprJudge(fcfg)
     metrics: dict[str, float] = {}
+    errors = graded = 0
     for name in EVAL_SETS:
         gen_dir = step_dir / "gen" / name
         if not gen_dir.exists() or not (cfg.sets_dir / f"{name}.jsonl").exists():
@@ -665,6 +670,13 @@ def grade_step(
         items = _set_items(cfg.sets_dir, name)
         records = read_records([gen_dir])
         outcomes = asyncio.run(_scores(group_trajectories(records), items, fcfg, judge))
+        graded += len(outcomes)
+        errors += sum(1 for o in outcomes.values() if o == "grading_error")
+        # A dead judge would count every question 0: no graded.json, rerun.
+        if errors > max(3, int(0.02 * graded)):
+            raise GradingFailedError(
+                f"{step_dir.name}: {errors} grading errors in {graded} questions"
+            )
         metrics.update(
             {
                 k: v

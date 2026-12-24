@@ -29,7 +29,9 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
+import time
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -37,6 +39,7 @@ from typing import Literal, Protocol, TypedDict, cast
 
 from pydantic import BaseModel, Field
 
+from mas_deepr_eden.sft.data_ready import file_sha256
 from mas_deepr_eden.sft.schema import ChatMessage, Role, SFTRecord, ToolCall
 
 logger = logging.getLogger(__name__)
@@ -610,6 +613,22 @@ def dataset_stats(records: Sequence[SFTRecord], data_file: Path) -> dict[str, ob
     }
 
 
+EXCLUDE_ENV = "SFT_EXPORT_EXCLUDE_QUESTIONS"
+
+
+def _env_paths(name: str) -> list[Path]:
+    """Paths from a space-separated env var (a job override sets it)."""
+    return [Path(p) for p in os.environ.get(name, "").split()]
+
+
+def _file_entry(path: Path) -> dict[str, object]:
+    return {
+        "name": path.name,
+        "bytes": path.stat().st_size,
+        "sha256": file_sha256(path),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--records", type=Path, nargs="+", required=True)
@@ -638,11 +657,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--exclude-questions",
         type=Path,
         nargs="*",
-        default=[],
-        help="JSONL files whose question_ids (eval sets) are left out entirely",
+        default=_env_paths(EXCLUDE_ENV),
+        help="JSONL files whose question_ids (eval sets) are left out entirely "
+        f"(default: the paths in ${EXCLUDE_ENV}, space-separated)",
     )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
+    if args.exclude_questions:
+        logger.info(
+            "excluding questions of %s",
+            " ".join(str(p) for p in args.exclude_questions),
+        )
+    # Written last: its presence means this export finished (data_ready.py).
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "dataset_stats.json").unlink(missing_ok=True)
 
     records: list[SFTRecord] = []
     for path in args.records:
@@ -661,10 +689,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         exclude_questions=frozenset(excluded),
     )
     stats: dict[str, object] = {
+        "dataset_name": args.dataset_name,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        # Provenance (data_ready.py: was this export made from these records,
+        # with the eval questions left out?)
+        "inputs": [_file_entry(p) for p in args.records],
+        "exclude_files": [
+            {**_file_entry(p), "questions": len(read_question_ids(p))}
+            for p in args.exclude_questions
+        ],
         "excluded_questions": len(excluded),
         "excluded_records": sum(1 for r in records if r.question_id in excluded),
         "max_tokens": args.max_tokens,
         "val_fraction": args.val_fraction,
+        "val_per_role_max": args.val_per_role_max,
     }
     for name, part in parts.items():
         counts = export_records(

@@ -449,3 +449,43 @@ def test_train_part_is_question_shuffled_and_stable() -> None:
     assert all(questions[k] == questions[k + 1] for k in range(0, len(train), 2))
     again = split_parts(list(reversed(records)))["mas_deepr_sft"]
     assert [r.record_id for r in again] == [r.record_id for r in train]
+
+
+def test_env_exclusion_and_provenance_in_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queued job's override sets the exclusion; stats say what was used."""
+    records = [
+        _manager_record().model_copy(
+            update={"question_id": f"q{i}", "record_id": f"q{i}:manager:0"}
+        )
+        for i in range(4)
+    ]
+    path = tmp_path / "filtered.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records), "utf-8")
+    held = tmp_path / "indomain.jsonl"
+    held.write_text(json.dumps({"question_id": "q0"}) + "\n")
+    monkeypatch.setenv("SFT_EXPORT_EXCLUDE_QUESTIONS", str(held))
+    out = tmp_path / "out"
+    main(["--records", str(path), "--out-dir", str(out), "--skip-template-check"])
+
+    kept = (out / "mas_deepr_sft.records.jsonl").read_text("utf-8").splitlines()
+    assert {json.loads(x)["question_id"] for x in kept} == {"q1", "q2", "q3"}
+    stats = json.loads((out / "dataset_stats.json").read_text("utf-8"))
+    assert stats["dataset_name"] == "mas_deepr_sft"
+    assert [i["name"] for i in stats["inputs"]] == ["filtered.jsonl"]
+    assert stats["inputs"][0]["bytes"] == path.stat().st_size
+    assert stats["exclude_files"][0]["questions"] == 1
+    assert stats["excluded_questions"] == 1 and stats["excluded_records"] == 1
+
+
+def test_failed_export_leaves_no_stats(tmp_path: Path) -> None:
+    """dataset_stats.json = "export finished": a crash must not leave an old one."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "dataset_stats.json").write_text("{}")
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{not json\n", "utf-8")
+    with pytest.raises(ValueError):
+        main(["--records", str(bad), "--out-dir", str(out), "--skip-template-check"])
+    assert not (out / "dataset_stats.json").exists()

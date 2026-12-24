@@ -15,6 +15,13 @@ question). Per trajectory:
 Everything up to the I/O section is pure (no network, no files) so the rules
 are unit-testable; the judge sits behind the ``Judge`` protocol.
 
+Resumable: each finished score is appended to ``<out>.cache.jsonl`` (key =
+hash of the scoring config, judge prompts, prompt item and trajectory), so a
+run cut by the time limit or a dead judge redoes only what is missing.
+Outputs are written only when the run finished with few grading errors
+(``max_grading_error_fraction``); a dead judge exits 1 instead of writing a
+silently truncated dataset.
+
 Usage::
 
     python -m mas_deepr_eden.sft.filter --config filter.yaml \
@@ -25,6 +32,7 @@ Only ids, counts and scores are logged -- never prompt or answer text.
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -36,7 +44,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import IO, Literal, Protocol
 
 import yaml
 from mas_deepr.evals.graders import (  # type: ignore[import-untyped, unused-ignore]
@@ -52,6 +60,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
+from mas_deepr_eden.sft.data_ready import records_fingerprint
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
 from mas_deepr_eden.sft.grounding import (
     citation_problems,
@@ -138,6 +147,14 @@ class FilterConfig(BaseModel):
     out: Path
     stats_out: Path | None = None  # default: <out>.stats.json
     verdicts_out: Path | None = None  # default: <out>.verdicts.jsonl
+    # Finished scores, appended as they come (resume after a cut run).
+    # Default <out>.cache.jsonl; use_cache=false: always re-score.
+    cache_out: Path | None = None
+    use_cache: bool = True
+    # More grading errors (judge down / unparseable) than this share of the
+    # graded trajectories (and more than 5) -> no outputs, exit 1.
+    max_grading_error_fraction: float = Field(default=0.005, ge=0.0, le=1.0)
+    progress_every_s: float = Field(default=60.0, gt=0.0)
 
     # Scoring
     short_f1_threshold: float = 0.6
@@ -202,6 +219,37 @@ class FilterConfig(BaseModel):
 
     def verdicts_path(self) -> Path:
         return self.verdicts_out or self.out.with_suffix(".verdicts.jsonl")
+
+    def cache_path(self) -> Path:
+        return self.cache_out or self.out.with_suffix(".cache.jsonl")
+
+
+# Config fields a trajectory's score depends on (cache key). Not the judge
+# endpoint or concurrency: those change per job, the verdict does not.
+_SCORING_FIELDS = (
+    "short_f1_threshold",
+    "list_f1_threshold",
+    "long_score_threshold",
+    "long_pass",
+    "short_judge_fallback",
+    "ungraded_policy",
+    "judge_votes",
+    "default_rubrics",
+    "require_grounded_answer",
+    "grounding_evidence_chars",
+    "judge_model",
+)
+
+
+def scoring_fingerprint(cfg: FilterConfig) -> str:
+    """Hash of everything besides the trajectory that decides its score."""
+    fields = cfg.model_dump(mode="json", include=set(_SCORING_FIELDS))
+    templates = [
+        p.read_text(encoding="utf-8")
+        for p in (SHORT_JUDGE_PATH, LONG_JUDGE_PATH, GROUNDED_JUDGE_PATH)
+    ]
+    blob = json.dumps({"cfg": fields, "templates": templates}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
 
 
 # -- trajectories ------------------------------------------------------------
@@ -749,6 +797,7 @@ class MasDeeprJudge:
         # question_id -> judge replies, so a verdict can say why (trace viewer)
         self.notes: defaultdict[str, list[str]] = defaultdict(list)
         self._votes = cfg.judge_votes
+        self.calls = 0  # judge requests sent (progress / stats)
         self._long_pass: LongPass = cfg.long_pass
 
     def _retrying(self) -> AsyncRetrying:
@@ -777,6 +826,7 @@ class MasDeeprJudge:
         ]
         async for attempt in self._retrying():
             with attempt:
+                self.calls += 1
                 score, _ = await self._client.grade_research_rubrics(
                     prompt=prompt,
                     rubrics=criteria,
@@ -824,6 +874,7 @@ class MasDeeprJudge:
     ) -> bool:
         async for attempt in self._retrying():
             with attempt:
+                self.calls += 1
                 reply = await self._client._run(prompt, question_id=question_id)
                 verdict = parse(reply)
                 self.notes[question_id].append(reply.strip()[-_NOTE_CHARS:])
@@ -868,6 +919,11 @@ class FilterStats(BaseModel):
     trajectory_rejects: dict[str, int] = Field(default_factory=dict)
     record_rejects: dict[str, int] = Field(default_factory=dict)
     balance_drops: dict[str, int] = Field(default_factory=dict)
+    # Run health / provenance (data_ready.py checks records_fingerprint).
+    grading_errors: int = 0
+    cache_hits: int = 0
+    judge_calls: int | None = None
+    records_fingerprint: str | None = None
 
 
 class TrajectoryVerdict(BaseModel):
@@ -985,6 +1041,68 @@ def _threshold(item: PromptItem, cfg: FilterConfig) -> float:
     return cfg.list_f1_threshold if list_entries(item) else cfg.short_f1_threshold
 
 
+class ScoreCache(Protocol):
+    """Finished trajectory scores by key (see ``trajectory_cache_key``)."""
+
+    def get(self, key: str) -> Mapping[str, object] | None: ...
+
+    def put(self, key: str, entry: Mapping[str, object]) -> None: ...
+
+
+# Outcomes that depend on the run, not the trajectory: never cached.
+_UNCACHED = frozenset({"grading_error", "no_judge"})
+
+
+def trajectory_cache_key(
+    fingerprint: str, item: PromptItem, trajectory: Trajectory
+) -> str:
+    digest = hashlib.sha256(fingerprint.encode())
+    digest.update(item.model_dump_json().encode())
+    for record in trajectory.records:
+        digest.update(record.model_dump_json().encode())
+    return digest.hexdigest()
+
+
+def outcome_entry(outcome: Scored | str, notes: Sequence[str]) -> dict[str, object]:
+    if isinstance(outcome, str):
+        return {"reason": outcome, "notes": list(notes)}
+    return {
+        "score": outcome.score,
+        "method": outcome.method,
+        "grounding": outcome.grounding,
+        "notes": list(notes),
+    }
+
+
+def outcome_from_entry(
+    entry: Mapping[str, object], trajectory: Trajectory
+) -> Scored | str | None:
+    reason = entry.get("reason")
+    if isinstance(reason, str):
+        return reason
+    score, method, grounding = (
+        entry.get("score"),
+        entry.get("method"),
+        entry.get("grounding"),
+    )
+    if isinstance(score, int | float) and isinstance(method, str):
+        return Scored(
+            trajectory,
+            float(score),
+            method,
+            grounding if isinstance(grounding, str) else None,
+        )
+    return None
+
+
+@dataclass
+class _Progress:
+    total: int = 0
+    done: int = 0
+    hits: int = 0
+    errors: int = 0
+
+
 async def filter_records(
     records: Sequence[SFTRecord],
     items: Mapping[str, PromptItem],
@@ -992,8 +1110,13 @@ async def filter_records(
     cfg: FilterConfig,
     judge: Judge | None = None,
     count_tokens: Callable[[SFTRecord], int] | None = None,
+    cache: ScoreCache | None = None,
 ) -> FilterResult:
-    """Run the whole Phase-4 policy on in-memory records."""
+    """Run the whole Phase-4 policy on in-memory records.
+
+    With ``cache``, finished scores are looked up / stored there, so a rerun
+    after a cut run asks the judge only for the trajectories still missing.
+    """
     stats = FilterStats(input_records=len(records))
     stats.input_by_role = dict(Counter(r.role for r in records))
     traj_rejects: Counter[str] = Counter()
@@ -1016,8 +1139,17 @@ async def filter_records(
 
     # 1+2: structural checks, then scoring (judge calls bounded by a semaphore)
     semaphore = asyncio.Semaphore(cfg.judge_concurrency)
+    fingerprint = scoring_fingerprint(cfg) if cache is not None else ""
+    cached_notes: dict[str, list[str]] = {}
+    progress = _Progress()
 
     async def _score(trajectory: Trajectory) -> Scored | str:
+        try:
+            return await _score_one(trajectory)
+        finally:
+            progress.done += 1
+
+    async def _score_one(trajectory: Trajectory) -> Scored | str:
         item = items[trajectory.question_id]
         reason = trajectory_reject_reason(
             trajectory,
@@ -1026,16 +1158,52 @@ async def filter_records(
         )
         if reason is not None:
             return reason
+        key = ""
+        if cache is not None:
+            key = trajectory_cache_key(fingerprint, item, trajectory)
+            entry = cache.get(key)
+            cached = outcome_from_entry(entry, trajectory) if entry else None
+            if entry is not None and cached is not None:
+                progress.hits += 1
+                notes = entry.get("notes")
+                if isinstance(notes, list) and notes:
+                    cached_notes[trajectory.question_id] = [str(n) for n in notes]
+                return cached
         async with semaphore:
             try:
-                return await score_trajectory(trajectory, item, cfg=cfg, judge=judge)
+                outcome = await score_trajectory(trajectory, item, cfg=cfg, judge=judge)
             except Exception as exc:
                 logger.warning(
                     "grading failed trajectory=%s error=%s",
                     trajectory.key,
                     type(exc).__name__,
                 )
+                progress.errors += 1
                 return "grading_error"
+        uncached = isinstance(outcome, str) and outcome in _UNCACHED
+        if cache is not None and not uncached:
+            all_notes: Mapping[str, list[str]] = getattr(judge, "notes", {})
+            cache.put(
+                key, outcome_entry(outcome, all_notes.get(trajectory.question_id, []))
+            )
+        return outcome
+
+    finished = asyncio.Event()
+
+    async def _report() -> None:
+        # wait_for on an event, not asyncio.sleep: tests patch sleep away
+        while not finished.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(finished.wait(), timeout=cfg.progress_every_s)
+            logger.info(
+                "filter progress scored=%d/%d cache_hits=%d grading_errors=%d "
+                "judge_calls=%s",
+                progress.done,
+                progress.total,
+                progress.hits,
+                progress.errors,
+                getattr(judge, "calls", None),
+            )
 
     verdicts: dict[str, TrajectoryVerdict] = {
         t.key: TrajectoryVerdict(
@@ -1048,7 +1216,17 @@ async def filter_records(
         for t in trajectories
     }
     gradable = [t for t in trajectories if t.question_id in items]
-    outcomes = await asyncio.gather(*(_score(t) for t in gradable))
+    progress.total = len(gradable)
+    reporter = asyncio.create_task(_report())
+    try:
+        outcomes = await asyncio.gather(*(_score(t) for t in gradable))
+    finally:
+        finished.set()
+        await reporter  # logs the final count once
+    stats.grading_errors = progress.errors
+    stats.cache_hits = progress.hits
+    calls = getattr(judge, "calls", None)
+    stats.judge_calls = calls if isinstance(calls, int) else None
     scored: defaultdict[str, list[Scored]] = defaultdict(list)
     for trajectory, outcome in zip(gradable, outcomes, strict=True):
         if isinstance(outcome, str):
@@ -1177,7 +1355,9 @@ async def filter_records(
     stats.balance_drops = balance
     notes: Mapping[str, list[str]] = getattr(judge, "notes", {})
     for verdict in verdicts.values():
-        verdict.judge_notes = list(notes.get(verdict.question_id, []))
+        verdict.judge_notes = list(
+            notes.get(verdict.question_id) or cached_notes.get(verdict.question_id, [])
+        )
     kept_ids = {r.record_id for r in kept}
     for trajectory in trajectories:
         verdict = verdicts[trajectory.key]
@@ -1275,28 +1455,112 @@ def needs_judge(items: Iterable[PromptItem], cfg: FilterConfig) -> bool:
     return False
 
 
+class FileScoreCache:
+    """``ScoreCache`` over an append-only JSONL file.
+
+    One line per finished trajectory, flushed as it comes, so a killed run
+    loses at most the scores in flight. A torn last line is skipped on load
+    and a newline is put before the next append.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._entries: dict[str, dict[str, object]] = {}
+        self._handle: IO[str] | None = None
+        if path.exists():
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(row, dict) and isinstance(row.get("key"), str):
+                        self._entries[row["key"]] = row
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def get(self, key: str) -> Mapping[str, object] | None:
+        return self._entries.get(key)
+
+    def put(self, key: str, entry: Mapping[str, object]) -> None:
+        row = {"key": key, **entry}
+        self._entries[key] = row
+        if self._handle is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            torn = False
+            if self.path.exists() and self.path.stat().st_size > 0:
+                with self.path.open("rb") as handle:
+                    handle.seek(-1, 2)
+                    torn = handle.read(1) != b"\n"
+            self._handle = self.path.open("a", encoding="utf-8")
+            if torn:
+                self._handle.write("\n")
+        self._handle.write(json.dumps(row) + "\n")
+        self._handle.flush()
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+
+class TooManyGradingErrorsError(RuntimeError):
+    """The judge failed on too many trajectories: outputs not written."""
+
+
+def allowed_grading_errors(cfg: FilterConfig, graded: int) -> int:
+    return max(5, int(cfg.max_grading_error_fraction * graded))
+
+
 async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterStats:
-    """Load, filter, and write kept records + the stats JSON (atomically)."""
+    """Load, filter, and write kept records + the stats JSON (atomically).
+
+    Raises ``TooManyGradingErrorsError`` (nothing written; the cache keeps
+    the finished scores) when the judge failed on too many trajectories.
+    """
     records = read_records(cfg.records)
     items = read_prompt_map(cfg.prompts)
     used = {r.question_id for r in records}
     if judge is None and needs_judge((items[q] for q in used if q in items), cfg):
         judge = MasDeeprJudge(cfg)
     counter = hf_token_counter(cfg.tokenizer) if cfg.tokenizer else None
-    logger.info("filtering %d records, %d prompt items", len(records), len(items))
-    result = await filter_records(
-        records, items, cfg=cfg, judge=judge, count_tokens=counter
+    cache = FileScoreCache(cfg.cache_path()) if cfg.use_cache else None
+    logger.info(
+        "filtering %d records, %d prompt items, %d cached scores",
+        len(records),
+        len(items),
+        len(cache) if cache is not None else 0,
     )
+    try:
+        result = await filter_records(
+            records, items, cfg=cfg, judge=judge, count_tokens=counter, cache=cache
+        )
+    finally:
+        if cache is not None:
+            cache.close()
+    result.stats.records_fingerprint = records_fingerprint(
+        expand_record_paths(cfg.records)
+    )
+    allowed = allowed_grading_errors(cfg, result.stats.input_trajectories)
+    if result.stats.grading_errors > allowed:
+        raise TooManyGradingErrorsError(
+            f"{result.stats.grading_errors} grading errors > {allowed} allowed "
+            f"(of {result.stats.input_trajectories} trajectories): judge down? "
+            "Nothing written; rerun resumes from the cache."
+        )
     cfg.out.parent.mkdir(parents=True, exist_ok=True)
+    # Stats last: data_ready.py takes <out>.stats.json as "filter finished".
+    cfg.stats_path().unlink(missing_ok=True)
     atomic_write_text(
         cfg.out, "".join(r.model_dump_json() + "\n" for r in result.records)
     )
     atomic_write_text(
-        cfg.stats_path(), json.dumps(result.stats.model_dump(), indent=2) + "\n"
-    )
-    atomic_write_text(
         cfg.verdicts_path(),
         "".join(v.model_dump_json() + "\n" for v in result.verdicts),
+    )
+    atomic_write_text(
+        cfg.stats_path(), json.dumps(result.stats.model_dump(), indent=2) + "\n"
     )
     return result.stats
 
@@ -1319,7 +1583,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     cfg = load_config(args.config, args.overrides)
-    stats = asyncio.run(run_filter(cfg))
+    try:
+        stats = asyncio.run(run_filter(cfg))
+    except TooManyGradingErrorsError as exc:
+        logger.error("filter FAILED: %s", exc)
+        return 1
     logger.info("filter done %s", stats.model_dump_json())
     return 0
 

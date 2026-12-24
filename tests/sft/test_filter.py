@@ -7,10 +7,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mas_deepr_eden.sft.data_ready import records_fingerprint, shard_files
 from mas_deepr_eden.sft.filter import (
+    FileScoreCache,
     FilterConfig,
     MasDeeprJudge,
     Scored,
+    TooManyGradingErrorsError,
     Trajectory,
     balance_roles,
     cap_rewrites,
@@ -886,3 +889,132 @@ async def test_short_answer_must_be_in_tool_results(tmp_path: Path) -> None:
     judge.grounded = True  # the judge finds it ("American" -> "United States")
     result = await filter_records(records, items, cfg=cfg, judge=judge)
     assert {v.question_id: v.grounding for v in result.verdicts}["memory"] == "judge"
+
+
+# -- resume cache + grading-error guard --------------------------------------
+
+
+class _DictCache:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, object]] = {}
+
+    def get(self, key: str) -> dict[str, object] | None:
+        return self.rows.get(key)
+
+    def put(self, key: str, entry: object) -> None:
+        assert isinstance(entry, dict)
+        self.rows[key] = dict(entry)
+
+
+def _long_case() -> tuple[list[SFTRecord], dict[str, PromptItem]]:
+    rubrics = [RubricItem(criterion="covers X", weight=1.0)]
+    records = _trajectory("l1", "a", source="dr_tulu_sft") + _trajectory(
+        "l2", "b", source="dr_tulu_sft"
+    )
+    items = {
+        q: _item(q, None, rubrics=rubrics, source="dr_tulu_sft") for q in ("l1", "l2")
+    }
+    return records, items
+
+
+async def test_cache_resumes_without_asking_the_judge(tmp_path: Path) -> None:
+    records, items = _long_case()
+    cache = _DictCache()
+    cfg = _cfg(tmp_path)
+    first = await filter_records(
+        records,
+        items,
+        cfg=cfg,
+        judge=FakeJudge({"l1": [0.9], "l2": [0.2]}),
+        cache=cache,
+    )
+    assert len(cache.rows) == 2 and first.stats.cache_hits == 0
+    judge = FakeJudge({})  # any judge call would raise -> grading_error
+    second = await filter_records(records, items, cfg=cfg, judge=judge, cache=cache)
+    assert judge.rubric_calls == [] and second.stats.cache_hits == 2
+    assert second.stats.grading_errors == 0
+    assert [r.record_id for r in second.records] == [r.record_id for r in first.records]
+    assert second.stats.score_methods == first.stats.score_methods
+
+
+async def test_cache_misses_when_scoring_rules_change(tmp_path: Path) -> None:
+    records, items = _long_case()
+    cache = _DictCache()
+    judge = FakeJudge({"l1": [0.9, 0.9], "l2": [0.2, 0.2]})
+    await filter_records(records, items, cfg=_cfg(tmp_path), judge=judge, cache=cache)
+    changed = _cfg(tmp_path, judge_model="other-judge")
+    result = await filter_records(records, items, cfg=changed, judge=judge, cache=cache)
+    assert result.stats.cache_hits == 0 and len(judge.rubric_calls) == 4
+
+
+async def test_grading_errors_are_not_cached(tmp_path: Path) -> None:
+    records, items = _long_case()
+    cache = _DictCache()
+    judge = FakeJudge({"l1": [], "l2": [1.0]})  # l1 -> IndexError
+    result = await filter_records(
+        records, items, cfg=_cfg(tmp_path), judge=judge, cache=cache
+    )
+    assert result.stats.grading_errors == 1 and len(cache.rows) == 1
+    retry = await filter_records(
+        records,
+        items,
+        cfg=_cfg(tmp_path),
+        judge=FakeJudge({"l1": [0.8]}),
+        cache=cache,
+    )
+    assert retry.stats.cache_hits == 1 and retry.stats.grading_errors == 0
+    assert {r.question_id for r in retry.records} == {"l1", "l2"}
+
+
+def test_file_cache_survives_a_torn_last_line(tmp_path: Path) -> None:
+    path = tmp_path / "kept.cache.jsonl"
+    cache = FileScoreCache(path)
+    cache.put("a", {"score": 1.0, "method": "rubrics", "notes": []})
+    cache.close()
+    with path.open("a") as handle:
+        handle.write('{"key": "b", "sco')  # killed mid-write
+    reloaded = FileScoreCache(path)
+    assert len(reloaded) == 1 and reloaded.get("b") is None
+    reloaded.put("c", {"reason": "uncited_answer", "notes": []})
+    reloaded.close()
+    again = FileScoreCache(path)
+    assert {k for k in ("a", "b", "c") if again.get(k)} == {"a", "c"}
+
+
+def _write_run(tmp_path: Path, n_questions: int) -> FilterConfig:
+    shard_dir = tmp_path / "records"
+    shard_dir.mkdir()
+    rubrics = [RubricItem(criterion="c", weight=1.0)]
+    qids = [f"l{i}" for i in range(n_questions)]
+    (shard_dir / "records-00000.jsonl").write_text(
+        "".join(r.model_dump_json() + "\n" for q in qids for r in _trajectory(q))
+    )
+    (tmp_path / "prompts.jsonl").write_text(
+        "".join(_item(q, None, rubrics=rubrics).model_dump_json() + "\n" for q in qids)
+    )
+    return _cfg(tmp_path)
+
+
+async def test_dead_judge_writes_nothing_and_rerun_resumes(tmp_path: Path) -> None:
+    cfg = _write_run(tmp_path, 8)
+    with pytest.raises(TooManyGradingErrorsError):
+        await run_filter(cfg, judge=FakeJudge({}))  # every call fails
+    assert not cfg.out.exists() and not cfg.stats_path().exists()
+
+    half = FakeJudge({f"l{i}": [1.0] for i in range(4)})  # 4 still fail: <= 5
+    stats = await run_filter(cfg, judge=half)
+    assert stats.grading_errors == 4 and stats.kept_questions == 4
+    assert cfg.stats_path().exists() and cfg.cache_path().exists()
+
+    rest = FakeJudge({f"l{i}": [1.0] for i in range(4, 8)})
+    stats = await run_filter(cfg, judge=rest)
+    assert stats.cache_hits == 4 and stats.grading_errors == 0
+    assert stats.kept_questions == 8 and len(rest.rubric_calls) == 4
+
+
+async def test_stats_carry_the_records_fingerprint(tmp_path: Path) -> None:
+    cfg = _write_run(tmp_path, 2)
+    stats = await run_filter(cfg, judge=FakeJudge({"l0": [1.0], "l1": [1.0]}))
+    on_disk = json.loads(cfg.stats_path().read_text())
+    want = records_fingerprint(shard_files(tmp_path / "records"))
+    assert stats.records_fingerprint == on_disk["records_fingerprint"] == want

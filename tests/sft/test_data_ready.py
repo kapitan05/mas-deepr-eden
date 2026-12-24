@@ -1,0 +1,193 @@
+"""data_ready: training data must be generated, filtered and exported in full."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from mas_deepr_eden.sft import data_ready
+from mas_deepr_eden.sft.data_ready import (
+    GEN_INCOMPLETE,
+    MISSING_INPUT,
+    NEED_EXPORT,
+    NEED_FILTER,
+    READY,
+    check,
+    records_fingerprint,
+    shard_files,
+)
+from mas_deepr_eden.sft.export_llamafactory import main as export_main
+from mas_deepr_eden.sft.schema import SFTRecord
+
+
+def _jsonl(path: Path, rows: list[dict[str, object]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _record(qid: str) -> SFTRecord:
+    return SFTRecord.model_validate(
+        {
+            "record_id": f"{qid}#s0:regen:manager:0",
+            "question_id": qid,
+            "source": "musique",
+            "role": "manager",
+            "origin": "regen",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u"},
+                {"role": "assistant", "content": "1. plan"},
+            ],
+            "teacher_model": "fake",
+            "metadata": {"sample_index": 0, "kind": "short_form"},
+        }
+    )
+
+
+@pytest.fixture
+def layout(tmp_path: Path) -> dict[str, Path]:
+    """Pool of 3 questions, all generated; shards written; no filter yet."""
+    qids = ("q1", "q2", "q3")
+    prompts = _jsonl(
+        tmp_path / "prompts.jsonl",
+        [{"question_id": q, "source": "musique"} for q in qids],
+    )
+    gen = tmp_path / "gen"
+    _jsonl(gen / "done.jsonl", [{"question_id": q, "status": "ok"} for q in qids])
+    shard = gen / "records-00000.jsonl"
+    shard.write_text("".join(_record(q).model_dump_json() + "\n" for q in qids))
+    exclude = _jsonl(tmp_path / "indomain.jsonl", [{"question_id": "q3"}])
+    return {
+        "prompts": prompts,
+        "gen": gen,
+        "filtered": gen / "filtered.jsonl",
+        "data": tmp_path / "data",
+        "exclude": exclude,
+    }
+
+
+def _check(layout: dict[str, Path]) -> tuple[int, dict[str, object]]:
+    return check(
+        prompts=layout["prompts"],
+        gen_dir=layout["gen"],
+        filtered=layout["filtered"],
+        data_dir=layout["data"],
+        exclude=[layout["exclude"]],
+    )
+
+
+def _fake_filter(layout: dict[str, Path]) -> None:
+    """What sft.filter writes on success: kept records, then stats."""
+    shard = layout["gen"] / "records-00000.jsonl"
+    layout["filtered"].write_text(shard.read_text())
+    stats = {
+        "kept_records": 3,
+        "kept_questions": 3,
+        "records_fingerprint": records_fingerprint(shard_files(layout["gen"])),
+    }
+    layout["filtered"].with_suffix(".stats.json").write_text(json.dumps(stats))
+
+
+def _export(layout: dict[str, Path], *, exclude: bool = True) -> None:
+    args = ["--records", str(layout["filtered"]), "--out-dir", str(layout["data"])]
+    args += ["--skip-template-check"]
+    if exclude:
+        args += ["--exclude-questions", str(layout["exclude"])]
+    export_main(args)
+
+
+def test_generation_incomplete_counts_missing_by_source(
+    layout: dict[str, Path],
+) -> None:
+    _jsonl(layout["gen"] / "done.jsonl", [{"question_id": "q1"}])
+    _jsonl(layout["gen"] / "failed.jsonl", [{"question_id": "q2"}])  # counts
+    with (layout["gen"] / "done.jsonl").open("a") as handle:
+        handle.write('{"question_id": "q3"')  # torn line: not finished
+    code, status = _check(layout)
+    assert code == GEN_INCOMPLETE
+    assert status["generation"] == {
+        "questions": 3,
+        "finished": 2,
+        "missing": 1,
+        "missing_by_source": {"musique": 1},
+    }
+
+
+def test_stages_in_order_until_ready(layout: dict[str, Path]) -> None:
+    code, status = _check(layout)
+    assert code == NEED_FILTER and status["stage"] == "need_filter"
+
+    _fake_filter(layout)
+    code, status = _check(layout)
+    assert code == NEED_EXPORT
+    assert status["export"] == {"exported": False, "reason": "no dataset_stats.json"}
+
+    _export(layout)
+    code, status = _check(layout)
+    assert code == READY, status
+    assert status["export"] == {"exported": True, "train_records": 2}
+
+
+def test_new_records_after_filtering_need_a_new_filter(
+    layout: dict[str, Path],
+) -> None:
+    _fake_filter(layout)
+    _export(layout)
+    with (layout["gen"] / "records-00000.jsonl").open("a") as handle:
+        handle.write(_record("q9").model_dump_json() + "\n")
+    code, status = _check(layout)
+    assert code == NEED_FILTER
+    assert status["filter"] == {"filtered": False, "reason": "records changed"}
+
+
+def test_export_must_match_filtered_and_exclusions(layout: dict[str, Path]) -> None:
+    _fake_filter(layout)
+    _export(layout, exclude=False)
+    code, status = _check(layout)
+    assert code == NEED_EXPORT
+    assert status["export"]["reason"] == "indomain.jsonl not excluded"  # type: ignore[index]
+
+    _export(layout)
+    layout["filtered"].write_text(_record("q1").model_dump_json() + "\n")
+    code, status = _check(layout)
+    assert code == NEED_EXPORT
+    assert status["export"]["reason"] == "exported from other records"  # type: ignore[index]
+
+
+def test_missing_input(layout: dict[str, Path]) -> None:
+    layout["exclude"].unlink()
+    code, status = _check(layout)
+    assert code == MISSING_INPUT and status["missing"] == str(layout["exclude"])
+
+
+def test_fingerprint_uses_names_not_paths(tmp_path: Path) -> None:
+    for d in ("home", "node"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "records-00000.jsonl").write_text("abc\n")
+    assert records_fingerprint(shard_files(tmp_path / "home")) == records_fingerprint(
+        shard_files(tmp_path / "node")
+    )
+    (tmp_path / "node" / "records-00000.jsonl").write_text("abcd\n")
+    assert records_fingerprint(shard_files(tmp_path / "home")) != records_fingerprint(
+        shard_files(tmp_path / "node")
+    )
+
+
+def test_cli_prints_status_and_returns_code(
+    layout: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [
+        "--prompts",
+        str(layout["prompts"]),
+        "--gen-dir",
+        str(layout["gen"]),
+        "--filtered",
+        str(layout["filtered"]),
+        "--data-dir",
+        str(layout["data"]),
+        "--exclude",
+        str(layout["exclude"]),
+    ]
+    assert data_ready.main(args) == NEED_FILTER
+    assert json.loads(capsys.readouterr().out)["stage"] == "need_filter"

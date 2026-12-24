@@ -254,3 +254,39 @@ def test_cli_score_eval_root_writes_metrics(
     )
     metrics = json.loads((step / "metrics.json").read_text())
     assert metrics["eval/frames/short/acc"] == 1.0
+
+
+def test_grade_with_dead_judge_writes_no_graded_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every judge call fails -> GradingFailedError, not 10 questions at 0."""
+    from mas_deepr_eden.sft import eval_ckpt
+    from mas_deepr_eden.sft import filter as filter_mod
+
+    class DeadJudge:
+        def __init__(self, cfg: object) -> None:
+            self.notes: dict[str, list[str]] = {}
+
+        async def grade_long(self, **_: object) -> bool:
+            raise ConnectionError("judge down")
+
+    monkeypatch.setattr(filter_mod, "MasDeeprJudge", DeadJudge)
+    sets = tmp_path / "sets"
+    qids = [f"r{i}" for i in range(10)]
+    _write(
+        sets / "research_qa.jsonl",
+        [_item(q, None, source="research_qa").model_dump_json() for q in qids],
+    )
+    step = tmp_path / "evals" / "step-5"
+    _write(
+        step / "gen" / "research_qa" / "records-00000.jsonl",
+        [
+            r.model_dump_json()
+            for q in qids
+            for r in _trajectory(q, "See https://x.org", source="research_qa")
+        ],
+    )
+    cfg = EvalConfig(sets_dir=sets)
+    with pytest.raises(eval_ckpt.GradingFailedError):
+        eval_ckpt.grade_step(step, cfg, {"judge_base_url": "http://localhost:9/v1"})
+    assert not (step / "graded.json").exists()
