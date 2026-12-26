@@ -28,4 +28,6 @@ cd "$REPO"
 eval_all "$SFT_OUT"
 RC=$?
 echo "eval_all rc=$RC"
+# thesis artifacts off Eden (best effort; skipped without HF settings in .env)
+PY=$PY timeout -s KILL 900 bash "$REPO/jobs/sft/backup_artifacts.sh" || echo "artifacts backup incomplete"
 exit $RC

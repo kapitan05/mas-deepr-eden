@@ -4,6 +4,7 @@
 # fake uv/git/nvidia-smi; the real data_ready.py + train_monitor.py.
 # Needs bash >= 4.3 + python3 >= 3.10. Run: bash tests/jobs/train_lib_harness.sh
 set -uo pipefail
+unset HF_TOKEN HF_BACKUP_REPO   # never push to the real HF repo from a test
 SRC_REAL=$(cd "$(dirname "$0")/../.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/train-harness.XXXXXX")
 export USER=${USER:-t}
@@ -169,7 +170,7 @@ job() {  # job ID [env...]: one Slurm job (fresh shell), output -> $T/job-ID.log
   local id=$1; shift
   ( export SLURM_JOB_ID=th$$-$id "$@"
     . "$R/jobs/sft/_common.sh" > /dev/null
-    . "$R/jobs/sft/train_lib.sh"; train_main ) > "$T/job-$id.log" 2>&1
+    . "$R/jobs/sft/train_lib.sh"; ${ENTRY:-train_main} ) > "$T/job-$id.log" 2>&1
 }
 O() { echo "$R/runs/sft/$1"; }
 
@@ -275,6 +276,24 @@ check "9: resume dir empty (no .part)" bash -c "! ls -d $H/resume/checkpoint-* 2
 check "9: final export READY" test -f "$H/evals/step-30/READY"
 sleep 16
 check "9: nothing written after the job" bash -c "! ls -d $H/resume/checkpoint-* 2>/dev/null"
+
+# 10. mid-training eval: stop training, then export the newest complete
+# checkpoint and evaluate it (eval stubbed: eval_lib has its own harness)
+H=$(O r10)
+( export SLURM_JOB_ID=th$$-10 RUN=r10 NODE_OUT=$T/node/r10 AB=0 RESUME_TEST=0 STUB_STEP_S=0.5
+  . "$R/jobs/sft/_common.sh" > /dev/null; . "$R/jobs/sft/train_lib.sh"; train_main ) > "$T/job-10.log" 2>&1 &
+J=$!
+for _ in $(seq 60); do [ -f "$T/node/r10/checkpoint-10/trainer_state.json" ] && break; sleep 0.5; done
+sleep 2; kill -USR1 "$J"; wait "$J"
+fake_mid_eval() { echo "fake eval: EVAL_AFTER=$EVAL_AFTER left=$EVAL_MIN_LEFT_S steps=$(ls "$HOME_OUT/evals" | tr '\n' ' ')"; }
+export -f fake_mid_eval
+N=$(ls -d "$T"/node/r10/checkpoint-* | sort -V | tail -1); N=${N##*-}
+job 10e RUN=r10 NODE_OUT=$T/node/r10 MID_EVAL_FN=fake_mid_eval ENTRY=mid_eval_main; RC=$?
+check "10: mid eval rc 0" [ "$RC" -eq 0 ]
+check "10: newest checkpoint ($N) exported READY + KEEP" test -f "$H/evals/step-$N/READY" -a -f "$H/evals/step-$N/KEEP"
+check "10: evals ran after the export (EVAL_AFTER=1, 1200 s)" grep -q "fake eval: EVAL_AFTER=1 left=1200 steps=.*step-$N" "$T/job-10e.log"
+check "10: event logged" grep -q "mid-training eval: checkpoint-$N" "$H/events.log"
+check "10: training untouched (checkpoint kept, no TRAIN_DONE)" [ ! -f "$H/TRAIN_DONE" -a -d "$T/node/r10/checkpoint-$N" ]
 
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"

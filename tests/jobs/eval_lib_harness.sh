@@ -3,6 +3,7 @@
 # server), python modules (preflight / generate / eval_ckpt), MCP. Needs
 # bash >= 4.3 + python3; no GPU, no network. Run: bash tests/jobs/eval_lib_harness.sh
 set -uo pipefail
+unset HF_TOKEN HF_BACKUP_REPO   # never push to the real HF repo from a test
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/eval-harness.XXXXXX")
 export SLURM_JOB_ID=harness$$ USER=${USER:-t}

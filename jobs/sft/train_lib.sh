@@ -486,6 +486,41 @@ eval_stage() {
   return "$rc"
 }
 
+backup_artifacts() {  # best effort, at job exit: thesis artifacts -> HF (backup_artifacts.sh)
+  [ -n "${PYP:-}" ] || return 0   # no python env yet (job died early): nothing new to push
+  PY=$PYP SRC=$SRC BACKUP_TIMEOUT_S=240 timeout -s KILL 300 \
+    bash "$REPO/jobs/sft/backup_artifacts.sh" > "$LOCAL/backup.log" 2>&1
+  tlog "artifacts backup rc=$?: $(grep -c 'backup ok' "$LOCAL/backup.log") ok, $(grep -c 'backup FAILED' "$LOCAL/backup.log") failed"
+}
+
+# -- mid-training eval ------------------------------------------------------------
+# A job that stopped training early to evaluate (runs/ops/train-in-2070934.sh):
+# export the newest COMPLETE checkpoint (evals/step-N, KEEP, + HF), then evaluate
+# everything waiting (that step, an epoch export, step-0's probe). Training is
+# untouched: the next job resumes from the same checkpoint.
+mid_eval() {
+  PHASE=eval
+  local c="" d
+  for d in $(ls -d "$NODE_OUT"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -Vr); do
+    ckpt_complete "$d" && { c=$d; break; }
+  done
+  [ -n "$c" ] || { event "mid-training eval: no complete checkpoint"; return 1; }
+  project_env || return 1
+  event "mid-training eval: $(basename "$c") (training stopped early for it; the next job resumes)"
+  export_ckpt "$c" "${c##*-}" || return 1
+  EVAL_AFTER=1 EVAL_MIN_LEFT_S=${MID_EVAL_MIN_LEFT_S:-1200} "${MID_EVAL_FN:-eval_stage}"
+}
+
+mid_eval_main() {  # entry point (like train_main, but only mid_eval)
+  mkdir -p "$HOME_OUT"
+  trap on_stop USR1 TERM
+  trap 'cleanup_pids "${PIDS[@]}"; backup_artifacts' EXIT
+  PIDS=()
+  SRC=$REPO; [ -d "$LOCAL/code/.git" ] && SRC=$LOCAL/code   # the training run's clone (CODE_REV)
+  export PYTHONPATH=$SRC/src
+  mid_eval
+}
+
 # -- stop + main --------------------------------------------------------------
 
 on_stop() {  # USR1 (15 min before the limit) / TERM
@@ -509,7 +544,7 @@ on_stop() {  # USR1 (15 min before the limit) / TERM
 train_main() {
   mkdir -p "$HOME_OUT"
   trap on_stop USR1 TERM
-  trap 'stop_group "$TPID"; stop_watcher; cleanup_pids "${PIDS[@]}"' EXIT
+  trap 'stop_group "$TPID"; stop_watcher; cleanup_pids "${PIDS[@]}"; backup_artifacts' EXIT
   PIDS=()
   SRC=$REPO
   if [ -n "${CODE_REV:-}" ]; then

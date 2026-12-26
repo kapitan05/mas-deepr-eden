@@ -11,7 +11,7 @@
 #       direct ssh to compute nodes is refused).
 set -u
 DEST=${DEST:-$HOME/eden-backups/mas-deepr-eden}
-PATHS=${PATHS:-runs/gen runs/data}       # generated traces + SFT exports + eval sets
+PATHS=${PATHS:-runs/gen runs/data runs/sft logs}  # traces, SFT data, training/eval outputs, job logs
 EVERY_S=${EVERY_S:-0}
 KEEP=${KEEP:-2}
 mkdir -p "$DEST"
@@ -24,7 +24,8 @@ while true; do
   else
     f=$DEST/runs-$(date +%Y%m%d-%H%M).tar.gz
     # gzip -1 on the login node: light CPU, ~seconds for <1 GB of jsonl.
-    CMD="cd ~/mas-deepr-eden && tar cf - --exclude='*.lock' $PATHS | gzip -1"
+    # weights/checkpoints stay on Eden + HF model repos (8 GB each)
+    CMD="cd ~/mas-deepr-eden && tar cf - --exclude='*.lock' --exclude='*.safetensors' --exclude='*.pt' --exclude='runs/sft/*/resume' $PATHS | gzip -1"
   fi
   if ssh -o BatchMode=yes -o ConnectTimeout=30 eden "$CMD" > "$f.part" && gzip -t "$f.part"; then
     mv "$f.part" "$f"
