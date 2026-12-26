@@ -1,7 +1,9 @@
 # Sourced by jobs/sft/*.sbatch. Node-local scratch + shared helpers.
 export PATH=/usr/local/slurm/current/bin:$HOME/.local/bin:$PATH
 export REPO=$HOME/mas-deepr-eden
-export LOCAL=/tmp/$USER-${SLURM_JOB_ID:-manual}
+# Inside a board worker every task has its own scratch (TASK_LOCAL, set only by
+# src/mas_deepr_eden/queue/worker.py): two tasks of one job must not share it.
+export LOCAL=${TASK_LOCAL:-/tmp/$USER-${SLURM_JOB_ID:-manual}}
 mkdir -p "$LOCAL" "$REPO/logs" "$REPO/runs"
 # Node-local (many small files), shared by jobs on the node: a fresh cache per
 # job meant 1.7 GB again each time, 1.5+ h on a slow network day (2065898).

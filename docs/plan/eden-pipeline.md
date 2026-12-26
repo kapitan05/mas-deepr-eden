@@ -16,24 +16,45 @@ starts; a started slot is never wasted.
 - Compute nodes: no `squeue`/`sbatch`. Login node: nohup watchers + crontab.
 - `squeue` can blip empty: confirm job state with `sacct` and repeated checks.
 
-## Design
+## Design (implemented: src/mas_deepr_eden/queue, jobs/worker)
 ```
-runs/queue/tasks/<id>.json   task: script + args, shape (gpus, nodes), prerequisites
-                             (marker files), priority, retries; validated (pydantic)
-runs/queue/{locks,done,failed,logs}/
-worker job (sbatch: tiny bootstrap) -> at start: git pull code, preflight, then loop:
-   pick highest-priority READY task that fits -> run (resumable, USR1 = checkpoint+stop)
-   success -> done marker, next task; failure -> retry once, then park (failed/<id> with
-   log tail), next task; nothing ready -> filler task, else grace wait (poll 60 s, up to
-   GRACE, default 60 min) so a fixed task can be re-released; exit only when time is
-   nearly up or nothing to do after GRACE.
-queue keeper (login node, cron */10): keep N pending workers per shape, restart watchers.
-Claude (session, /loop during work hours): fix code, re-release parked tasks, edit tasks.
+runs/queue/tasks/<id>.json   task (schema.TaskSpec): cmd, shape W4|W2|W1|CPU, profile,
+                             requires (marker files), done_marker, priority, retries,
+                             filler, timeout_min, min_left_min, min_tmp_gb, code_rev, node
+runs/queue/{state,locks,logs,failed,launch,run}/  events.log  BOARD.txt  config.env
+worker.sbatch (FROZEN, tiny) -> copies jobs/worker/worker.sh from home, execs it
+worker.sh -> git snapshot of CODE_REV on node-local /tmp (immutable per commit;
+             GitHub down -> home copy) -> python3 worker.py (stdlib only)
+worker.py lane loop: pick highest-priority READY task that fits free GPUs (strict:
+   drain for a bigger task; fillers last) -> mkdir lock + heartbeat -> fetch the
+   task's code -> bash -c cmd in its own process group, CUDA_VISIBLE_DEVICES per GPU
+   exit 0 (+done_marker) = done; 0 without marker or 75 = cooldown, no attempt used;
+   else retry once (RETRY_DELAY_S), then park (failed/<id>.txt + log tail)
+   job end: USR1 to the task leader STOP_MARGIN_S before, SIGTERM/SIGKILL group later
+   (= interrupted, never counts); cancel via qctl stops a running attempt
+   idle: GRACE_MIN if a task is parked (fix + `qctl release` -> runs in this slot),
+   else IDLE_EXIT_MIN; idle lanes re-exec on newer worker code
+W4 (2 nodes): compute nodes have no srun/ssh -> batch on node 0 writes launch/*.json,
+   the keeper (login node, cron every minute) runs `srun --jobid=J --overlap ...`.
+   Ready W4 task: -N2 --ntasks-per-node=1, each node gets TASK_NODE_RANK, TASK_NNODES,
+   MASTER_ADDR (node-0 IPv4), NCCL/GLOO_SOCKET_IFNAME=eno16905np1, NCCL_IB_DISABLE=1,
+   NCCL_SOCKET_FAMILY=AF_INET. Else split: lane 0 here + lane 1 (keeper srun) = 2 x W2;
+   node 0 stays up while lane 1 works.
+keeper.py tick: launches; pool top-up (POOL_<shape> pending targets, one submit per
+   shape per tick, squeue AND sacct must agree); BOARD.txt.
 ```
-- Code is pulled per task: a pushed fix applies to the next task without resubmitting.
-- Prerequisites are files (`TRAIN_DONE`, `evals/step-N/READY`, ...), never Slurm deps.
-- Every task resumable and locked (SFT run lock + node-switch restore: train_lib.sh).
-- Etiquette: a worker never idles longer than GRACE; pool capped at planned work.
+Task env: TASK_ID/KIND/SHAPE/PROFILE/ATTEMPT/LOG, TASK_LOCAL (per-task scratch,
+also LOCAL in jobs/sft/_common.sh), CODE (+CODE_SHA), REPO, BOARD, TASK_DEADLINE,
+TASK_STOP_AT, NODE_IP, VLLM_HOST_IP.
+
+### Use (Eden login node)
+```
+jobs/worker/qctl.sh add task.json | list | show ID | release ID | cancel ID | edit ID k=v
+jobs/worker/submit.sh W4|W2|W1|CPU            # one worker job
+cat runs/queue/BOARD.txt; tail runs/queue/events.log
+```
+Job names `wk-test*`: test board runs/queue-test + fake GPUs (CPU-only dry runs).
+Verification: tests/queue (48 tests: real worker processes, fake tasks/srun/git).
 
 ## Worker shapes
 | Shape | Request | Runs |
