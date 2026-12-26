@@ -34,7 +34,15 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
   GRPO, teacher. + SimpleQA (user 2026-12-26; never trained on; 2Wiki excluded because we train on it): DR-Tulu-like
   1,000 random of 4,326 (`random.Random(0).sample`), simple-evals grader (CORRECT/INCORRECT/NOT_ATTEMPTED), metric =
   correct / all. Contamination of the whole prompt pool vs SimpleQA 4,326 and HealthBench 5,000: 0 exact, 0 near
-  (`runs/data/benchmarks/leakage-pool-vs-simpleqa-healthbench/`). Copies 2076447-49: unpinned after 2070934 ends
+  (`runs/data/benchmarks/leakage-pool-vs-simpleqa-healthbench/`).
+  + SQAv2 / AstaBench ScholarQA-CS2 (user 2026-12-26, adapter LATER): test split (~100 Qs, DR-Tulu App. H.3),
+  `inspect eval astabench/sqa -T split=test -T with_search_tools=False -T simplified_eval=true -T assess_jointly=true
+  -T sentence_wise_cit_eval=false -T all_at_once=true -T scorer_model=<judge>` (astabench==0.3.1, as dr-tulu
+  sqa_eval). TODO: adapter our answer + browser snippets -> {"sections":[{title,text with [id], citations:[{id,
+  snippets,title}]}]} (cf. dr-tulu convert_to_asta_format.py); judge = local gpt-oss-120b via inspect
+  OpenAI-compatible endpoint (needs JSON-schema output; untested); gated HF `allenai/asta-bench` (user accepts
+  license; no training on test); decontaminate SQA test questions vs pool.
+  Copies 2076447-49: unpinned after 2070934 ends
   (`runs/ops/unpin-copies.sh`); run lock + node-switch restore in train_lib (harness 12, 13).
   Per-checkpoint evals (in-domain 200, FRAMES 100, RQA 100) are tracking only. Mid-training eval
   in 2070934 = the epoch-1 checkpoint (step 80; `jobs/sft/ops/epoch1-stop-2070934.sh`).
