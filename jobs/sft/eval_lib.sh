@@ -46,7 +46,9 @@ step_needs_eval() {  # unscored, or scored before validation records existed
 
 step_needs_grade() { [ -f "$1/metrics.json" ] && [ ! -f "$1/graded.json" ]; }
 
-list_steps() { ls -d "$1"/evals/step-*/ 2>/dev/null | sed 's:/$::' | sort -V; }
+# Newest first: the final and epoch-3 checkpoints (the candidates compared)
+# are scored before epoch 1 and the base model if a job runs out of time.
+list_steps() { ls -d "$1"/evals/step-*/ 2>/dev/null | sed 's:/$::' | sort -Vr; }
 
 declare -A LOCK_HB=()
 lock_step() {  # lock_step DIR -> 0 = ours (heartbeat running), 1 = busy

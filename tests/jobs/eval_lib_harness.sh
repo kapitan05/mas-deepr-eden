@@ -193,5 +193,12 @@ STUB_VLLM_FAIL=r7/evals/step-10 run_eval "$R" 0
 check "7: broken step skipped, next scored" [ ! -e "$A/metrics.json" -a -f "$B/metrics.json" ]
 check "7: no room for judge -> not graded, said so" grep -q "no grading" "$T/out.log"
 
+# 8. order: newest first (final + epoch-3 candidates before epoch 1 and base)
+R=$REPO/runs/sft/r8; step r8 step-0 hf >/dev/null; step r8 step-50 >/dev/null
+step r8 step-150 >/dev/null; : > "$STUB_LOG/served.txt"
+run_eval "$R" 0
+ORDER=$(awk '{print $1}' "$STUB_LOG/served.txt" | sed 's:.*/::' | tr '\n' ' ')
+check "8: served newest first ($ORDER)" [ "$ORDER" = "step-150 step-50 Qwen3-4B-Instruct-2507 " ]
+
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; tail -40 "$T/out.log"; }
 exit "$FAILS"
