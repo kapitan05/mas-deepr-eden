@@ -28,8 +28,10 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
   - Sets: in-domain 200 (held out of training) + fixed **test-benchmark subsets** (FRAMES 100, ResearchQA 100; `EVAL_SETS`), DR-Tulu style. Metric `progress/*`. Also used to choose epoch 3 vs 5 (user, 2026-12-26).
   - Base model step 0 runs now (job 2075930, `evals/step-0/MODEL_ID`); its probe is added once the validation records exist; its W&B points are sent once the training run exists.
   - **Final model = better of epoch 3 / epoch 5** on in-domain 200 + FRAMES 100 + ResearchQA 100 (user, 2026-12-26). Full benchmarks keep those questions (stated as a limitation). No FRAMES dev split.
-- Final (user, 2026-12-26): full benchmarks = FRAMES 824 + ResearchQA 776 (DR-Tulu's set) + HealthBench full 5,000
-  (DR-Tulu used a random 1,000: report that slice too), for base, SFT, GRPO and the teacher.
+- Final (user, 2026-12-26): FRAMES 824 + ResearchQA 776 + HealthBench with DR-Tulu's protocol (oss_eval 5,000 ->
+  random 1,000, Python `random.Random(0).sample`, as in dr-tulu `healthbench_eval.py`), our judge (gpt-oss-120b; no
+  OpenAI judge for now), single runs without intervals (like DR-Tulu), per-question scores saved. Models: base, SFT,
+  GRPO, teacher.
   Per-checkpoint evals (in-domain 200, FRAMES 100, RQA 100) are tracking only. Mid-training eval
   in 2070934 = the epoch-1 checkpoint (step 80; `jobs/sft/ops/epoch1-stop-2070934.sh`).
 
