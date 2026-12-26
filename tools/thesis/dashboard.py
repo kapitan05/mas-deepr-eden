@@ -37,9 +37,9 @@ FIGURES = [
     ("data_record_rejects", "Record-level rejects"),
     ("data_tokens_by_role", "Training-row length by role"),
     ("train_loss", "Training and validation loss"),
-    ("eval_by_checkpoint", "Agentic evaluation per checkpoint"),
-    ("eval_usage", "Tool calls and generated tokens per question"),
-    ("eval_tool_mix", "Tool mix per eval set"),
+    ("eval_by_checkpoint", "Tracking eval per checkpoint (subsets)"),
+    ("eval_usage", "Tool calls and generated tokens per question (subsets)"),
+    ("eval_tool_mix", "Tool mix per eval set (subsets)"),
 ]
 SETS = ("indomain", "frames", "research_qa")
 
@@ -245,8 +245,12 @@ def build_report(d: Row, entity: str, logged: list[str]) -> str:
                 ),
             ],
         ),
-        wr.H2(text="2. Evaluation per checkpoint (live)"),
+        wr.H2(
+            text="2. Tracking eval per checkpoint (live; subsets, not final results)"
+        ),
         _p(
+            "For training tracking and the epoch 3 vs 5 choice only. Final results "
+            "are full benchmark runs (base, SFT, GRPO, teacher), reported separately. "
             "Judge-graded (graded/*) where finished, else interim (eval/*). "
             "Same 400 questions for every checkpoint: in-domain 200, FRAMES 100, "
             "ResearchQA 100. Step 0 = base model."

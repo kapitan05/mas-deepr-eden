@@ -258,7 +258,14 @@ def fig_loss(d: Row, out: Path) -> bool:
     val = t.get("val_curve", [])
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(8.4, 2.8), sharey=False)
     xs = [p["step"] for p in train]
-    a1.plot(xs, [p["loss"] for p in train], color=SLOTS[0], linewidth=1.5)
+    a1.plot(
+        xs,
+        [p["loss"] for p in train],
+        color=SLOTS[0],
+        linewidth=1.5,
+        marker="o" if len(xs) < 30 else None,
+        markersize=3,
+    )
     a1.set_title("Training loss (all roles)")
     a1.set_xlabel("optimizer step")
     series = []
@@ -272,15 +279,30 @@ def fig_loss(d: Row, out: Path) -> bool:
             series.append((role, vx, vy, ROLE_COLOR[role]))
     a2.set_title("Validation loss by role (held-out questions)")
     a2.set_xlabel("optimizer step")
+    steps = xs + [p["step"] for p in val]
+    for ax in (a1, a2):
+        _step_axis(ax, d, steps)
     if series:
         _end_labels(a2, series)
+    else:
+        a2.set_yticks([])
+        a2.text(
+            0.5,
+            0.5,
+            "no validation point yet",
+            transform=a2.transAxes,
+            ha="center",
+            va="center",
+            color=INK2,
+            fontsize=8,
+        )
     plan = t.get("plan", {})
     spe = plan.get("PLAN_STEPS_PER_EPOCH")
     if spe:
         for ax in (a1, a2):
             for e in range(1, int(float(plan.get("PLAN_EPOCHS", 5))) + 1):
                 x = e * int(spe)
-                if x <= max(xs + [p["step"] for p in val] or [0]) * 1.05:
+                if x <= int(plan.get("PLAN_TOTAL_STEPS", 0) or max(steps)) * 1.05:
                     ax.axvline(x, color=GRID, linewidth=1, zorder=0)
                     ax.text(
                         x,
@@ -338,7 +360,7 @@ def fig_eval(d: Row, out: Path) -> bool:
         ax.set_ylim(0, 1)
         _step_axis(ax, d, [e["step"] for e in ev])
     fig.suptitle(
-        "Agentic evaluation per checkpoint",
+        "Tracking eval per checkpoint (fixed subsets; not final results)",
         x=0.01,
         ha="left",
         fontweight="bold",
@@ -443,7 +465,7 @@ def fig_tool_mix(d: Row, out: Path) -> bool:
     ax.invert_yaxis()
     ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
     ax.grid(axis="y", visible=False)
-    ax.set_title("Which tools the agents call (share of calls)")
+    ax.set_title("Which tools the agents call (tracking subsets, share of calls)")
     ax.legend(ncol=3, loc="upper left", bbox_to_anchor=(0, -0.12), fontsize=8)
     _save(fig, out, "eval_tool_mix")
     return True
@@ -521,7 +543,7 @@ def tables_md(d: Row) -> str:
     ev = d.get("evals", [])
     if ev:
         out += [
-            "## Results per checkpoint (cf. DR-Tulu Table 2)",
+            "## Tracking eval per checkpoint (subsets; final = full benchmarks)",
             "",
             _md(
                 [
@@ -557,7 +579,7 @@ def tables_md(d: Row) -> str:
             )
         out += [
             "",
-            "## Usage per question (cf. DR-Tulu Table 4)",
+            "## Usage per question, tracking subsets",
             "",
             _md(
                 [
