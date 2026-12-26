@@ -333,5 +333,23 @@ check "12: second copy while the first runs -> exits" bash -c "[ $RC -eq 0 ] && 
 sleep 2; kill -USR1 "$J"; wait "$J"
 check "12: USR1-stopped holder released the lock" test ! -e "$H/RUN_LOCK"
 
+# 13. node switch: a node's leftover checkpoint-10 is behind home's
+# checkpoint-20 (trained on the other node) -> home's is restored and resumed
+H=$(O r13); N13=$T/node/r13
+mkdir -p "$N13/checkpoint-10" "$H/resume/checkpoint-20"
+python3 - "$N13/checkpoint-10" "$H/resume/checkpoint-20" <<'PYEOF'
+import json, sys
+from pathlib import Path
+for d, s in zip(sys.argv[1:], (10, 20)):
+    p = Path(d); (p / "model.safetensors").write_text("w"); (p / f"global_step{s}").mkdir()
+    (p / "trainer_state.json").write_text(json.dumps({"global_step": s, "epoch": s / 10, "log_history": []}))
+PYEOF
+touch "$H/resume/checkpoint-20/COMPLETE"; touch -d '-5 min' "$N13/checkpoint-10/trainer_state.json"
+echo '{"current_steps": 20, "loss": 1.0}' > "$H/trainer_log.jsonl"; echo '{"current_steps": 10, "loss": 1.5}' > "$N13/trainer_log.jsonl"
+: > "$STUB_LOG/lf_calls.txt"
+job 13 RUN=r13 NODE_OUT=$N13 AB=0 RESUME_TEST=0 ZERO=z3; RC=$?
+check "13: home's newer checkpoint restored over the node's" bash -c "grep -q 'node has checkpoint-10, home has newer checkpoint-20' $H/events.log && grep -q 'restoring checkpoint-20 from home' $H/events.log"
+check "13: resumed from checkpoint-20, finished" bash -c "grep -q 'resume_from_checkpoint=$N13/checkpoint-20' $STUB_LOG/lf_calls.txt && [ $RC -eq 0 ] && [ -f $H/TRAIN_DONE ]"
+
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"

@@ -128,12 +128,19 @@ prune_cut_checkpoints() {  # a save cut by a kill would make resume crash
   done
 }
 
-restore_from_home() {  # newest home copy -> node, if the node has none
-  local c
-  [ -z "$(latest "$NODE_OUT")" ] || return 0
+restore_from_home() {  # newest home copy -> node, if the node has none or an older one
+  # (copies run on any node: a node's leftover checkpoint can be behind home)
+  local c n
   c=$(latest "$HOME_OUT/resume"); [ -n "$c" ] && [ -f "$c/COMPLETE" ] || return 0
+  n=$(latest "$NODE_OUT")
+  if [ -n "$n" ]; then
+    [ "${n##*-}" -ge "${c##*-}" ] && return 0
+    event "node has $(basename "$n"), home has newer $(basename "$c"): replacing the node's"
+    rm -rf "$NODE_OUT"/checkpoint-*
+    cp "$HOME_OUT/trainer_log.jsonl" "$NODE_OUT/trainer_log.jsonl" 2>/dev/null
+  fi
   event "restoring $(basename "$c") from home -> node"
-  rm -rf "$NODE_OUT/.restore"
+  mkdir -p "$NODE_OUT"; rm -rf "$NODE_OUT/.restore"
   cp -r "$c" "$NODE_OUT/.restore" && mv "$NODE_OUT/.restore" "$NODE_OUT/$(basename "$c")" \
     || { rm -rf "$NODE_OUT/.restore"; event "restore FAILED"; return 1; }
   # one trainer log across nodes (LF appends to it on resume)
