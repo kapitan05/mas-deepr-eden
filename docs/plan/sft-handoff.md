@@ -31,7 +31,11 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
 - Final (user, 2026-12-26): FRAMES 824 + ResearchQA 776 + HealthBench with DR-Tulu's protocol (oss_eval 5,000 ->
   random 1,000, Python `random.Random(0).sample`, as in dr-tulu `healthbench_eval.py`), our judge (gpt-oss-120b; no
   OpenAI judge for now), single runs without intervals (like DR-Tulu), per-question scores saved. Models: base, SFT,
-  GRPO, teacher.
+  GRPO, teacher. + SimpleQA (user 2026-12-26; never trained on; 2Wiki excluded because we train on it): DR-Tulu-like
+  1,000 random of 4,326 (`random.Random(0).sample`), simple-evals grader (CORRECT/INCORRECT/NOT_ATTEMPTED), metric =
+  correct / all. Contamination of the whole prompt pool vs SimpleQA 4,326 and HealthBench 5,000: 0 exact, 0 near
+  (`runs/data/benchmarks/leakage-pool-vs-simpleqa-healthbench/`). Copies 2076447-49: unpinned after 2070934 ends
+  (`runs/ops/unpin-copies.sh`); run lock + node-switch restore in train_lib (harness 12, 13).
   Per-checkpoint evals (in-domain 200, FRAMES 100, RQA 100) are tracking only. Mid-training eval
   in 2070934 = the epoch-1 checkpoint (step 80; `jobs/sft/ops/epoch1-stop-2070934.sh`).
 
