@@ -38,7 +38,7 @@ EPOCHS=${EPOCHS:-5}
 AB=${AB:-1}; AB_STAGES=${AB_STAGES:-z3 z2 z1}; AB_STEPS=${AB_STEPS:-4}; AB_GA=${AB_GA:-8}
 RESUME_TEST=${RESUME_TEST:-1}
 EVAL_AFTER=${EVAL_AFTER:-1}; EVAL_MIN_LEFT_S=${EVAL_MIN_LEFT_S:-7200}
-MIRROR_EVERY_S=${MIRROR_EVERY_S:-7200}
+MIRROR_EVERY_S=${MIRROR_EVERY_S:-3000}   # ~every checkpoint (copy ~5 min): a node switch loses <= 1 interval
 LOCK_LIVE_S=${LOCK_LIVE_S:-300}       # run-lock heartbeat younger than this: holder alive -> exit
 LOCK_STALE_S=${LOCK_STALE_S:-900}     # older than this: holder died -> take over (between: wait)
 LOCK_BEAT_S=${LOCK_BEAT_S:-60}
