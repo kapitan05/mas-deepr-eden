@@ -109,6 +109,11 @@ def hms(sec):
 def write(entry):
     with (out / "trainer_log.jsonl").open("a") as f:
         f.write(json.dumps(entry) + "\n")
+history = []
+if start:
+    history = json.loads((Path(kv["resume_from_checkpoint"]) / "trainer_state.json").read_text()).get("log_history", [])
+def state(step):
+    return json.dumps({"global_step": step, "epoch": step / spe, "log_history": history})
 for s in range(start + 1, total + 1):
     time.sleep(float(os.environ.get("STUB_STEP_S", "0.3")))
     loss = float("nan") if nan_at and s >= nan_at else round(2.0 / (1 + 0.05 * s), 6)
@@ -117,20 +122,28 @@ for s in range(start + 1, total + 1):
     if s % logn == 0:
         write({"current_steps": s, "total_steps": total, "loss": loss, "lr": lr,
                "epoch": s / spe, "elapsed_time": hms(elapsed), "total_tokens": s * 1000})
-    if evaln and s % evaln == 0:
-        write({"current_steps": s, "total_steps": total, "eval_loss": 1.0,
-               "elapsed_time": hms(elapsed + 1)})
+    if s % logn == 0:
+        history.append({"loss": loss, "step": s, "epoch": s / spe})
+    if evaln and s % evaln == 0:   # eval_on_each_dataset: one entry per role
+        for role in ("manager", "browser", "synthesizer"):
+            history.append({f"eval_mas_deepr_sft_val_{role}_loss": round(1.0 / (1 + 0.01 * s), 4),
+                            "step": s, "epoch": s / spe})
     if s % save == 0:
         c = out / f"checkpoint-{s}"; c.mkdir()
         (c / "model.safetensors").write_text("w"); (c / "config.json").write_text("{}")
         (c / f"global_step{s}").mkdir()
-        (c / "trainer_state.json").write_text(json.dumps({"global_step": s, "epoch": s / spe}))
+        (c / "trainer_state.json").write_text(state(s))
         for old in out.glob("checkpoint-*"):
             if old != c:
                 import shutil; shutil.rmtree(old)
 (out / "model.safetensors").write_text("final"); (out / "config.json").write_text("{}")
-(out / "trainer_state.json").write_text(json.dumps({"global_step": total, "epoch": total / spe}))
+(out / "trainer_state.json").write_text(state(total))
 sys.exit(0)
+EOF
+cat > "$T/.local/bin/cp" <<EOF
+#!/bin/bash
+case "\$*" in *"/resume/"*".part"*) sleep "\${STUB_CP_SLEEP:-0}" ;; esac
+exec $(command -v cp) "\$@"
 EOF
 chmod +x "$T"/.local/bin/* "$T"/stub/*
 
@@ -172,6 +185,8 @@ check "1: resumed with explicit checkpoint" grep -q "resume_from_checkpoint=$T/n
 check "1: TRAIN_DONE + final export" test -f "$H/TRAIN_DONE" -a -f "$H/evals/step-30/READY"
 check "1: first checkpoint exported (EXPORT_EPOCHS=0)" test -f "$H/evals/epoch-0"
 check "1: status.json final step" python3 -c "import json,sys;sys.exit(0 if json.load(open('$H/status.json'))['step']>=25 else 1)"
+check "1: status.json per-role val losses (from trainer_state)" python3 -c "import json,sys;s=json.load(open('$H/status.json'));sys.exit(0 if s['val_step']==30 and set(s['val_losses'])=={'manager','browser','synthesizer'} else 1)"
+check "1: progress.tsv final row has val losses" bash -c "head -1 $H/progress.tsv | grep -q val_losses && tail -1 $H/progress.tsv | grep -q 'manager=' && [ \$(tail -1 $H/progress.tsv | cut -f2) = 30 ]"
 check "1: home copy made, then cleaned at the end" bash -c "grep -q 'home copy of checkpoint' $H/events.log && ! ls -d $H/resume/checkpoint-* 2>/dev/null"
 check "1: constraints frozen" test -s "$H/lf-constraints.txt"
 check "1: events tell the story" bash -c "grep -q 'A/B chose ZeRO z2' $H/events.log && grep -q 'resume test PASSED' $H/events.log && grep -q TRAIN_DONE $H/events.log"
@@ -245,6 +260,21 @@ job 8 RUN=r8 DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G EXCLUDE=$R/ru
   DATA_DIR=$R/runs/data/sft8 AB=0 RESUME_TEST=0; RC=$?
 check "8: export ran with the eval exclusion" grep -q "export_llamafactory .*--exclude-questions $R/runs/data/eval/ex7.jsonl" "$STUB_LOG/py.txt"
 check "8: data ready after export, then trained" bash -c "[ $RC -eq 0 ] && [ -f $H/TRAIN_DONE ]"
+
+# 9. training ends while the home copy is still running (smoke 2070940: the
+# cleanup deleted the checkpoint under a running cp): the watcher and its cp
+# must be gone before the final export + cleanup
+H=$(O r9)
+T9=$(date +%s)
+STUB_CP_SLEEP=15 job 9 RUN=r9 NODE_OUT=$T/node/r9 AB=0 RESUME_TEST=0; RC=$?
+check "9: rc 0 + TRAIN_DONE" [ "$RC" -eq 0 -a -f "$H/TRAIN_DONE" ]
+check "9: a home copy was cut (race reproduced)" bash -c "grep -q 'TRAIN_DONE' $H/events.log && ! grep -q 'home copy of checkpoint-30' $H/events.log"
+check "9: no cp errors" bash -c "! grep -q 'cp: cannot' $T/job-9.log"
+check "9: no copy left running" bash -c "! ps -eo args | grep -q '[r]9/resume/'"
+check "9: resume dir empty (no .part)" bash -c "! ls -d $H/resume/checkpoint-* 2>/dev/null"
+check "9: final export READY" test -f "$H/evals/step-30/READY"
+sleep 16
+check "9: nothing written after the job" bash -c "! ls -d $H/resume/checkpoint-* 2>/dev/null"
 
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"

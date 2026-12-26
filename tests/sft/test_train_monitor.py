@@ -10,6 +10,7 @@ from mas_deepr_eden.sft.train_monitor import (
     AbRun,
     ab_dataset,
     choose_zero,
+    eval_losses,
     main,
     make_plan,
     measure_ab,
@@ -89,6 +90,50 @@ def test_status_reports_speed_eta_and_nan(tmp_path: Path) -> None:
     out = tmp_path / "status.json"
     assert main(["status", "--log", str(log), "--out", str(out)]) == EXIT_NAN
     assert json.loads(out.read_text())["bad_loss_steps"] == [20]
+
+
+def _state(path: Path, step: int, history: list[dict[str, object]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"global_step": step, "log_history": history}))
+    return path
+
+
+def _roles(step: int, m: float, b: float, s: float) -> list[dict[str, object]]:
+    # one entry per eval dataset, as HF logs eval_on_each_dataset (smoke 2070940)
+    return [
+        {"eval_mas_deepr_sft_val_manager_loss": m, "step": step, "epoch": 0.1},
+        {"eval_mas_deepr_sft_val_browser_loss": b, "step": step, "epoch": 0.1},
+        {"eval_mas_deepr_sft_val_synthesizer_loss": s, "step": step, "epoch": 0.1},
+    ]
+
+
+def test_eval_losses_per_role_from_newest_state(tmp_path: Path) -> None:
+    train: dict[str, object] = {"loss": 0.7, "step": 10, "epoch": 0.1}
+    first = _roles(10, 0.6, 0.6, 0.6)
+    old = _state(tmp_path / "a/trainer_state.json", 10, [train, *first])
+    new = _state(
+        tmp_path / "b/trainer_state.json",
+        30,
+        [train, *first, *_roles(30, 0.4915, 0.5592, 0.5597)],
+    )
+    torn = tmp_path / "c/trainer_state.json"
+    torn.parent.mkdir()
+    torn.write_text('{"global_step": 40, "log_hi')
+    step, losses = eval_losses([old, torn, new, tmp_path / "missing.json"])
+    assert step == 30
+    assert losses == {"manager": 0.4915, "browser": 0.5592, "synthesizer": 0.5597}
+    assert eval_losses([torn]) == (None, {})
+    nan = _state(
+        tmp_path / "d/trainer_state.json", 5, _roles(5, float("nan"), 0.5, 0.5)
+    )
+    assert eval_losses([nan])[1] == {"browser": 0.5, "synthesizer": 0.5}
+    log = _log(tmp_path / "trainer_log.jsonl", [_e(5, 100), _e(10, 200)])
+    out = tmp_path / "status.json"
+    args = ["status", "--log", str(log), "--out", str(out)]
+    assert main([*args, "--state", str(old), "--state", str(new)]) == 0
+    st = json.loads(out.read_text())
+    assert st["val_step"] == 30 and st["val_losses"]["manager"] == 0.4915
+    assert main(args) == 0 and json.loads(out.read_text())["val_losses"] == {}
 
 
 def test_resume_check_passes_and_catches_restart_from_zero(tmp_path: Path) -> None:

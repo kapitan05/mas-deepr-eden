@@ -75,6 +75,21 @@ group_alive() {  # a process of group PGID still runs (zombies do not count)
   ps -eo pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/ {found=1} END {exit !found}'
 }
 
+kill_tree() {  # kill_tree SIG PID: PID and all its descendants (children first)
+  local c; for c in $(pgrep -P "$2" 2>/dev/null); do kill_tree "$1" "$c"; done
+  kill "-$1" "$2" 2>/dev/null
+}
+
+stop_watcher() {  # the watcher and its running cp/rsync/python, then wait: no
+  # copy may still write while the final export or the cleanup runs
+  [ -n "${WATCH_PID:-}" ] || return 0
+  kill_tree TERM "$WATCH_PID"
+  local t=0; while alive "$WATCH_PID" && [ $t -lt 30 ]; do sleep 1; t=$((t + 1)); done
+  alive "$WATCH_PID" && kill_tree KILL "$WATCH_PID"
+  wait "$WATCH_PID" 2>/dev/null; WATCH_PID=
+  return 0
+}
+
 stop_group() {  # stop_group PID: TERM the whole group, KILL after 120 s
   [ -n "$1" ] || return 0
   kill -TERM -- -"$1" 2>/dev/null || return 0
@@ -320,34 +335,47 @@ zero_ab() {
 
 # -- 5./6. train + watcher ----------------------------------------------------
 
-watcher() {  # background: status, NaN guard, exports, home copy, trainer logs
-  local last_mirror=0 last_progress=0 c ep E now st
-  while sleep "$WATCH_S"; do
-    now=$(date +%s)
-    if [ -f "$NODE_OUT/trainer_log.jsonl" ]; then
-      PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor status \
-        --log "$NODE_OUT/trainer_log.jsonl" --out "$HOME_OUT/status.json" > "$LOCAL/status.line"
-      st=$?
-      if [ "$st" -eq 3 ]; then
-        event "NaN/inf loss: $(cat "$LOCAL/status.line") -> stopping (TRAIN_FAILED)"
-        echo "nan loss: $(cat "$LOCAL/status.line")" > "$HOME_OUT/TRAIN_FAILED"
-        stop_group "$(cat "$LOCAL/tpid")"; return
-      fi
-      if [ $((now - last_progress)) -ge 600 ]; then
-        last_progress=$now
-        python3 - "$HOME_OUT/status.json" "$HOME_OUT/progress.tsv" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)" <<'EOF'
+status_once() {  # status.json (+ per-role val losses), NaN guard, progress.tsv
+  # -> 3 on NaN/inf loss. progress.tsv every 10 min, or always with "force".
+  [ -f "$NODE_OUT/trainer_log.jsonl" ] || return 0
+  local c st states=()
+  c=$(latest "$NODE_OUT")
+  [ -n "$c" ] && states+=(--state "$c/trainer_state.json")
+  states+=(--state "$NODE_OUT/trainer_state.json")
+  PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor status \
+    --log "$NODE_OUT/trainer_log.jsonl" --out "$HOME_OUT/status.json" "${states[@]}" > "$LOCAL/status.line"
+  st=$?
+  [ "$st" -eq 3 ] && return 3
+  if [ "${1:-}" = force ] || [ $(( $(date +%s) - LAST_PROGRESS )) -ge 600 ]; then
+    LAST_PROGRESS=$(date +%s)
+    python3 - "$HOME_OUT/status.json" "$HOME_OUT/progress.tsv" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)" <<'PYEOF'
 import json, os, sys
 s = json.load(open(sys.argv[1])); path = sys.argv[2]
 cols = ["time", "step", "total_steps", "epoch", "loss", "lr", "tokens_per_s",
-        "seconds_per_step", "eta_hours", "last_eval_loss"]
+        "seconds_per_step", "eta_hours", "val_step"]
+val = s.get("val_losses") or {}
 new = not os.path.exists(path)
 with open(path, "a") as f:
     if new:
-        f.write("\t".join(cols + ["gpu_mem_mib"]) + "\n")
-    f.write("\t".join(str(s.get(c, "")) for c in cols) + f"\t{sys.argv[3]}\n")
-EOF
-      fi
-      rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
+        f.write("\t".join(cols + ["val_losses", "gpu_mem_mib"]) + "\n")
+    row = [str(s.get(c, "")) for c in cols]
+    row.append(",".join(f"{k}={v}" for k, v in sorted(val.items())) or "-")
+    f.write("\t".join(row) + f"\t{sys.argv[3]}\n")
+PYEOF
+  fi
+  rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
+  return 0
+}
+
+watcher() {  # background: status, NaN guard, exports, home copy, trainer logs
+  local last_mirror=0 c ep E now
+  LAST_PROGRESS=0
+  while sleep "$WATCH_S"; do
+    now=$(date +%s)
+    if ! status_once; then
+      event "NaN/inf loss: $(cat "$LOCAL/status.line") -> stopping (TRAIN_FAILED)"
+      echo "nan loss: $(cat "$LOCAL/status.line")" > "$HOME_OUT/TRAIN_FAILED"
+      stop_group "$(cat "$LOCAL/tpid")"; return
     fi
     c=$(latest "$NODE_OUT"); ckpt_complete "$c" || continue
     ep=$(json_get "$c/trainer_state.json" "['epoch']+1e-6" | cut -d. -f1)
@@ -373,14 +401,14 @@ resume_test() {  # first job: stop after the first checkpoint, resume, compare
   while alive "$TPID"; do
     c=$(latest "$NODE_OUT"); ckpt_complete "$c" && break; sleep "$poll"
   done
-  alive "$TPID" || { tlog "resume test skipped: training ended before a checkpoint"; return 0; }
+  alive "$TPID" || { event "resume test skipped: no checkpoint stayed unchanged for ${CKPT_QUIET_S}s while training ran (saves too frequent or run too short); the next job repeats it"; return 0; }
   ck=${c##*-}; next=$(( (ck / LOGGING_STEPS + 1) * LOGGING_STEPS ))
   tlog "resume test: checkpoint-$ck complete; waiting for the step-$next log"
   until PYTHONPATH=$SRC/src python3 -c "
 import sys; from pathlib import Path
 from mas_deepr_eden.sft.train_monitor import read_log, train_entries, step_of
 sys.exit(0 if any(step_of(e) >= $next for e in train_entries(read_log(Path('$NODE_OUT/trainer_log.jsonl')))) else 1)"; do
-    alive "$TPID" || { tlog "resume test skipped: training ended"; return 0; }
+    alive "$TPID" || { event "resume test skipped: training ended before the step-$next log; the next job repeats it"; return 0; }
     sleep "$poll"
   done
   while saving; do sleep 5; done
@@ -429,8 +457,8 @@ train_stage() {
   if [ "$RESUME_TEST" = 1 ] && [ ! -f "$HOME_OUT/resume_test.json" ]; then resume_test; fi
   wait_tpid; local rc=$?
   [ "$STOPPED" = 1 ] && return 0
-  sleep $((WATCH_S + 10)); kill "$WATCH_PID" 2>/dev/null; WATCH_PID=
-  rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
+  stop_watcher
+  LAST_PROGRESS=0; status_once force || true
   if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then event "training stopped: $(cat "$HOME_OUT/TRAIN_FAILED")"; return 1; fi
   if [ $rc -ne 0 ]; then event "LLaMA-Factory rc=$rc"; return "$rc"; fi
   local last; last=$(json_get "$NODE_OUT/trainer_state.json" "['global_step']")
@@ -468,7 +496,7 @@ on_stop() {  # USR1 (15 min before the limit) / TERM
       local t=0
       while saving && [ $t -lt 600 ]; do sleep 10; t=$((t + 10)); done
       [ $t -gt 0 ] && tlog "waited ${t}s for a checkpoint save"
-      stop_group "$TPID"; kill "$WATCH_PID" 2>/dev/null
+      stop_group "$TPID"; stop_watcher
       rsync -a "$NODE_OUT"/trainer_log.jsonl "$HOME_OUT"/ 2>/dev/null
       event "stopped; next job resumes from $(basename "$(latest "$NODE_OUT")")"
       exit 0 ;;
@@ -481,7 +509,7 @@ on_stop() {  # USR1 (15 min before the limit) / TERM
 train_main() {
   mkdir -p "$HOME_OUT"
   trap on_stop USR1 TERM
-  trap 'stop_group "$TPID"; kill $WATCH_PID 2>/dev/null; cleanup_pids "${PIDS[@]}"' EXIT
+  trap 'stop_group "$TPID"; stop_watcher; cleanup_pids "${PIDS[@]}"' EXIT
   PIDS=()
   SRC=$REPO
   if [ -n "${CODE_REV:-}" ]; then

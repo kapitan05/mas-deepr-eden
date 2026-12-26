@@ -304,7 +304,55 @@ def choose_zero(
 # -- status -------------------------------------------------------------------
 
 
-def status(entries: Sequence[Entry]) -> dict[str, object]:
+def eval_losses(states: Sequence[Path]) -> tuple[int | None, dict[str, float]]:
+    """Newest in-trainer validation losses from trainer_state.json files.
+
+    LLaMA-Factory's trainer_log.jsonl has no per-dataset eval losses
+    (eval_<dataset>_loss); trainer_state.json's log_history has them. Of the
+    files that parse (one may be mid-write), the one with the highest
+    global_step wins. Keys eval_mas_deepr_sft_val_<role>_loss -> <role>.
+    """
+    best: tuple[int, list[dict[str, object]]] | None = None
+    for path in states:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            step = int(data.get("global_step") or 0)
+            history = list(data.get("log_history") or [])
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if best is None or step > best[0]:
+            best = (step, history)
+    if best is None:
+        return None, {}
+    last_step: int | None = None
+    losses: dict[str, float] = {}
+    for entry in best[1]:
+        if not isinstance(entry, dict):
+            continue
+        found = {
+            k: v
+            for k, v in entry.items()
+            if k.startswith("eval_")
+            and k.endswith("_loss")
+            and isinstance(v, int | float)
+            and math.isfinite(v)
+        }
+        if not found:
+            continue
+        at = entry.get("step")
+        if not isinstance(at, int):
+            continue
+        if last_step is None or at > last_step:
+            last_step, losses = at, {}
+        if at == last_step:
+            for key, value in found.items():
+                name = key[len("eval_") : -len("_loss")] or "loss"
+                name = name.removeprefix("mas_deepr_sft_val_")
+                losses[name] = round(float(value), 4)
+    return last_step, losses
+
+
+def status(entries: Sequence[Entry], states: Sequence[Path] = ()) -> dict[str, object]:
     segs = segments(entries)
     current = segs[-1] if segs else []
     trains = train_entries(entries)
@@ -312,6 +360,7 @@ def status(entries: Sequence[Entry]) -> dict[str, object]:
     evals = [e for e in entries if _num(e, "eval_loss") is not None]
     step, total = step_of(last), int(_num(last, "total_steps") or 0)
     sps = seconds_per_step(current)
+    val_step, val = eval_losses(states)
     return {
         "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "step": step,
@@ -323,6 +372,8 @@ def status(entries: Sequence[Entry]) -> dict[str, object]:
         "seconds_per_step": round(sps, 1) if sps else None,
         "eta_hours": round((total - step) * sps / 3600, 2) if sps and total else None,
         "last_eval_loss": _num(evals[-1], "eval_loss") if evals else None,
+        "val_step": val_step,
+        "val_losses": val,
         "segments": len(segs),
         "bad_loss_steps": bad_losses(entries),
     }
@@ -416,6 +467,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     s = sub.add_parser("status")
     s.add_argument("--log", type=Path, required=True)
     s.add_argument("--out", type=Path, default=None)
+    s.add_argument(
+        "--state",
+        type=Path,
+        action="append",
+        default=[],
+        help="trainer_state.json (repeatable; newest global_step wins)",
+    )
     r = sub.add_parser("resume-check")
     r.add_argument("--log", type=Path, required=True)
     r.add_argument("--ckpt-step", type=int, required=True)
@@ -457,7 +515,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(choice or "")
         return 0 if choice else 1
     if args.command == "status":
-        result = status(read_log(args.log))
+        result = status(read_log(args.log), args.state)
         _write_json(args.out, result)
         print(json.dumps(result))
         return EXIT_NAN if result["bad_loss_steps"] else 0
