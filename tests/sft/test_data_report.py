@@ -211,6 +211,8 @@ def test_filter_report_outputs(tmp_path: Path) -> None:
     md = (out / "filter_report.md").read_text()
     assert "below_threshold" in md and "not_best" in md
     assert "FINAL ANSWER: wrong" in md  # example shows the final answer
+    assert "scored line: wrong" in md  # ...and the line EM/F1 scored
+    assert "`not_best`: another sample" in md  # glossary
     assert "judge (tail): NO | wrong person" in md  # judge note in examples
     assert "| fetch_failed | 0 | 1 | 0 | 0 |" in md  # record reject by role
     rep = json.loads((out / "filter_report.json").read_text())
@@ -226,5 +228,6 @@ def test_filter_report_outputs(tmp_path: Path) -> None:
     by_id = {r["sample_id"]: r for r in rows}
     assert by_id["q3#s1"]["final_answer"] == "FINAL ANSWER: A3"
     assert by_id["q1"]["label_answer_correct"] == ""
+    assert by_id["q1"]["scored_line"] == "A1"
     html = (out / "review.html").read_text()
     assert "q3#s1" in html and "below_threshold" in html

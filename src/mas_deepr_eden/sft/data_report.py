@@ -40,6 +40,54 @@ from mas_deepr_eden.sft.schema import PromptItem
 Row = dict[str, Any]
 
 ROLES = ("manager", "browser", "synthesizer")
+
+# Plain-language meaning of every verdict (sft.filter); shown in the report.
+REASON_HELP: dict[str, str] = {
+    "kept": "best trajectory of its question, score >= threshold, records clean",
+    "below_threshold": "answer judged wrong: short form EM/F1 (or judge) below the "
+    "threshold, long form judged not adequate",
+    "not_best": "another sample of the same question scored higher (one kept per "
+    "question)",
+    "tainted_trajectory": "the Synthesizer record, or a Browser record with a "
+    "tool/citation error, was rejected -> whole trajectory dropped",
+    "all_records_rejected": "every record of the trajectory failed a record rule",
+    "uncited_answer": "long answer without any URL (lenient long-form check)",
+    "ungrounded_answer": "short answer correct but not found in the tool results "
+    "(possibly answered from memory)",
+    "direct_answer": "Manager answered directly instead of planning research",
+    "no_manager": "no Manager call recorded",
+    "empty_manager_plan": "Manager returned an empty plan",
+    "unparsable_manager_plan": "Manager plan without numbered steps",
+    "no_synthesizer": "pipeline ended before the Synthesizer",
+    "missing_final_answer": "short-form answer without a FINAL ANSWER line",
+    "grading_error": "judge failed (retries exhausted)",
+    "no_prompt_item": "question not in the prompt pool",
+    "ungraded": "no way to grade (policy drop)",
+    "no_judge": "judge needed but none configured",
+    # record rules
+    "mcp_call_failed": "a tool call failed at the MCP transport",
+    "fetch_failed": "a page fetch failed and was not recovered later",
+    "tool_error_result": "a tool returned an error",
+    "unoffered_tool_call": "called a tool the role was not offered",
+    "raw_tool_call_text": "tool-call markup leaked into assistant text",
+    "removed_invalid_calls": "too many invalid tool calls were removed",
+    "uncited_finding": "Browser report names no source it was shown",
+    "unseen_url": "cites a URL never shown to it (possible hallucination)",
+    "unsupported_number": "a number not present in the evidence",
+    "browser_no_tool_calls": "Browser answered without searching",
+    "call_without_reason": "tool call without a written reason",
+    "empty_final_assistant": "empty final assistant turn",
+    "too_many_tokens": "record longer than the training cutoff",
+}
+_FINAL = re.compile(r"FINAL ANSWER\s*:?\s*(.+)", re.IGNORECASE)
+
+
+def scored_answer(text: str) -> str:
+    """The FINAL ANSWER line (what short-form EM/F1 scores), else ''."""
+    hits = _FINAL.findall(text)
+    return hits[-1].strip() if hits else ""
+
+
 _TEXT_CHARS = 600  # per field in examples / audit sheet
 _NOTE_CHARS = 300
 
@@ -317,6 +365,11 @@ def render_filter_md(
             for r, n in agg["reasons"].items()
         ],
     )
+    out += ["", "What the reasons mean:", ""]
+    seen = set(agg["reasons"]) | set(agg["record_rejects"])
+    out += [
+        f"- `{r}`: {REASON_HELP.get(r, '(see sft/filter.py)')}" for r in sorted(seen)
+    ]
     out += ["", "## Record-level rejects (inside otherwise accepted trajectories)", ""]
     out += _table(
         ["reason", *ROLES, "other"],
@@ -359,8 +412,11 @@ def render_filter_md(
                 f"score {v.get('score')}, method {v.get('method')})",
                 f"  - question: {clip(item.prompt if item else '')}",
                 f"  - gold: {clip(item.answer if item else '', 200)}",
-                f"  - final answer: {clip(final_answer(records.get(vid, [])))}",
             ]
+            answer = final_answer(records.get(vid, []))
+            if item is not None and item.answer is not None:
+                out += [f"  - scored line: {clip(scored_answer(answer), 200)}"]
+            out += [f"  - final answer: {clip(answer)}"]
             notes = v.get("judge_notes") or []
             if notes:
                 out += [f"  - judge (tail): {clip(notes[-1], _NOTE_CHARS)}"]
@@ -387,6 +443,7 @@ AUDIT_COLUMNS = (
     "grounding",
     "question",
     "gold",
+    "scored_line",
     "final_answer",
     "judge_note",
     "label_answer_correct",
@@ -418,6 +475,9 @@ def audit_rows(
                 "grounding": v.get("grounding"),
                 "question": clip(item.prompt if item else "", 2000),
                 "gold": clip(item.answer if item else "", 1000),
+                "scored_line": clip(
+                    scored_answer(final_answer(records.get(vid, []))), 500
+                ),
                 "final_answer": clip(final_answer(records.get(vid, [])), 3000),
                 "judge_note": clip(notes[-1], 1000) if notes else "",
                 "label_answer_correct": "",
