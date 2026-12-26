@@ -53,7 +53,7 @@ jobs/worker/qctl.sh add task.json | list | show ID | release ID | cancel ID | ed
 jobs/worker/submit.sh W4|W2|W1|CPU            # one worker job
 cat runs/queue/BOARD.txt; tail runs/queue/events.log
 ```
-Job names `wk-test*`: test board runs/queue-test + fake GPUs (CPU-only dry runs).
+Job name `wk-test-X`: test board runs/queue-test-X + fake GPUs (CPU-only dry runs).
 Verification: tests/queue (48 tests: real worker processes, fake tasks/srun/git).
 
 ## Worker shapes

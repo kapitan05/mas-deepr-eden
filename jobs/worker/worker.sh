@@ -5,14 +5,14 @@
 #   worker.sh main|lane|multi [args]  code snapshot of CODE_REV (or $WK_REV), then
 #                                     the Python worker from that snapshot
 #   worker.sh fetch REV               print the snapshot dir of REV
-# Settings: runs/queue/config.env (CODE_REV, CODE_URL, ...). Job names wk-test*
-# use the test board runs/queue-test with fake GPUs (tests without GPUs).
+# Settings: runs/queue/config.env (CODE_REV, CODE_URL, ...). Job name wk-test-X
+# uses the test board runs/queue-test-X with fake GPUs (dry runs without GPUs).
 set -u
 export PATH=/usr/local/slurm/current/bin:$HOME/.local/bin:$PATH
 export REPO=${REPO:-$HOME/mas-deepr-eden}
 if [ -z "${BOARD:-}" ]; then
   case "${SLURM_JOB_NAME:-}" in
-    wk-test*) export BOARD=$REPO/runs/queue-test FAKE_GPUS=${FAKE_GPUS-0,1} ;;
+    wk-test*) export BOARD=$REPO/runs/queue-${SLURM_JOB_NAME#wk-} FAKE_GPUS=${FAKE_GPUS-0,1} ;;
     *) export BOARD=$REPO/runs/queue ;;
   esac
 fi

@@ -191,3 +191,19 @@ def test_board_file(board: Board) -> None:
     txt = (board.root / "BOARD.txt").read_text()
     assert "wk-w2-x" in txt and "eval-8b" in txt and "ready" in txt
     assert "INVALID broken.json" in txt and "hello" in txt
+
+
+def test_tick_serves_all_boards(board: Board, monkeypatch: pytest.MonkeyPatch) -> None:
+    launched: list[str] = []
+
+    def fake_launch(argv: list[str], log: Path, rc: Path, env: dict[str, str]) -> int:
+        launched.append(env["BOARD"])
+        return 1
+
+    monkeypatch.setattr(keeper, "launch_detached", fake_launch)
+    test_b = Board(board.repo / "runs" / "queue-test-w4", board.repo)
+    req(board, "31")
+    req(test_b, "32")
+    (board.repo / "runs" / "queue-junk").mkdir()  # no tasks/: not a board
+    keeper.tick(board.repo, FakeSlurm({"31": "RUNNING", "32": "RUNNING"}))
+    assert sorted(launched) == sorted([str(board.root), str(test_b.root)])

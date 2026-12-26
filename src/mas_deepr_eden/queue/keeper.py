@@ -1,6 +1,6 @@
 """Login-node keeper (cron, every minute, under flock: jobs/worker/keeper.sh).
 
-Each tick, for every board (runs/queue, runs/queue-test):
+Each tick, for every board (runs/queue, test boards runs/queue-test-*):
   1. launch requests (launch/*.json, written by W4 workers): when the job is
      RUNNING, start `srun --jobid=J --overlap ...` detached (compute nodes have
      no srun and no node-to-node ssh), mark .started; the srun's exit code goes
@@ -282,9 +282,9 @@ def due(b: Board, name: str, every_s: float, now: float) -> bool:
 
 def tick(repo: Path, runner: Runner = run) -> None:
     now = time.time()
-    for name in ("queue", "queue-test"):
-        root = repo / "runs" / name
-        if not root.is_dir():
+    for root in sorted((repo / "runs").glob("queue*")):
+        name = root.name
+        if not (root / "tasks").is_dir():
             continue
         b = Board(root, repo)
         cfg = b.config()
