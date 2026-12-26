@@ -12,6 +12,7 @@ starts; a started slot is never wasted.
   2-node jobs are the hardest to start (a top-priority 2-node job drains both nodes).
 - A pending job's owner can change TimeLimit, NumNodes (1->2), GPUs per node
   (`TresPerNode=gres/gpu:rtx6000:N`), NumCPUs, Name, node pin (`ReqNodeList=`); memory in MB.
+  Tested: updating does not reset queue age.
 - Compute nodes: no `squeue`/`sbatch`. Login node: nohup watchers + crontab.
 - `squeue` can blip empty: confirm job state with `sacct` and repeated checks.
 
