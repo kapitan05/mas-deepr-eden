@@ -25,9 +25,9 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
 - **During training:** only in-trainer validation loss per role (`eval_dataset` = `mas_deepr_sft_val_{manager,browser,synthesizer}`, `eval_on_each_dataset`, `eval_steps` = `save_steps`).
 - **Checkpoint evals** (`jobs/sft/eval_all.sbatch`, also run by the training copies after `TRAIN_DONE`; replaces `eval_watch.sh` + `eval_ckpt.sbatch` + `grade_evals.sbatch`):
   - What: base model (step-0) + checkpoints at epochs 1 and 3 (`EXPORT_EPOCHS`) + final.
-  - Sets: in-domain 200 (held out of training) + fixed **test-benchmark subsets** (FRAMES 100, ResearchQA 100; `EVAL_SETS`), DR-Tulu style. They only show progress; checkpoints are **never selected** on them. Metric `progress/*`.
+  - Sets: in-domain 200 (held out of training) + fixed **test-benchmark subsets** (FRAMES 100, ResearchQA 100; `EVAL_SETS`), DR-Tulu style. Metric `progress/*`. Also used to choose epoch 3 vs 5 (user, 2026-12-26).
   - Base model step 0 runs now (job 2075930, `evals/step-0/MODEL_ID`); its probe is added once the validation records exist; its W&B points are sent once the training run exists.
-  - **Final model = last step.** No FRAMES dev split.
+  - **Final model = better of epoch 3 / epoch 5** on in-domain 200 + FRAMES 100 + ResearchQA 100 (user, 2026-12-26). Full benchmarks keep those questions (stated as a limitation). No FRAMES dev split.
 - Final: full benchmarks for the final model, base, and teacher.
 
 ## Data generation

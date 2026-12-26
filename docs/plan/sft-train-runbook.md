@@ -39,7 +39,7 @@ Logic lives in `jobs/sft/*_lib.sh` and Python, read when a job **starts**: a que
    - watcher every minute: `status.json`, `progress.tsv` (every 10 min), NaN/inf loss → stop + `TRAIN_FAILED`, eval exports, home copy of the checkpoint (every 2 h);
    - after `TRAIN_DONE`: evals of all checkpoints on both GPUs, while ≥2 h are left.
 3. **Evals** (`jobs/sft/eval_all.sbatch <run dir>`, 1 GPU, also run by the copies): every `evals/step-N` with `READY` (exported) or `MODEL_ID` (HF id: the base model as step 0, job 2075930). Per step: vLLM, preflight (chat + tools), next-turn probe on validation records (added later if the records did not exist yet), agentic eval sets (in-domain 200, FRAMES 100, ResearchQA 100; resumable), score → `metrics.json`; then the judge grades → `graded.json`. Never scored: an incomplete run, or one where >25% of tool calls failed in transport (`metrics.suspect.json`, exit 2). A dead judge writes no `graded.json`. Per-step locks: several eval jobs can run at once. W&B points for steps scored before the training run existed are sent later (`eval_ckpt log`).
-4. **Final model = last step** (DR-Tulu: no checkpoint selection, so no choosing on test data). `progress/*` only shows that SFT improves. Then the full benchmarks for the final model, the base model and the teacher.
+4. **Final model = the better of epoch 3 and epoch 5 (final)** — user decision 2026-12-26, replaces "last step". Compared on all three eval sets: in-domain 200 + FRAMES 100 + ResearchQA 100. The full benchmarks are reported on the complete sets, including those 200 test questions (user decision). Thesis limitation to state: the choice between two candidates used 200 test questions that are also in the reported full-benchmark numbers (small optimistic bias; ~±5 points noise per 100-question set, so near-ties go to the final step). Then the full benchmarks for the chosen model, the base model and the teacher.
 
 ### Watching (login node, no ssh to compute nodes)
 - `tail runs/sft/<run>/events.log` — every milestone of every job (A/B result, resume test, exports, home copies, stops).
@@ -68,7 +68,7 @@ Plumbing only: Qwen3-0.6B's chat template thinks by default, so its numbers mean
   - `probe/<role>/*`: next-turn validity;
   - `eval/<set>/*`: no judge;
   - `graded/<set>/*`: judge;
-  - `progress/*`: test-subset progress (not used for selection).
+  - `progress/*`: test-subset progress (also used to choose epoch 3 vs 5, see step 4).
 - **Per checkpoint:** `runs/sft/<run>/evals/step-N/` holds `probe.json`, `gen/<set>/` (records, exchanges), `metrics.json` and `graded.json`.
   - All exported eval weights are `KEEP`-marked (3 × 8 GB).
 - **Run history:** `runs/sft/<run>/events.log`; decisions `zero_ab.json`, `train_plan.env`, `lf-constraints.txt`; `resume_test.json`.
