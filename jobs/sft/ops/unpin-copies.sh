@@ -6,7 +6,15 @@
 # and after (does an update cost queue age?) and which checkpoint home holds.
 GEN=${GEN:-2070934}; COPIES=${COPIES:-"2076447 2076448 2076449"}
 H=$HOME/mas-deepr-eden/runs/sft/${RUN:-qwen3-4b}
-while squeue -h -j "$GEN" -o %T 2>/dev/null | grep -q .; do sleep 60; done
+ended() {  # 3 checks 2 min apart must all say "not running" (squeue blips return nothing)
+  local i s
+  for i in 1 2 3; do
+    s=$(sacct -n -X -j "$GEN" -o State 2>/dev/null | head -1 | tr -d ' ')
+    case "$s" in ""|RUNNING|PENDING|REQUEUED|SUSPENDED|COMPLETING) return 1 ;; esac
+    [ "$i" -lt 3 ] && sleep 120
+  done; return 0
+}
+until ended; do sleep 60; done
 echo "$(date +%T) job $GEN ended"
 echo "home resume: $(ls -d "$H"/resume/checkpoint-* 2>/dev/null | tr '\n' ' ') complete: $(ls "$H"/resume/*/COMPLETE 2>/dev/null | wc -l)"
 grep -E "next job resumes from|home copy of" "$H/events.log" | tail -3
