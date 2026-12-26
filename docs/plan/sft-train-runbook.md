@@ -43,7 +43,7 @@ Logic lives in `jobs/sft/*_lib.sh` and Python, read when a job **starts**: a que
 
 ### Watching (login node, no ssh to compute nodes)
 - `tail runs/sft/<run>/events.log` — every milestone of every job (A/B result, resume test, exports, home copies, stops).
-- `cat runs/sft/<run>/status.json`; `column -t runs/sft/<run>/progress.tsv` — step, loss, lr, tokens/s, s/step, ETA, GPU memory.
+- `cat runs/sft/<run>/status.json`; `column -t runs/sft/<run>/progress.tsv` — step, loss, lr, tokens/s, s/step, ETA, per-role validation loss (`val_losses`, from `trainer_state.json`: LLaMA-Factory writes no per-dataset eval loss to `trainer_log.jsonl`), GPU memory.
 - `column -t runs/sft/<run>/evals/SUMMARY.tsv` — one row per checkpoint (state + headline numbers); `logs/eval-<job>/` per-step logs; `<step>/preflight.jsonl`.
 - Markers: `TRAIN_DONE`, `TRAIN_FAILED` (blocks all copies), `RESUME_FAILED`.
 

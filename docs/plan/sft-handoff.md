@@ -81,7 +81,7 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
 | (chain) | `chain_train.sh 2070934`: 3 training copies pinned to the generation node once it starts |
 
 ## Next
-1. Smoke 2070940 results: `runs/sft/smoke-v2/{events.log,zero_ab.json,resume_test.json,status.json}`.
+1. ~~Smoke 2070940~~ done 2026-12-26 (0.6B, 1 GPU, 11 min): env freeze, plan, ZeRO A/B (z3 4.9k, z2 5.5k, z1 6.3k tokens/s, losses agree -> z1), per-role val loss falling, export + HF push, TRAIN_DONE. Gaps fixed in f536757: watcher stopped before cleanup (copy race), val losses in status/progress, resume-test skip logged (0.6B saved every ~38 s < 60 s quiet rule; 4B saves every ~30 min).
 2. Generation 2070934 → filter → export (`runs/data/sft/dataset_stats.json`).
 3. Copies train (check the first job's `zero_ab.json`, `resume_test.json`, `progress.tsv`, first val losses).
 4. Evals (`evals/SUMMARY.tsv`), then final benchmarks.
