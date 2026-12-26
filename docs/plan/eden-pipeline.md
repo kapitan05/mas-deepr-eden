@@ -1,0 +1,56 @@
+# Eden pipeline: queued workers + task board
+
+Goal (user, 2026-12-26): jobs for all remaining work (SFT, full evals, GRPO RLVR, full
+evals) wait in the queue ahead of time and bank age; what a job runs is decided when it
+starts; a started slot is never wasted.
+
+## Queue facts (measured 2026-12-26)
+- Priority = fair-share (163,066, the same for every student) + age (50,000 over 7 days,
+  ~298/h). In practice: first come, first served by eligible time, max 7 days of age.
+- Held jobs and jobs waiting on `--dependency` are not eligible: no age. Use plain jobs.
+- No per-user job limits. Backfill on: short or 1-GPU jobs fill gaps; one-node 2-GPU and
+  2-node jobs are the hardest to start (a top-priority 2-node job drains both nodes).
+- A pending job's owner can change TimeLimit, NumNodes (1->2), GPUs per node
+  (`TresPerNode=gres/gpu:rtx6000:N`), NumCPUs, Name, node pin (`ReqNodeList=`); memory in MB.
+- Compute nodes: no `squeue`/`sbatch`. Login node: nohup watchers + crontab.
+- `squeue` can blip empty: confirm job state with `sacct` and repeated checks.
+
+## Design
+```
+runs/queue/tasks/<id>.json   task: script + args, shape (gpus, nodes), prerequisites
+                             (marker files), priority, retries; validated (pydantic)
+runs/queue/{locks,done,failed,logs}/
+worker job (sbatch: tiny bootstrap) -> at start: git pull code, preflight, then loop:
+   pick highest-priority READY task that fits -> run (resumable, USR1 = checkpoint+stop)
+   success -> done marker, next task; failure -> retry once, then park (failed/<id> with
+   log tail), next task; nothing ready -> filler task, else grace wait (poll 60 s, up to
+   GRACE, default 60 min) so a fixed task can be re-released; exit only when time is
+   nearly up or nothing to do after GRACE.
+queue keeper (login node, cron */10): keep N pending workers per shape, restart watchers.
+Claude (session, /loop during work hours): fix code, re-release parked tasks, edit tasks.
+```
+- Code is pulled per task: a pushed fix applies to the next task without resubmitting.
+- Prerequisites are files (`TRAIN_DONE`, `evals/step-N/READY`, ...), never Slurm deps.
+- Every task resumable and locked (SFT run lock + node-switch restore: train_lib.sh).
+- Etiquette: a worker never idles longer than GRACE; pool capped at planned work.
+
+## Worker shapes
+| Shape | Request | Runs |
+|---|---|---|
+| W4 (2+2) | 2 nodes x 2 GPU, 23:50 | GRPO async test / full run; else two W2 lanes |
+| W2 | 1 node x 2 GPU, 32 CPU, 200G, 23:50 | SFT, teacher evals, two W1 tasks |
+| W1 | 1 GPU, 16 CPU, 96G, <=12 h | 4B evals, grading, smoke tests |
+| CPU | stud-1 | data prep, reports, overlap checks, search-variance test |
+
+## Work inventory (rough)
+SFT rest ~1-1.5 W2-days; final evals (FRAMES 824, RQA 776, HealthBench 1k, SimpleQA 1k,
+SQAv2 later) ~8 h per 4B model on W1, teacher ~8 h on W2; variance checks ~3 h; GRPO
+budget TBD (4-6 node-days at 4B; 8B under consideration).
+
+## Build order (verify each before a worker can run it)
+1. bootstrap + worker + task CLI + queue keeper; harness with fake tasks (Eden login node).
+2. final-benchmark task (per-question scores, HealthBench/SimpleQA graders, teacher on W2);
+   0.6B smoke in a W1.
+3. status board (one command + W&B panel).
+4. GRPO stack B0-B13 (verification ladder); 2+2 async test as a W4 task.
+5. SQAv2 adapter.
