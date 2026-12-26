@@ -26,7 +26,11 @@ DATA_CHECK=${DATA_CHECK:-1}                  # 0: only need dataset_info.json (s
 GEN_FALLBACK=${GEN_FALLBACK:-1}
 PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
 GEN_DIR=${GEN_DIR:-$REPO/runs/gen/v2}
-EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl}
+# Question files that never train (space-separated): the in-domain eval set + the
+# training questions that near-duplicate an eval question (data_report leakage,
+# overlap >= 0.75; 9 ids on 2026-12-26).
+_NEARDUP=$REPO/runs/data/eval/train_exclude_neardup.jsonl
+EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl${_NEARDUP:+$([ -s "$_NEARDUP" ] && echo " $_NEARDUP")}}
 EXTRA_ARGS=${EXTRA_ARGS:-}                   # more key=value overrides for LF
 EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}          # + final; 0 = first checkpoint seen
 GLOBAL_BATCH=${GLOBAL_BATCH:-512}            # rows/update (config: 1 x 256 x 2 GPUs)
@@ -168,7 +172,7 @@ mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old)
 data_ready() {
   python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$PROMPTS" \
     --gen-dir "$GEN_DIR" --filtered "$GEN_DIR/filtered.jsonl" --data-dir "$DATA_DIR" \
-    --exclude "$EXCLUDE"
+    --exclude $EXCLUDE  # word-split: one or more files
 }
 
 project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
@@ -181,9 +185,11 @@ project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
 
 export_data() {
   project_env || return 1
-  event "export $GEN_DIR/filtered.jsonl -> $DATA_DIR (excluding $(basename "$EXCLUDE"))"
+  local e names=""; for e in $EXCLUDE; do names="$names $(basename "$e")"; done
+  event "export $GEN_DIR/filtered.jsonl -> $DATA_DIR (excluding questions of:$names)"
+  # shellcheck disable=SC2086
   run_bg "$PYP" -m mas_deepr_eden.sft.export_llamafactory --records "$GEN_DIR/filtered.jsonl" \
-    --out-dir "$DATA_DIR" --max-tokens 16384 --val-fraction 0.05 --exclude-questions "$EXCLUDE"
+    --out-dir "$DATA_DIR" --max-tokens 16384 --val-fraction 0.05 --exclude-questions $EXCLUDE
 }
 
 filter_data() {  # judge on GPU 0, resumable filter (score cache)
@@ -223,7 +229,7 @@ data_stage() {
       11) filter_data || return 1; [ "$STOPPED" = 1 ] && return 1 ;;
       12) if [ "$GEN_FALLBACK" = 1 ]; then
             event "generation incomplete -> this job runs generation (+ filter + export)"
-            export FILTER=1 SFT_EXPORT_EXCLUDE_QUESTIONS=$EXCLUDE OUT=$GEN_DIR
+            export FILTER=1 SFT_EXPORT_EXCLUDE_QUESTIONS="$EXCLUDE" OUT=$GEN_DIR
             exec bash "$SRC/jobs/sft/generate.sbatch" "$PROMPTS"
           fi
           event "generation incomplete; nothing to train on"; return 1 ;;

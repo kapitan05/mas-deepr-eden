@@ -295,5 +295,19 @@ check "10: evals ran after the export (EVAL_AFTER=1, 1200 s)" grep -q "fake eval
 check "10: event logged" grep -q "mid-training eval: checkpoint-$N" "$H/events.log"
 check "10: training untouched (checkpoint kept, no TRAIN_DONE)" [ ! -f "$H/TRAIN_DONE" -a -d "$T/node/r10/checkpoint-$N" ]
 
+# 11. default exclusion = in-domain set + near-duplicate list when present:
+# export gets both files; a later job accepts that export (no re-export)
+echo '{"question_id":"a"}' > "$R/runs/data/eval/indomain.jsonl"
+echo '{"question_id":"z"}' > "$R/runs/data/eval/train_exclude_neardup.jsonl"
+H=$(O r11)
+job 11 RUN=r11 DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
+  DATA_DIR=$R/runs/data/sft11 AB=0 RESUME_TEST=0; RC=$?
+check "11: export excluded in-domain + near-duplicates" grep -q "export_llamafactory .*sft11 .*--exclude-questions $R/runs/data/eval/indomain.jsonl $R/runs/data/eval/train_exclude_neardup.jsonl" "$STUB_LOG/py.txt"
+check "11: rc 0 + TRAIN_DONE" [ "$RC" -eq 0 -a -f "$H/TRAIN_DONE" ]
+job 11b RUN=r11b DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
+  DATA_DIR=$R/runs/data/sft11 AB=0 RESUME_TEST=0; RC=$?
+check "11: next job: data ready with both exclusions, no second export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft11 ' $STUB_LOG/py.txt) -eq 1 ]"
+rm -f "$R/runs/data/eval/train_exclude_neardup.jsonl"
+
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"
