@@ -39,7 +39,16 @@ wait_http() {  # wait_http URL PID TIMEOUT_S
   done
   return 1
 }
-cleanup_pids() { for p in "$@"; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; }
+cleanup_pids() {  # cleanup_pids PID...: TERM them, wait for THESE only. A bare
+  # `wait` also waits for every other background job (mirror/backup loops, MCP
+  # server): generation 2070934 hung after its raw export, GPUs idle (2026-12-26).
+  # `|| true`: under set -e a dead pid (kill rc 1) or a TERM exit (wait rc 143)
+  # must not abort the caller.
+  local p
+  for p in "$@"; do kill "$p" 2>/dev/null || true; done
+  for p in "$@"; do wait "$p" 2>/dev/null || true; done
+  return 0
+}
 # Per-job settings read at job START: Slurm froze the job script at
 # submission, so this is how a queued job gets new settings without being
 # resubmitted (which would reset its queue age). runs/overrides/<job id>.env
