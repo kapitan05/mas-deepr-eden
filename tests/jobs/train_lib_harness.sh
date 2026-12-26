@@ -309,5 +309,29 @@ job 11b RUN=r11b DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
 check "11: next job: data ready with both exclusions, no second export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft11 ' $STUB_LOG/py.txt) -eq 1 ]"
 rm -f "$R/runs/data/eval/train_exclude_neardup.jsonl"
 
+# 12. run lock: copies on two nodes never run at once. Live holder -> exit 0, no
+# training; stale holder (hard-killed) -> taken over; lock released at exit,
+# also after a USR1 stop.
+H=$(O r12); mkdir -p "$H/RUN_LOCK"; echo "job=other node=stud-3 since=x" > "$H/RUN_LOCK/owner"
+touch "$H/RUN_LOCK/heartbeat"
+: > "$STUB_LOG/lf_calls.txt"
+job 12a RUN=r12 NODE_OUT=$T/node/r12 AB=0 RESUME_TEST=0; RC=$?
+check "12: live lock -> rc 0, no training" [ "$RC" -eq 0 -a ! -s "$STUB_LOG/lf_calls.txt" -a ! -f "$H/TRAIN_DONE" ]
+check "12: live lock logged, lock untouched" bash -c "grep -q 'run lock held by job=other node=stud-3' $H/events.log && grep -q '^job=other ' $H/RUN_LOCK/owner"
+touch -d '-20 min' "$H/RUN_LOCK/heartbeat"
+job 12b RUN=r12 NODE_OUT=$T/node/r12 AB=0 RESUME_TEST=0; RC=$?
+check "12: stale lock taken over, trained to the end" bash -c "[ $RC -eq 0 ] && [ -f $H/TRAIN_DONE ] && grep -q 'stale run lock of job=other' $H/events.log"
+check "12: lock released at exit" test ! -e "$H/RUN_LOCK"
+H=$(O r12c)
+( export SLURM_JOB_ID=th$$-12c RUN=r12c NODE_OUT=$T/node/r12c AB=0 RESUME_TEST=0 STUB_STEP_S=0.5
+  . "$R/jobs/sft/_common.sh" > /dev/null; . "$R/jobs/sft/train_lib.sh"; train_main ) > "$T/job-12c.log" 2>&1 &
+J=$!
+for _ in $(seq 60); do [ -f "$H/RUN_LOCK/owner" ] && break; sleep 0.5; done
+check "12: holder writes owner + heartbeat" bash -c "grep -q '^job=th$$-12c ' $H/RUN_LOCK/owner && test -f $H/RUN_LOCK/heartbeat"
+job 12d RUN=r12c NODE_OUT=$T/node/r12d AB=0 RESUME_TEST=0; RC=$?
+check "12: second copy while the first runs -> exits" bash -c "[ $RC -eq 0 ] && grep -q 'run lock held by job=th$$-12c' $H/events.log"
+sleep 2; kill -USR1 "$J"; wait "$J"
+check "12: USR1-stopped holder released the lock" test ! -e "$H/RUN_LOCK"
+
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"

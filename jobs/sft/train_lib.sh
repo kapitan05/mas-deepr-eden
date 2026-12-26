@@ -39,6 +39,9 @@ AB=${AB:-1}; AB_STAGES=${AB_STAGES:-z3 z2 z1}; AB_STEPS=${AB_STEPS:-4}; AB_GA=${
 RESUME_TEST=${RESUME_TEST:-1}
 EVAL_AFTER=${EVAL_AFTER:-1}; EVAL_MIN_LEFT_S=${EVAL_MIN_LEFT_S:-7200}
 MIRROR_EVERY_S=${MIRROR_EVERY_S:-7200}
+LOCK_LIVE_S=${LOCK_LIVE_S:-300}       # run-lock heartbeat younger than this: holder alive -> exit
+LOCK_STALE_S=${LOCK_STALE_S:-900}     # older than this: holder died -> take over (between: wait)
+LOCK_BEAT_S=${LOCK_BEAT_S:-60}
 WATCH_S=${WATCH_S:-60}; AB_TIMEOUT_S=${AB_TIMEOUT_S:-1500}; CKPT_QUIET_S=${CKPT_QUIET_S:-60}
 LOGGING_STEPS=${LOGGING_STEPS:-5}            # = config logging_steps
 LF_REV=${LF_REV:-885a4ca}                    # render + loss mask verified (ledger P1)
@@ -165,6 +168,43 @@ mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old)
     # e.g. rotated away by save_total_limit mid-copy: the next one is tried
     rm -rf "$HOME_OUT/resume/$n.part"; event "home copy of $n FAILED (older copy kept)"; return 1
   fi
+}
+
+# -- run lock -------------------------------------------------------------------
+# One job per run at a time, across nodes (copies may start on stud-2 or stud-3).
+# mkdir is atomic on Lustre; the holder touches RUN_LOCK/heartbeat every
+# LOCK_BEAT_S and removes the lock at exit (normal end, USR1 stop, failure).
+# No squeue on compute nodes, so liveness = heartbeat age: < LOCK_LIVE_S -> a
+# live copy holds it, this one exits (rc 0); > LOCK_STALE_S -> the holder died
+# (hard kill), take over; in between, wait until it is one or the other.
+
+run_lock() {
+  local L=$HOME_OUT/RUN_LOCK hb age
+  while ! mkdir "$L" 2>/dev/null; do
+    hb=$(stat -c %Y "$L/heartbeat" 2>/dev/null || stat -c %Y "$L" 2>/dev/null || echo 0)
+    age=$(( $(date +%s) - hb ))
+    if [ "$age" -lt "$LOCK_LIVE_S" ]; then
+      event "run lock held by $(cat "$L/owner" 2>/dev/null || echo ?) (heartbeat ${age}s ago): this copy exits"
+      return 1
+    elif [ "$age" -ge "$LOCK_STALE_S" ]; then
+      event "stale run lock of $(cat "$L/owner" 2>/dev/null || echo ?) (heartbeat ${age}s ago): taking over"
+      mv "$L" "$L.stale.$SLURM_JOB_ID" 2>/dev/null && rm -rf "$L.stale.$SLURM_JOB_ID"
+      mkdir "$L" 2>/dev/null && break
+      event "lost the run-lock race: this copy exits"; return 1
+    fi
+    tlog "run lock heartbeat ${age}s old: waiting until it is live or stale"; sleep 30
+  done
+  echo "job=$SLURM_JOB_ID node=$(hostname) since=$(date +%F' '%T)" > "$L/owner"
+  touch "$L/heartbeat"
+  ( while sleep "$LOCK_BEAT_S"; do touch "$L/heartbeat" 2>/dev/null; done ) &
+  LOCK_HB=$!; LOCK_HELD=1
+}
+
+run_unlock() {  # only our own lock
+  [ "${LOCK_HELD:-0}" = 1 ] || return 0
+  kill "$LOCK_HB" 2>/dev/null; wait "$LOCK_HB" 2>/dev/null
+  grep -q "^job=$SLURM_JOB_ID " "$HOME_OUT/RUN_LOCK/owner" 2>/dev/null && rm -rf "$HOME_OUT/RUN_LOCK"
+  LOCK_HELD=0
 }
 
 # -- 1. data ------------------------------------------------------------------
@@ -549,8 +589,9 @@ on_stop() {  # USR1 (15 min before the limit) / TERM
 
 train_main() {
   mkdir -p "$HOME_OUT"
+  run_lock || return 0   # another copy of this run is alive (other node): nothing to do
   trap on_stop USR1 TERM
-  trap 'stop_group "$TPID"; stop_watcher; cleanup_pids "${PIDS[@]}"; backup_artifacts' EXIT
+  trap 'stop_group "$TPID"; stop_watcher; cleanup_pids "${PIDS[@]}"; backup_artifacts; run_unlock' EXIT
   PIDS=()
   SRC=$REPO
   if [ -n "${CODE_REV:-}" ]; then
