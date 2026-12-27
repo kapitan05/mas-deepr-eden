@@ -141,6 +141,9 @@ Every stage loads one profile YAML from `configs/profiles/<profile>.yaml` (match
 ---
 
 ### Milestone 4 — Final Benchmark Evaluation Suite (`eval_final`)
+
+> **OWNER (2026-12-27, user decision): Claude Code session "SFT training recipe flaws and fixes".** Do not build in parallel. Files: `src/mas_deepr_eden/sft/eval_final.py`, `jobs/sft/eval_final.sh`, `configs/tasks/eval_final/*`, `tests/sft/test_eval_final.py`, `tests/jobs/eval_final_harness.sh`. Also owned: keeper chain pinning (`src/mas_deepr_eden/queue/*`, `runs/queue/chains.txt`).
+
 *Runs continuously on `W1` (for 4B/8B) and `W2` (for 235B teacher) in parallel with training.*
 
 - [ ] **4.1 Unified final-eval runner (`jobs/sft/eval_final.sh` + `src/mas_deepr_eden/sft/eval_final.py`):**
@@ -158,6 +161,9 @@ Every stage loads one profile YAML from `configs/profiles/<profile>.yaml` (match
 ---
 
 ### Milestone 5 — 8B Thinking Data Gen, SFT & Full GRPO Execution
+
+> **OWNER of the 8B data/SFT task wrappers (5.1 execution plumbing; 2026-12-27, user decision): Claude Code session "SFT training recipe flaws and fixes".** Files: `src/mas_deepr_eden/data/think_pool.py`, `jobs/sft/gen_task.sh`, `jobs/sft/train_task.sh`, `jobs/sft/track_eval_task.sh`, `configs/tasks/8b/*`, their tests. Gate B decisions stay with the user.
+
 - [ ] **5.1 Execute Gate B:** Review `probe_8b_think` + `probe_teacher_think` results:
   - **Primary path:** Generate curated **5k–7k thinking questions** (`openscholar`, `2wiki`, `musique`, `bioasq`, `popqa`) with `Qwen3-235B-A22B-Thinking-2507-AWQ` (~1–1.5 `W2`-days) → filter (`gpt-oss-120b`) → export (`template: qwen3`, ~15k–20k role rows) → **8B Thinking SFT** (2–3 epochs, ZeRO-3 ~75–80 GB/GPU, ~1–1.5 `W2`-days).
   - **Fast-path if thinking regen is too slow:** Either **8B Thinking R1-Zero GRPO** (direct from base if `probe_8b_think` has >95% valid tool calls) OR **8B Non-Thinking SFT** on our already-ready 34,158 `v2` rows (starts immediately, ~2 `W2`-days).
