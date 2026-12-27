@@ -50,6 +50,12 @@ class ModelProfile(BaseModel):
     max_completion_len: int = Field(default=4096, ge=256)
     temperature: float = Field(default=0.7, ge=0.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    # vLLM-only sampling extras, injected into every chat request (recorder).
+    # Qwen3 thinking: top_k 20, min_p 0; presence_penalty (0..2) curbs the
+    # endless-repetition loops base Qwen3-8B showed in the 2026-12-27 smoke.
+    top_k: int | None = Field(default=None, ge=1)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     final_turn_keeps_tools: bool = True
     supports_code_exec: bool = False
     memory: str = "folding"
@@ -130,6 +136,11 @@ class ModelProfile(BaseModel):
             "PROFILE_MAX_COMPLETION_LEN": str(self.max_completion_len),
             "PROFILE_TEMPERATURE": str(self.temperature),
             "PROFILE_TOP_P": "" if self.top_p is None else str(self.top_p),
+            "PROFILE_TOP_K": "" if self.top_k is None else str(self.top_k),
+            "PROFILE_MIN_P": "" if self.min_p is None else str(self.min_p),
+            "PROFILE_PRESENCE_PENALTY": (
+                "" if self.presence_penalty is None else str(self.presence_penalty)
+            ),
             "PROFILE_FINAL_TURN_KEEPS_TOOLS": (
                 "true" if self.final_turn_keeps_tools else "false"
             ),

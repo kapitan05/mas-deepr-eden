@@ -116,7 +116,8 @@ if [ "$GATE" = 1 ]; then
   if [ ! -e "$GATE_DIR/APPROVED" ]; then
     venv || { log "uv sync failed"; exit 1; }
     "$LOCAL/venv/bin/python" -m mas_deepr_eden.sft.think_gate --probe-dir "$GATE_DIR" \
-      --pool "$PROMPTS_EFF" --cutoff "$CUTOFF_LEN" > "$LOCAL/gate.json"; G=$?
+      --pool "$PROMPTS_EFF" --cutoff "$CUTOFF_LEN" \
+      ${PROFILE_MAX_COMPLETION_LEN:+--max-tokens "$PROFILE_MAX_COMPLETION_LEN"} > "$LOCAL/gate.json"; G=$?
     case $G in
       0) event "Gate B auto-APPROVED: $(head -c 500 "$LOCAL/gate.json")" ;;
       3) event "Gate B FAILED: $(head -c 700 "$LOCAL/gate.json") -> needs a human (details $GATE_DIR/GATE_FAILED.json; to override: touch $GATE_DIR/APPROVED + qctl release gen-8b-think)"

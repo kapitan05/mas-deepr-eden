@@ -549,6 +549,23 @@ def inject_disable_thinking(raw: bytes) -> bytes:
     ).encode()
 
 
+def inject_sampling(raw: bytes, params: Mapping[str, float | int]) -> bytes:
+    """Add vLLM sampling extras (top_k, min_p, presence_penalty) to a chat
+    request; a key the request already sets is left as it is."""
+    if not params:
+        return raw
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    missing = {k: v for k, v in params.items() if k not in data}
+    if not missing:
+        return raw
+    return json.dumps({**data, **missing}, ensure_ascii=False).encode()
+
+
 def _with_body(request: httpx.Request, body: bytes) -> httpx.Request:
     headers = request.headers.copy()
     headers["Content-Length"] = str(len(body))
@@ -576,6 +593,7 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         reasoning: ReasoningContentCache | None = None,
         keep_reasoning: bool = False,
         disable_thinking_in_request: bool = False,
+        sampling: Mapping[str, float | int] | None = None,
     ) -> None:
         self._inner = inner
         self._signatures = signatures
@@ -584,6 +602,7 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         self._reasoning = reasoning
         self._keep_reasoning = keep_reasoning
         self._disable_thinking_in_request = disable_thinking_in_request
+        self._sampling = dict(sampling or {})
 
     async def _send(
         self, request: httpx.Request, data: Mapping[str, Any]
@@ -707,6 +726,8 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
             wire = attach_signatures(clean, self._signatures) if google else clean  # type: ignore[arg-type]
             if self._disable_thinking_in_request and not google:
                 wire = inject_disable_thinking(wire)
+            if self._sampling and not google:  # retries reuse this body
+                wire = inject_sampling(wire, self._sampling)
             if wire is not raw:
                 request = _with_body(request, wire)
             browser = _browser_request(clean) if self._force_first_search else None
@@ -821,11 +842,13 @@ class ExchangeRecorder:
         force_first_search: bool = False,
         keep_reasoning: bool = False,
         disable_thinking_in_request: bool = False,
+        sampling: Mapping[str, float | int] | None = None,
     ) -> None:
         self._sink = sink
         self._force_first_search = force_first_search
         self._keep_reasoning = keep_reasoning
         self._disable_thinking_in_request = disable_thinking_in_request
+        self._sampling = dict(sampling or {})
         self._seq = itertools.count()
         self._lock = threading.Lock()
         self.n_recorded = 0
@@ -856,6 +879,7 @@ class ExchangeRecorder:
                 reasoning=self.reasoning,
                 keep_reasoning=self._keep_reasoning,
                 disable_thinking_in_request=self._disable_thinking_in_request,
+                sampling=self._sampling,
             ),
             event_hooks={
                 "request": [self._on_request],

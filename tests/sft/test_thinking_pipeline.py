@@ -320,6 +320,63 @@ async def test_recorder_injects_disable_thinking_for_hybrid_nothink() -> None:
     assert captured[0]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
+async def test_recorder_injects_profile_sampling_and_keeps_request_values() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "policy",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "OK"},
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    sampling = {"top_k": 20, "min_p": 0.0, "presence_penalty": 1.0}
+    recorder = ExchangeRecorder(ListSink(), keep_reasoning=True, sampling=sampling)
+    client = AsyncOpenAI(
+        api_key="k",
+        base_url="http://vllm/v1",
+        http_client=recorder.http_client(transport=httpx.MockTransport(handler)),
+    )
+    msgs: Any = [{"role": "user", "content": "hi"}]
+    await client.chat.completions.create(model="policy", messages=msgs, max_tokens=64)
+    await client.chat.completions.create(
+        model="policy", messages=msgs, presence_penalty=0.5
+    )
+    assert {k: captured[0][k] for k in sampling} == sampling
+    assert captured[0]["max_tokens"] == 64
+    assert captured[1]["presence_penalty"] == 0.5  # the request's own value wins
+    assert captured[1]["top_k"] == 20
+
+
+def test_profile_sampling_reaches_generate_config() -> None:
+    from mas_deepr_eden.sft.generate import load_config, sampling_extras
+
+    _IO = ["prompts=p.jsonl", "out_dir=o"]
+
+    cfg = load_config(None, [*_IO, "profile=qwen3-8b-think"])
+    assert (cfg.temperature, cfg.top_p, cfg.max_tokens) == (0.6, 0.95, 6144)
+    assert sampling_extras(cfg) == {"top_k": 20, "min_p": 0.0, "presence_penalty": 1.0}
+    teacher = load_config(
+        None, [*_IO, "profile=qwen3-235b-think", "presence_penalty=0"]
+    )
+    assert teacher.max_tokens == 8192 and teacher.presence_penalty == 0.0
+    plain = load_config(None, _IO)
+    assert sampling_extras(plain) == {} and plain.max_tokens is None
+
+
 def test_assemble_rehydrates_reasoning_when_client_did_not_echo_it() -> None:
     """Defense-in-depth: even if wire requests lacked reasoning_content,
     Conversation.messages() restores it from earlier exchange responses."""

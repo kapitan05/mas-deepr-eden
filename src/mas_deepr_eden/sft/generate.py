@@ -146,6 +146,10 @@ class GenerateConfig(BaseModel):
     temperature: float | None = Field(default=0.7, ge=0.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, gt=0)
+    # vLLM sampling extras (profile), added to every chat request body
+    top_k: int | None = Field(default=None, ge=1)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
 
     # Scheduling / resilience
     concurrency: int = Field(default=16, ge=1)
@@ -170,6 +174,16 @@ class GenerateConfig(BaseModel):
         if isinstance(value, str):
             return [u.strip() for u in value.split(",") if u.strip()]
         return value
+
+
+def sampling_extras(cfg: GenerateConfig) -> dict[str, float | int]:
+    """vLLM sampling extras the recorder adds to every chat request."""
+    extras: dict[str, float | int | None] = {
+        "top_k": cfg.top_k,
+        "min_p": cfg.min_p,
+        "presence_penalty": cfg.presence_penalty,
+    }
+    return {k: v for k, v in extras.items() if v is not None}
 
 
 def load_config(path: Path | None, overrides: Sequence[str] = ()) -> GenerateConfig:
@@ -207,6 +221,10 @@ def load_config(path: Path | None, overrides: Sequence[str] = ()) -> GenerateCon
             "memory": prof.memory,
             "temperature": prof.temperature,
             "top_p": prof.top_p,
+            "top_k": prof.top_k,
+            "min_p": prof.min_p,
+            "presence_penalty": prof.presence_penalty,
+            "max_tokens": prof.max_completion_len,
         }
         if "teacher_model" not in data:
             profile_defaults["teacher_model"] = prof.model_id
@@ -864,6 +882,7 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
             force_first_search=cfg.force_first_search,
             keep_reasoning=cfg.thinking,
             disable_thinking_in_request=cfg.disable_thinking_in_request,
+            sampling=sampling_extras(cfg),
         )
         pipelines: list[PipelineFn] = []
         with recorder.install():

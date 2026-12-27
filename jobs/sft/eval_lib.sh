@@ -37,6 +37,7 @@ DISABLE_THINKING_IN_REQUEST=${DISABLE_THINKING_IN_REQUEST:-}
 EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-}
 EVAL_TOP_P=${EVAL_TOP_P:-}
 EVAL_MAX_TOKENS=${EVAL_MAX_TOKENS:-}   # per-call cap (profile: max_completion_len)
+EVAL_TOP_K=${EVAL_TOP_K:-} EVAL_MIN_P=${EVAL_MIN_P:-} EVAL_PRESENCE_PENALTY=${EVAL_PRESENCE_PENALTY:-}
 PY=${PY:-$UV_PROJECT_ENVIRONMENT/bin/python}
 ELOG=${ELOG:-$REPO/logs/eval-${SLURM_JOB_ID:-manual}}
 EVAL_STOP_FILE=$LOCAL/eval.stop
@@ -144,6 +145,9 @@ eval_step() {  # eval_step DIR GPU -> 0 scored, 1 incomplete/failed, 2 suspect
   [ -n "${EVAL_TEMPERATURE:-}" ] && gen_extra+=(--set temperature="$EVAL_TEMPERATURE")
   [ -n "${EVAL_TOP_P:-}" ] && gen_extra+=(--set top_p="$EVAL_TOP_P")
   [ -n "${EVAL_MAX_TOKENS:-}" ] && gen_extra+=(--set max_tokens="$EVAL_MAX_TOKENS")
+  [ -n "${EVAL_TOP_K:-}" ] && gen_extra+=(--set top_k="$EVAL_TOP_K")
+  [ -n "${EVAL_MIN_P:-}" ] && gen_extra+=(--set min_p="$EVAL_MIN_P")
+  [ -n "${EVAL_PRESENCE_PENALTY:-}" ] && gen_extra+=(--set presence_penalty="$EVAL_PRESENCE_PENALTY")
 
   name=$(basename "$d"); model=$(step_model "$d")
   elog "$name: serving $model (thinking=$think_bool tp=${EVAL_TP:-1})"
@@ -274,6 +278,9 @@ eval_all() {  # eval_all SFT_OUT [GPU...] (default: the job's GPUs)
     EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-$PROFILE_TEMPERATURE}
     EVAL_TOP_P=${EVAL_TOP_P:-$PROFILE_TOP_P}
     EVAL_MAX_TOKENS=${EVAL_MAX_TOKENS:-$PROFILE_MAX_COMPLETION_LEN}
+    EVAL_TOP_K=${EVAL_TOP_K:-${PROFILE_TOP_K:-}}
+    EVAL_MIN_P=${EVAL_MIN_P:-${PROFILE_MIN_P:-}}
+    EVAL_PRESENCE_PENALTY=${EVAL_PRESENCE_PENALTY:-${PROFILE_PRESENCE_PENALTY:-}}
   fi
   local gpus=("$@") pids=() rc=0 g missing=()
   [ ${#gpus[@]} -gt 0 ] || IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0}"

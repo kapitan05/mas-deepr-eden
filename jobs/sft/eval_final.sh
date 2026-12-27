@@ -83,7 +83,7 @@ if [ -s "$HOME_ROOT/MODEL" ] && [ "$(head -1 "$HOME_ROOT/MODEL")" != "$IDENT" ];
 fi
 echo "$IDENT" > "$HOME_ROOT/MODEL"
 # Same for the sampling protocol: a run never resumes under other settings.
-PROTO="temperature=$PROFILE_TEMPERATURE top_p=${PROFILE_TOP_P:-} max_tokens=${GEN_MAX_TOKENS:-none} gen_set=${GEN_SET:-}"
+PROTO="temperature=$PROFILE_TEMPERATURE top_p=${PROFILE_TOP_P:-} top_k=${PROFILE_TOP_K:-} min_p=${PROFILE_MIN_P:-} presence_penalty=${PROFILE_PRESENCE_PENALTY:-} max_tokens=${GEN_MAX_TOKENS:-none} gen_set=${GEN_SET:-}"
 if [ -s "$HOME_ROOT/PROTOCOL" ] && [ "$(cat "$HOME_ROOT/PROTOCOL")" != "$PROTO" ]; then
   echo "eval_final: $HOME_ROOT was run with '$(cat "$HOME_ROOT/PROTOCOL")', not '$PROTO' (new label or delete it)"
   exit 2
@@ -168,6 +168,9 @@ if [ ${#need_gen[@]} -gt 0 ]; then
              --set temperature="$PROFILE_TEMPERATURE" --set concurrency="$CONC")
   [ -n "$PROFILE_TOP_P" ] && gen_extra+=(--set top_p="$PROFILE_TOP_P")
   [ -n "${GEN_MAX_TOKENS:-}" ] && gen_extra+=(--set max_tokens="$GEN_MAX_TOKENS")
+  [ -n "${PROFILE_TOP_K:-}" ] && gen_extra+=(--set top_k="$PROFILE_TOP_K")
+  [ -n "${PROFILE_MIN_P:-}" ] && gen_extra+=(--set min_p="$PROFILE_MIN_P")
+  [ -n "${PROFILE_PRESENCE_PENALTY:-}" ] && gen_extra+=(--set presence_penalty="$PROFILE_PRESENCE_PENALTY")
   for w in ${GEN_SET:-}; do gen_extra+=(--set "$w"); done
   for b in "${need_gen[@]}"; do
     stopping && break

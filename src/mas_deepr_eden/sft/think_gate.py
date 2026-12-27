@@ -52,6 +52,9 @@ class GateThresholds(BaseModel):
     min_question_yield: float = 0.45
     max_over_cutoff_pct: float = 10.0
     min_q_per_hour: float = 60.0  # 7,076 questions: ~5 W2-days at 60 q/h
+    # teacher calls that stopped at the per-call cap (max_completion_len):
+    # their conversations are dropped, so many means the cap is too low
+    max_at_cap_pct: float = 10.0
 
 
 class GateMetrics(BaseModel):
@@ -65,6 +68,8 @@ class GateMetrics(BaseModel):
     question_yield: float | None = None
     over_cutoff_pct: float | None = None
     q_per_hour: float | None = None
+    at_cap_pct: float | None = None  # % of LLM calls with output >= max_tokens
+    llm_calls: int = 0
     source_yield: dict[str, float] = {}
     probe_blockers: list[str] = []  # probe_report's own verdict (informational)
     recommended_cutoff_len: int | None = None
@@ -137,7 +142,28 @@ def check(m: GateMetrics, th: GateThresholds) -> list[str]:
         r.append("over_cutoff_pct missing (no context report)")
     elif m.over_cutoff_pct > th.max_over_cutoff_pct:
         r.append(f"over_cutoff_pct={m.over_cutoff_pct}>{th.max_over_cutoff_pct}")
+    if m.at_cap_pct is not None and m.at_cap_pct > th.max_at_cap_pct:
+        r.append(
+            f"at_cap_pct={m.at_cap_pct}>{th.max_at_cap_pct} (raise max_completion_len?)"
+        )
     return r
+
+
+def at_cap_stats(telemetry: Path, max_tokens: int) -> tuple[float | None, int]:
+    """(% of answered LLM calls whose output reached ``max_tokens``, calls)."""
+    calls = at_cap = 0
+    with telemetry.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            out = row.get("output_tokens") if isinstance(row, dict) else None
+            if not isinstance(out, int) or out <= 0:
+                continue
+            calls += 1
+            at_cap += out >= max_tokens
+    return (round(100.0 * at_cap / calls, 2) if calls else None), calls
 
 
 def count_lines(path: Path) -> int:
@@ -149,6 +175,7 @@ def decide(
     report_path: Path,
     *,
     cutoff: int,
+    max_tokens: int | None = None,
     pool: Path | None = None,
     thresholds: GateThresholds | None = None,
     now: datetime | None = None,
@@ -160,6 +187,14 @@ def decide(
     th = thresholds or GateThresholds()
     m = read_metrics(report, cutoff)
     reasons = check(m, th)
+    if max_tokens is not None:
+        tel = report_path.parent / "telemetry" / "llm_calls.jsonl"
+        if tel.is_file():
+            pct, n = at_cap_stats(tel, max_tokens)
+            m = m.model_copy(update={"at_cap_pct": pct, "llm_calls": n})
+            reasons = check(m, th)
+        if m.at_cap_pct is None:
+            reasons.append(f"at_cap_pct missing (no calls in {tel})")
     n_pool = count_lines(pool) if pool is not None else None
     hours = (
         round(n_pool / m.q_per_hour, 1) if n_pool is not None and m.q_per_hour else None
@@ -187,6 +222,7 @@ def run(
     probe_dir: Path,
     *,
     cutoff: int,
+    max_tokens: int | None = None,
     pool: Path | None = None,
     thresholds: GateThresholds | None = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -200,7 +236,13 @@ def run(
     if not report.is_file() or (pool is not None and not pool.is_file()):
         return EXIT_INPUT, {"decision": "error", "error": "missing input"}
     try:
-        d = decide(report, cutoff=cutoff, pool=pool, thresholds=thresholds)
+        d = decide(
+            report,
+            cutoff=cutoff,
+            max_tokens=max_tokens,
+            pool=pool,
+            thresholds=thresholds,
+        )
     except (ValueError, OSError) as e:
         return EXIT_INPUT, {"decision": "error", "error": type(e).__name__}
     text = d.model_dump_json(indent=1) + "\n"
@@ -211,6 +253,7 @@ def run(
         "projected_gen_hours": d.projected_gen_hours,
         "q_per_hour": d.metrics.q_per_hour,
         "question_yield": d.metrics.question_yield,
+        "at_cap_pct": d.metrics.at_cap_pct,
     }
     if d.decision == "approved":
         failed.unlink(missing_ok=True)
@@ -225,12 +268,17 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--probe-dir", type=Path, required=True)
     p.add_argument("--pool", type=Path, default=None, help="for projected hours")
     p.add_argument("--cutoff", type=int, default=20480, help="training cutoff_len")
+    p.add_argument(
+        "--max-tokens", type=int, default=None, help="per-call cap the probe ran with"
+    )
     return p.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     a = _parse_args(argv)
-    rc, summary = run(a.probe_dir, cutoff=a.cutoff, pool=a.pool)
+    rc, summary = run(
+        a.probe_dir, cutoff=a.cutoff, max_tokens=a.max_tokens, pool=a.pool
+    )
     print(json.dumps(summary))
     return rc
 

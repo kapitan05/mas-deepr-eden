@@ -11,7 +11,9 @@ verbatim and never echoes ``reasoning_content``; ``schema.ChatMessage``
 drops reasoning from responses too, so records are non-thinking).
 
 Dropped conversations (counted in ``AssembleStats.dropped``):
-    length        last finish_reason == "length" (truncated answer)
+    length        any turn's finish_reason == "length" (a cut-off turn, e.g.
+                  unfinished <think>, would otherwise be trained on if a later
+                  request continued after it)
     unfinished    last response is still a tool call (run died mid-way)
     empty_final   final assistant content is empty (reasoning-only reply)
     malformed     chain does not start with system + user
@@ -341,7 +343,7 @@ def _drop_reason(conversation: Conversation) -> str | None:
     if len(messages) < 2 or messages[0].role != "system" or messages[1].role != "user":
         return "malformed"
     last = conversation.last
-    if last.finish_reason == "length":
+    if any(e.finish_reason == "length" for e in conversation.exchanges):
         return "length"
     if last.response.tool_calls:
         return "unfinished"

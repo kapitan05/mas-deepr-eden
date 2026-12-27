@@ -291,7 +291,7 @@ check "G0: pool built from all v2-kept questions (in-domain excluded)" bash -c "
 rm "$GD/VETO"; echo '{"think_presence_pct": 10}' > "$GD/probe_report.json"
 task gen_task.sh g0b.log "${GEN[@]}"; RC=$?
 check "G0: failing probe -> rc 2, GATE_FAILED.json, no APPROVED, no generation" bash -c "[ $RC -eq 2 ] && [ -s $GD/GATE_FAILED.json ] && [ ! -e $GD/APPROVED ] && [ ! -s $STUB_LOG/gen.txt ]"
-check "G0: gate got the pool + cutoff 20480; event says FAILED" bash -c "grep -q 'think_gate --probe-dir $GD --pool $P --cutoff 20480' $STUB_LOG/py.txt && grep -q 'Gate B FAILED' $EV"
+check "G0: gate got the pool + cutoff 20480; event says FAILED" bash -c "grep -q 'think_gate --probe-dir $GD --pool $P --cutoff 20480 --max-tokens 8192' $STUB_LOG/py.txt && grep -q 'Gate B FAILED' $EV"
 echo '{"think_presence_pct": 100}' > "$GD/probe_report.json"; rm "$GD/GATE_FAILED.json"
 
 # G1. gate passes -> APPROVED; time too short for the teacher -> 75 before anything heavy

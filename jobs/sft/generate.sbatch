@@ -66,6 +66,8 @@ if [ -n "${MODEL_PROFILE:-${TASK_PROFILE:-}}" ] && [ -f "$SRC/jobs/sft/_profile.
   # per-call completion cap: a looping thinking turn stops here, not at the
   # 32k context (8B smoke 2026-12-27: 7 min per runaway call)
   MAX_TOKENS=${MAX_TOKENS:-$PROFILE_MAX_COMPLETION_LEN}
+  TOP_K=${TOP_K:-${PROFILE_TOP_K:-}} MIN_P=${MIN_P:-${PROFILE_MIN_P:-}}
+  PRESENCE_PENALTY=${PRESENCE_PENALTY:-${PROFILE_PRESENCE_PENALTY:-}}
   GPU_MEM_UTIL=${GPU_MEM_UTIL:-$PROFILE_GPU_MEM_UTIL}
   echo "profile: $PROFILE_NAME model=$TEACHER thinking=$THINKING template=$LF_TEMPLATE cutoff=$CUTOFF_LEN"
 fi
@@ -242,6 +244,9 @@ GEN_EXTRA=(--set thinking="$THINKING_BOOL" --set disable_thinking_in_request="$D
 [ -n "${TEMPERATURE:-}" ] && GEN_EXTRA+=(--set temperature="$TEMPERATURE")
 [ -n "${TOP_P:-}" ] && GEN_EXTRA+=(--set top_p="$TOP_P")
 [ -n "${MAX_TOKENS:-}" ] && GEN_EXTRA+=(--set max_tokens="$MAX_TOKENS")
+[ -n "${TOP_K:-}" ] && GEN_EXTRA+=(--set top_k="$TOP_K")
+[ -n "${MIN_P:-}" ] && GEN_EXTRA+=(--set min_p="$MIN_P")
+[ -n "${PRESENCE_PENALTY:-}" ] && GEN_EXTRA+=(--set presence_penalty="$PRESENCE_PENALTY")
 uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
   --set prompts="$PROMPTS" --set out_dir="$OUT" \
   --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \

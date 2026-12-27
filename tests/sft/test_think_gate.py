@@ -135,3 +135,38 @@ def test_main_prints_numbers_only(
     assert main(["--probe-dir", str(d), "--cutoff", "20480"]) == EXIT_OK
     out = json.loads(capsys.readouterr().out)
     assert out["decision"] == "approved" and out["projected_gen_hours"] is None
+
+
+def _telemetry(d: Path, outputs: list[int]) -> None:
+    (d / "telemetry").mkdir()
+    rows = [{"role": "browser", "output_tokens": n} for n in outputs]
+    rows.append({"role": "browser", "output_tokens": None})  # failed call: ignored
+    (d / "telemetry" / "llm_calls.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows) + "not json\n"
+    )
+
+
+def test_calls_at_the_cap_refuse(tmp_path: Path) -> None:
+    d = _probe_dir(tmp_path, _report())
+    _telemetry(d, [8192] * 2 + [900] * 8)  # 20 % at the cap
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 3 and summary["at_cap_pct"] == 20.0
+    assert any(r.startswith("at_cap_pct=20.0>10.0") for r in summary["reasons"])
+
+
+def test_few_calls_at_the_cap_pass(tmp_path: Path) -> None:
+    d = _probe_dir(tmp_path, _report())
+    _telemetry(d, [8192] + [900] * 19)  # 5 %
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 0 and summary["at_cap_pct"] == 5.0
+    got = json.loads((d / "APPROVED").read_text())
+    assert got["metrics"]["llm_calls"] == 20
+
+
+def test_cap_given_but_no_telemetry_refuses(tmp_path: Path) -> None:
+    d = _probe_dir(tmp_path, _report())
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 3
+    assert any("at_cap_pct missing" in r for r in summary["reasons"])
+    # without a cap (old callers) the check is skipped
+    assert run(d, cutoff=20480)[0] == 0

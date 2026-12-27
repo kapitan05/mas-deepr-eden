@@ -143,7 +143,8 @@ check "1: generate x4 with eval config + concurrency" [ "$(grep -c 'generate --c
 check "1: grade x4 with --wandb + judge url" [ "$(grep -c 'eval_final grade .*judge_base_url=http.*--wandb' "$STUB_LOG/calls.txt")" -eq 4 ]
 check "1: RESULTS.tsv lists the model" grep -q '^base-4b$' "$R/RESULTS.tsv"
 check "1: per-call cap = profile max_completion_len on every generate" bash -c "grep '^generate ' $STUB_LOG/calls.txt | grep -c -- '--set max_tokens=4096' | grep -qx 4"
-check "1: PROTOCOL recorded" grep -qx "temperature=0.7 top_p=0.8 max_tokens=4096 gen_set=" "$R/base-4b/PROTOCOL"
+check "1: PROTOCOL recorded" grep -qx "temperature=0.7 top_p=0.8 top_k= min_p= presence_penalty= max_tokens=4096 gen_set=" "$R/base-4b/PROTOCOL"
+check "1: no sampling extras for a profile without them" bash -c "! grep '^generate ' $STUB_LOG/calls.txt | grep -q -- 'top_k=\\|presence_penalty='"
 
 # 2. rerun: nothing left -> no server, no generate, still rc 0
 : > "$STUB_LOG/served.txt"; : > "$STUB_LOG/calls.txt"
@@ -159,6 +160,13 @@ check "2b: changed protocol refused (rc 2)" bash -c "[ $RC -eq 2 ] && grep -q 'w
 run_task out3.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-8b-think; RC=$?
 check "3: other model under same label refused (rc 2)" [ "$RC" -eq 2 ]
 check "3: says why" grep -q "holds runs of" "$T/out3.log"
+
+# 3b. 8B thinking profile: Qwen thinking sampling + per-call cap reach generate
+: > "$STUB_LOG/calls.txt"
+run_task out3b.log MODEL_LABEL=think-8b TASK_PROFILE=qwen3-8b-think BENCHES=frames; RC=$?
+check "3b: rc 0" [ "$RC" -eq 0 ]
+check "3b: generate gets temp/top_p/cap/top_k/min_p/presence_penalty" bash -c "grep '^generate ' $STUB_LOG/calls.txt | grep -- 'temperature=0.6' | grep -- 'top_p=0.95' | grep -- 'max_tokens=6144' | grep -- 'top_k=20' | grep -- 'min_p=0.0' | grep -q -- 'presence_penalty=1.0'"
+check "3b: PROTOCOL has them" grep -qx "temperature=0.6 top_p=0.95 top_k=20 min_p=0.0 presence_penalty=1.0 max_tokens=6144 gen_set=" "$R/think-8b/PROTOCOL"
 
 # 4. USR1 during generation of healthbench -> rc 75, partial kept, no judge
 : > "$STUB_LOG/served.txt"
