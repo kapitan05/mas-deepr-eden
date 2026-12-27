@@ -1,0 +1,27 @@
+{
+  "id": "sft-8b-nothink",
+  "cmd": "bash jobs/sft/train_task.sh",
+  "shape": "W2",
+  "kind": "train",
+  "priority": 84,
+  "profile": "qwen3-8b-nothink",
+  "env": {
+    "RUN": "qwen3-8b-nothink",
+    "DATA_DIR": "runs/data/sft-8b-nothink",
+    "GEN_DIR": "runs/gen/v2",
+    "PROMPTS": "runs/data/prompts_v2.jsonl",
+    "EPOCHS": "3",
+    "EXPORT_EPOCHS": "1 2",
+    "AB_STAGES": "z3 z2"
+  },
+  "requires": [
+    "runs/sft/qwen3-8b-nothink/GO"
+  ],
+  "done_marker": "runs/sft/qwen3-8b-nothink/TRAIN_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 150,
+  "min_tmp_gb": 130,
+  "cooldown_min": 5,
+  "note": "Fallback (Gate B): Qwen3-8B no-think SFT on the v2 data (re-exported for Qwen3-8B + qwen3_nothink.jinja). Starts only after `touch runs/sft/qwen3-8b-nothink/GO`."
+}

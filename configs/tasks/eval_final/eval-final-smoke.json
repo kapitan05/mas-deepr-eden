@@ -1,0 +1,23 @@
+{
+  "id": "eval-final-smoke",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 80,
+  "profile": "qwen3-4b-nothink",
+  "env": {
+    "MODEL_LABEL": "smoke-base-4b",
+    "LIMIT": "3",
+    "CONC": "8"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json"
+  ],
+  "done_marker": "runs/eval_final/smoke-base-4b/DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "Pipeline smoke: 3 questions per benchmark, base 4B, full policy + judge path; every other eval-final task waits for it."
+}

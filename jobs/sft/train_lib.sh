@@ -163,17 +163,27 @@ export_ckpt() {  # export_ckpt SRC STEP: bf16 weights + tokenizer -> evals/step-
   fi
 }
 
-mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old)
+mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old;
+  # MIRROR_MODE=replace: delete old first, so home holds at most ONE full
+  # checkpoint -- an 8B one is ~112 GB, two would exceed the 200 GB quota.
+  # Until the new copy is COMPLETE there is no home copy: a node switch then
+  # restarts from the node's own checkpoint, else from the last restore.)
   local n; n=$(basename "$1")
   [ -f "$HOME_OUT/resume/$n/COMPLETE" ] && return 0
   rm -rf "$HOME_OUT/resume/$n.part"
+  if [ "${MIRROR_MODE:-copy}" = replace ]; then
+    local x; for x in "$HOME_OUT"/resume/checkpoint-*; do [ -e "$x" ] && rm -rf "$x"; done
+  fi
   if timeout -s KILL 3600 cp -r "$1" "$HOME_OUT/resume/$n.part" \
       && touch "$HOME_OUT/resume/$n.part/COMPLETE" && mv "$HOME_OUT/resume/$n.part" "$HOME_OUT/resume/$n"; then
     local o; for o in "$HOME_OUT"/resume/checkpoint-*; do [ "$o" = "$HOME_OUT/resume/$n" ] || rm -rf "$o"; done
     event "home copy of $n"
   else
     # e.g. rotated away by save_total_limit mid-copy: the next one is tried
-    rm -rf "$HOME_OUT/resume/$n.part"; event "home copy of $n FAILED (older copy kept)"; return 1
+    rm -rf "$HOME_OUT/resume/$n.part"
+    if [ "${MIRROR_MODE:-copy}" = replace ]; then event "home copy of $n FAILED (replace mode: no home copy until the next one)"
+    else event "home copy of $n FAILED (older copy kept)"; fi
+    return 1
   fi
 }
 

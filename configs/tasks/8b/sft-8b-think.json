@@ -1,0 +1,26 @@
+{
+  "id": "sft-8b-think",
+  "cmd": "bash jobs/sft/train_task.sh",
+  "shape": "W2",
+  "kind": "train",
+  "priority": 86,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "RUN": "qwen3-8b-think",
+    "DATA_DIR": "runs/data/sft-8b-think",
+    "GEN_DIR": "runs/gen/v3-think",
+    "EPOCHS": "3",
+    "EXPORT_EPOCHS": "1 2",
+    "AB_STAGES": "z3 z2"
+  },
+  "requires": [
+    "runs/gen/v3-think/EXPORT_DONE"
+  ],
+  "done_marker": "runs/sft/qwen3-8b-think/TRAIN_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 150,
+  "min_tmp_gb": 130,
+  "cooldown_min": 5,
+  "note": "M5.1: full-FT Qwen3-8B thinking SFT (DR-Tulu recipe, 512 rows/update, 3 epochs), ZeRO A/B z3/z2, resume test, home checkpoint copy (replace mode)."
+}

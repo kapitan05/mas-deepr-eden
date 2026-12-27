@@ -1,0 +1,22 @@
+{
+  "id": "eval-final-teacher-235b",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W2",
+  "kind": "eval-final",
+  "priority": 50,
+  "profile": "qwen3-235b-nothink",
+  "env": {
+    "MODEL_LABEL": "teacher-qwen3-235b-instruct"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/eval_final/smoke-base-4b/DONE"
+  ],
+  "done_marker": "runs/eval_final/teacher-qwen3-235b-instruct/DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "Final benchmarks, the v2 data teacher Qwen3-235B-A22B-Instruct-2507-AWQ (TP=2, node-local weights)."
+}

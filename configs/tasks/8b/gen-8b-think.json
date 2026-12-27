@@ -1,0 +1,26 @@
+{
+  "id": "gen-8b-think",
+  "cmd": "bash jobs/sft/gen_task.sh",
+  "shape": "W2",
+  "kind": "gen",
+  "priority": 85,
+  "profile": "qwen3-235b-think",
+  "env": {
+    "RUN": "qwen3-8b-think",
+    "OUT": "runs/gen/v3-think",
+    "PROMPTS": "runs/data/prompts_think.jsonl",
+    "SFT_OUT": "runs/data/sft-8b-think",
+    "CONC": "24"
+  },
+  "requires": [
+    "runs/probes/teacher-think/APPROVED",
+    "runs/data/prompts_think.jsonl.report.json"
+  ],
+  "done_marker": "runs/gen/v3-think/EXPORT_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "M5.1: 6k-question thinking pool -> Qwen3-235B-Thinking (TP=2) -> gpt-oss-120b filter -> qwen3-template export (Qwen3-8B tokens, cutoff 20480). Gate B: user creates runs/probes/teacher-think/APPROVED. GEN_LIMIT=N caps it."
+}

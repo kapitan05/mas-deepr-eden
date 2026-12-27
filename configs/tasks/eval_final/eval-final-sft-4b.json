@@ -1,0 +1,24 @@
+{
+  "id": "eval-final-sft-4b",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 65,
+  "profile": "qwen3-4b-nothink",
+  "env": {
+    "MODEL_LABEL": "sft-qwen3-4b",
+    "MODEL_FILE": "runs/sft/qwen3-4b/FINAL_MODEL"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/eval_final/smoke-base-4b/DONE",
+    "runs/sft/qwen3-4b/FINAL_MODEL"
+  ],
+  "done_marker": "runs/eval_final/sft-qwen3-4b/DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "Final benchmarks, the selected 4B SFT checkpoint (FINAL_MODEL: first line = weights dir, written after the epoch-3 vs epoch-5 choice)."
+}
