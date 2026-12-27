@@ -10,7 +10,7 @@
   },
   "requires": [
     "runs/data/eval_final/manifest.json",
-    "runs/eval_final/smoke-base-4b/DONE"
+    "runs/eval_final/smoke-base-8b-think/DONE"
   ],
   "done_marker": "runs/eval_final/teacher-qwen3-235b-instruct/DONE",
   "retries": 2,

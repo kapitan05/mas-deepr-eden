@@ -26,8 +26,8 @@ if [ -z "${PROMPTS:-}" ] && [ -s "$GEN_DIR/EXPORT_DONE" ]; then
   PROMPTS=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pool"]["file"])' "$GEN_DIR/EXPORT_DONE")
 fi
 export PROMPTS=$(abs "${PROMPTS:-runs/data/prompts_think.jsonl}")
-export EPOCHS=${EPOCHS:-3}
-export EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 2}       # + the final one
+export EPOCHS=${EPOCHS:-5}                # DR-Tulu recipe, as the 4B; pick epoch 3 vs 5
+export EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}       # + the final one (epoch 5)
 export AB_STAGES=${AB_STAGES:-z3 z2}             # z1 cannot fit 8B (full grads + params per GPU)
 export AB_TIMEOUT_S=${AB_TIMEOUT_S:-2400}        # 8B: load + 32 micro-batches + a ~112 GB save
 export MIRROR_MODE=${MIRROR_MODE:-replace}       # home quota: one 8B checkpoint at a time

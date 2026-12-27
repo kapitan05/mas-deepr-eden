@@ -11,7 +11,7 @@
   },
   "requires": [
     "runs/data/eval_final/manifest.json",
-    "runs/eval_final/smoke-base-4b/DONE",
+    "runs/eval_final/smoke-base-8b-think/DONE",
     "runs/sft/qwen3-8b-think/FINAL_MODEL"
   ],
   "done_marker": "runs/eval_final/sft-qwen3-8b-think/DONE",

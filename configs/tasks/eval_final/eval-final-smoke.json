@@ -4,20 +4,21 @@
   "shape": "W1",
   "kind": "eval-final",
   "priority": 80,
-  "profile": "qwen3-4b-nothink",
+  "profile": "qwen3-8b-think",
   "env": {
-    "MODEL_LABEL": "smoke-base-4b",
+    "MODEL_LABEL": "smoke-base-8b-think",
     "LIMIT": "3",
-    "CONC": "8"
+    "CONC": "8",
+    "POLICY_HF_HOME": "local"
   },
   "requires": [
     "runs/data/eval_final/manifest.json"
   ],
-  "done_marker": "runs/eval_final/smoke-base-4b/DONE",
+  "done_marker": "runs/eval_final/smoke-base-8b-think/DONE",
   "retries": 2,
   "timeout_min": 1430,
   "min_left_min": 120,
-  "min_tmp_gb": 90,
+  "min_tmp_gb": 110,
   "cooldown_min": 5,
-  "note": "Pipeline smoke: 3 questions per benchmark, base 4B, full policy + judge path; every other eval-final task waits for it."
+  "note": "Pipeline smoke: 3 questions per benchmark, base Qwen3-8B thinking (the model the full runs use), full policy + judge path; every other eval-final task waits for it."
 }

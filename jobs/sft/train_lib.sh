@@ -530,6 +530,12 @@ train_stage() {
   if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then event "training stopped: $(cat "$HOME_OUT/TRAIN_FAILED")"; return 1; fi
   if [ $rc -ne 0 ]; then event "LLaMA-Factory rc=$rc"; return "$rc"; fi
   local last; last=$(json_get "$NODE_OUT/trainer_state.json" "['global_step']")
+  # replace mode (8B: one ~110 GB home checkpoint + exports near the 200 GB home
+  # quota): the home copy goes BEFORE the final export (training is over; the
+  # node still holds its checkpoint + the final weights)
+  if [ "${MIRROR_MODE:-copy}" = replace ] && [ -n "$last" ] && compgen -G "$HOME_OUT/resume/checkpoint-*" > /dev/null; then
+    rm -rf "$HOME_OUT"/resume/checkpoint-*; event "home checkpoint copy deleted before the final export (replace mode: home quota)"
+  fi
   [ -n "$last" ] && export_ckpt "$NODE_OUT" "$last" || { event "final export failed"; return 1; }
   cp "$NODE_OUT/trainer_state.json" "$HOME_OUT/" 2>/dev/null
   touch "$HOME_OUT/TRAIN_DONE"; event "TRAIN_DONE (final step $last)"

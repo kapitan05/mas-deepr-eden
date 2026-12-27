@@ -186,9 +186,15 @@ kv = {k: v.strip('"') for k, v in kv.items()}
 with (Path(os.environ["STUB_LOG"]) / "lf_calls.txt").open("a") as f:
     f.write(f"cfg={args[1]} " + " ".join(args[2:]) + "\n")
 out = Path(kv["output_dir"]); out.mkdir(parents=True, exist_ok=True)
-total = int(kv.get("max_steps", os.environ.get("STUB_TOTAL", "30")))
-save, logn = int(kv.get("save_steps", 10)), int(kv.get("logging_steps", 5))
 spe = int(os.environ.get("STUB_SPE", "10"))
+# like LLaMA-Factory: max_steps wins, else epochs x steps/epoch (80 rows / 8)
+if "max_steps" in kv:
+    total = int(kv["max_steps"])
+elif "num_train_epochs" in kv:
+    total = round(float(kv["num_train_epochs"]) * spe)
+else:
+    total = int(os.environ.get("STUB_TOTAL", "30"))
+save, logn = int(kv.get("save_steps", 10)), int(kv.get("logging_steps", 5))
 start = 0
 if kv.get("resume_from_checkpoint"):
     start = json.loads((Path(kv["resume_from_checkpoint"]) / "trainer_state.json").read_text())["global_step"]
@@ -331,7 +337,7 @@ H=$R/runs/sft/qwen3-8b-think
 # T1. no profile -> refuse (the 4B defaults would train)
 task train_task.sh t1.log; RC=$?
 check "T1: no profile -> rc 2" [ "$RC" -eq 2 ]
-# T2. full run: 8B-think config, A/B z3/z2 only, epochs 1+2 exported, home copy <= 1
+# T2. full run: 8B-think config, A/B z3/z2 only, 5 epochs, epochs 1+3 exported, home copy <= 1
 : > "$STUB_LOG/lf_calls.txt"
 ( mx=0; while [ ! -e "$T/stop-sampler" ]; do
     n=$(ls -d "$H"/resume/checkpoint-* 2>/dev/null | wc -l); [ "$n" -gt "$mx" ] && mx=$n
@@ -342,9 +348,11 @@ touch "$T/stop-sampler"; wait "$SAMPLER" 2>/dev/null
 check "T2: rc 0 + TRAIN_DONE" bash -c "[ $RC -eq 0 ] && [ -f $H/TRAIN_DONE ]"
 check "T2: 8B-think LLaMA-Factory config" grep -q "^cfg=$SRC/sft/configs/qwen3-8b-think-sft.yaml " "$STUB_LOG/lf_calls.txt"
 check "T2: A/B ran z3 + z2, never z1" bash -c "grep -q run_name=ab-z3 $STUB_LOG/lf_calls.txt && grep -q run_name=ab-z2 $STUB_LOG/lf_calls.txt && ! grep -q run_name=ab-z1 $STUB_LOG/lf_calls.txt"
-check "T2: num_train_epochs=3 on the main run" bash -c "grep -v run_name=ab- $STUB_LOG/lf_calls.txt | grep -q 'num_train_epochs=3'"
+check "T2: num_train_epochs=5 on the main run" bash -c "grep -v run_name=ab- $STUB_LOG/lf_calls.txt | grep -q 'num_train_epochs=5'"
 check "T2: dataset = the 8B-think export" grep -q "dataset_dir=$D " "$STUB_LOG/lf_calls.txt"
-check "T2: epochs 1, 2 + final exported" bash -c "[ -f $H/evals/epoch-1 ] && [ -f $H/evals/epoch-2 ] && [ -f $H/evals/step-30/READY ]"
+check "T2: epochs 1, 3 + final exported" bash -c "[ -f $H/evals/epoch-1 ] && [ -f $H/evals/epoch-3 ] && [ ! -e $H/evals/epoch-2 ] && [ -f $H/evals/step-50/READY ]"
+check "T2: home checkpoint dropped before the final export" bash -c "grep -n 'deleted before the final export' $H/events.log | head -1 | cut -d: -f1 > $T/t2-del; grep -n 'exported qwen3-8b-think -> evals/step-50' $H/events.log | head -1 | cut -d: -f1 > $T/t2-exp; [ -s $T/t2-del ] && [ \$(cat $T/t2-del) -lt \$(cat $T/t2-exp) ]"
+check "T2: no full checkpoint left in home after TRAIN_DONE" bash -c "! ls -d $H/resume/checkpoint-* 2>/dev/null | grep -q ."
 check "T2: home copies made" grep -q "home copy of checkpoint" "$H/events.log"
 check "T2: replace mode: never 2 home checkpoints at once" [ "$(cat "$T/resume-max")" -le 1 ]
 check "T2: plan from the data (8 rows/update)" grep -q "PLAN_GLOBAL_BATCH=8" "$H/train_plan.env"
@@ -373,7 +381,7 @@ EV=(TASK_PROFILE=qwen3-8b-think MAS_ENV_SH=$STUB/mas_env.sh EVAL_LIB_SH=$STUB/ev
 task track_eval_task.sh e1.log "${EV[@]}"; RC=$?
 check "E1: rc 0 + EVALS_DONE" bash -c "[ $RC -eq 0 ] && [ -s $H/evals/EVALS_DONE ]"
 check "E1: step-0 = base Qwen3-8B" grep -qx "Qwen/Qwen3-8B" "$H/evals/step-0/MODEL_ID"
-check "E1: eval_all on the run, its val data, the profile" grep -q "eval_all $H data=$D profile=qwen3-8b-think steps=.*step-0.*step-30" "$STUB_LOG/eval.txt"
+check "E1: eval_all on the run, its val data, the profile" grep -q "eval_all $H data=$D profile=qwen3-8b-think steps=.*step-0.*step-50" "$STUB_LOG/eval.txt"
 # E2. eval_all incomplete -> rc 1, no marker
 task track_eval_task.sh e2.log "${EV[@]}" RUN=lim DATA_DIR=runs/data/sft-lim STUB_EVAL_RC=1; RC=$?
 check "E2: rc 1, no EVALS_DONE" bash -c "[ $RC -eq 1 ] && [ ! -e $H4/evals/EVALS_DONE ]"

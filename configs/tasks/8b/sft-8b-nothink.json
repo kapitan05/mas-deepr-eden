@@ -10,9 +10,10 @@
     "DATA_DIR": "runs/data/sft-8b-nothink",
     "GEN_DIR": "runs/gen/v2",
     "PROMPTS": "runs/data/prompts_v2.jsonl",
-    "EPOCHS": "3",
-    "EXPORT_EPOCHS": "1 2",
-    "AB_STAGES": "z3 z2"
+    "EPOCHS": "5",
+    "EXPORT_EPOCHS": "1 3",
+    "AB_STAGES": "z3 z2",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
   },
   "requires": [
     "runs/sft/qwen3-8b-nothink/GO"
@@ -21,7 +22,7 @@
   "retries": 2,
   "timeout_min": 1430,
   "min_left_min": 150,
-  "min_tmp_gb": 250,
+  "min_tmp_gb": 260,
   "cooldown_min": 5,
   "note": "Fallback (Gate B): Qwen3-8B no-think SFT on the v2 data (re-exported for Qwen3-8B + qwen3_nothink.jinja). Starts only after `touch runs/sft/qwen3-8b-nothink/GO`."
 }

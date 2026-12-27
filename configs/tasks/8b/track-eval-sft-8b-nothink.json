@@ -7,7 +7,8 @@
   "profile": "qwen3-8b-nothink",
   "env": {
     "RUN": "qwen3-8b-nothink",
-    "DATA_DIR": "runs/data/sft-8b-nothink"
+    "DATA_DIR": "runs/data/sft-8b-nothink",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
   },
   "requires": [
     "runs/sft/qwen3-8b-nothink/TRAIN_DONE"

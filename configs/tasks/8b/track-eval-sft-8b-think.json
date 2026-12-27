@@ -7,7 +7,8 @@
   "profile": "qwen3-8b-think",
   "env": {
     "RUN": "qwen3-8b-think",
-    "DATA_DIR": "runs/data/sft-8b-think"
+    "DATA_DIR": "runs/data/sft-8b-think",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
   },
   "requires": [
     "runs/sft/qwen3-8b-think/TRAIN_DONE"
