@@ -11,8 +11,11 @@ jobs/worker/worker.sbatch starts). Roles:
 A lane never exits because a task failed or ended early: it takes the next
 ready task; with nothing ready it waits GRACE_MIN while a parked task may get a
 fix (else IDLE_EXIT_MIN), and while idle it re-execs itself on newer worker
-code. Tasks get USR1 (leader only) STOP_MARGIN_S before the job ends, then
-SIGTERM / SIGKILL to their process group.
+code. Filler tasks (backlog work, e.g. extra data generation) keep lanes busy
+when nothing regular is ready, and yield: a filler gets USR1 (reason "yield",
+no attempt used) as soon as a ready regular task needs its GPUs. Tasks get
+USR1 (leader only) STOP_MARGIN_S before the job ends, then SIGTERM / SIGKILL
+to their process group.
 
 Stdlib only (system python3 on the nodes).
 """
@@ -46,7 +49,7 @@ from mas_deepr_eden.queue.board import (
     write_json_atomic,
 )
 
-FINAL_REASONS = ("deadline", "slurm-usr1", "sigterm", "cancelled")
+FINAL_REASONS = ("deadline", "slurm-usr1", "sigterm", "cancelled", "yield")
 
 
 def code_sha(code: Path) -> str:
@@ -441,6 +444,8 @@ class Worker:
             no_new = stop_now or (
                 peer is None and self.lane_no > 0 and closing.exists()
             )
+            if not no_new:
+                self.maybe_yield(runs, tasks, kind, free, len(gpus))
             skip: set[str] = set()
             while not no_new and not (kind == "CPU" and runs):
                 ctx = LaneCtx(
@@ -483,6 +488,40 @@ class Worker:
                     self.maybe_reexec()
             self.sleep(min(self.f("POLL_S"), 10.0) if runs else self.f("POLL_S"))
         self.lane_status("exited", [])
+
+    def maybe_yield(
+        self,
+        runs: list[Run],
+        tasks: dict[str, Task],
+        kind: str,
+        free: list[str],
+        total: int,
+    ) -> None:
+        """USR1 to just enough running fillers when the best ready regular task
+        cannot start on the free GPUs but could on the fillers' ones."""
+        fillers = [r for r in runs if r.task.filler and r.usr1_at is None]
+        if not fillers:
+            return
+        regular = [t for t in self.b.ready(tasks) if not t.filler]
+        if not regular:
+            return
+        left, tmp = self.left(), self.tmp_free_gb()
+        # GPUs of fillers already yielding count as free: they are on their way
+        soon = len(free) + sum(len(r.gpus) for r in runs if r.reason == "yield")
+        if pick(regular, LaneCtx(kind, soon, total, self.node, left, tmp)):
+            return  # it starts (or will once those exit) without more stops
+        n_free = soon + sum(len(r.gpus) for r in fillers)
+        t = pick(regular, LaneCtx(kind, n_free, total, self.node, left, tmp))
+        if t is None:
+            return
+        need, now = t.gpus - soon, time.time()
+        for r in sorted(fillers, key=lambda r: -r.started):  # newest first
+            if need <= 0:
+                break
+            r.usr1_at, r.reason = now, "yield"
+            self.event(f"stop {r.task.id} (yield to {t.id}): USR1")
+            self._signal(r, signal.SIGUSR1, group=False)
+            need -= len(r.gpus)
 
     def start(self, t: Task, gpus: list[str]) -> Run | None:
         owner = {**self.who(), "pid": os.getpid(), "gpus": gpus, "since": time.time()}

@@ -34,6 +34,10 @@ worker.py lane loop: pick highest-priority READY task that fits free GPUs (stric
    (= interrupted, never counts); cancel via qctl stops a running attempt
    idle: GRACE_MIN if a task is parked (fix + `qctl release` -> runs in this slot),
    else IDLE_EXIT_MIN; idle lanes re-exec on newer worker code
+   fillers (filler: true) = backlog that keeps a started slot busy when nothing
+   regular is ready; a filler YIELDS (USR1, reason "yield" = interrupted, no
+   attempt used) as soon as the best ready regular task needs its GPUs, and
+   resumes later (2026-12-27; gen-8b-think-rest is the W2 backlog)
 W4 (2 nodes): compute nodes have no srun/ssh -> batch on node 0 writes launch/*.json,
    the keeper (login node, cron every minute) runs `srun --jobid=J --overlap ...`.
    Ready W4 task: -N2 --ntasks-per-node=1, each node gets TASK_NODE_RANK, TASK_NNODES,

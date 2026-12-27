@@ -201,7 +201,7 @@ def test_build_pool_all_kept_is_every_kept_question() -> None:
     items = _pool()
     verdicts = _verdicts(items)
     excl = {"indomain.jsonl": {"os-1", "mu-2"}}
-    pool, rep = build_pool(items, verdicts, excl, {}, all_kept=True, seed=0)
+    pool, rep = build_pool(items, verdicts, excl, {}, take_all="kept", seed=0)
     want = {
         q for q, v in verdicts.items() if v.kept and q not in excl["indomain.jsonl"]
     }
@@ -217,12 +217,12 @@ def test_build_pool_all_kept_is_every_kept_question() -> None:
     head = Counter(source_group(p) for p in pool[:20])  # stratified prefix
     for g, n in by_group.items():
         assert abs(head[g] - 20 * n / len(pool)) <= 1.5, (g, head)
-    _, rep2 = build_pool(items, verdicts, excl, {}, all_kept=True, seed=0)
+    _, rep2 = build_pool(items, verdicts, excl, {}, take_all="kept", seed=0)
     assert rep2.ids_sha256 == rep.ids_sha256
     with pytest.raises(ValueError, match="no quotas"):
-        build_pool(items, verdicts, excl, {"musique": 3}, all_kept=True)
+        build_pool(items, verdicts, excl, {"musique": 3}, take_all="kept")
     with pytest.raises(ValueError, match="verdicts"):
-        build_pool(items, {}, excl, {}, all_kept=True)
+        build_pool(items, {}, excl, {}, take_all="kept")
 
 
 def test_main_all_kept_args(tmp_path: Path) -> None:
@@ -241,3 +241,34 @@ def test_main_all_kept_args(tmp_path: Path) -> None:
     rep = json.loads((tmp_path / "p.jsonl.report.json").read_text())
     assert rep["mode"] == "all_kept"
     assert rep["n"] == sum(v.kept for v in _verdicts(items).values())
+
+
+def test_build_pool_all_hard_is_the_complement() -> None:
+    """--all-hard + --all-kept = the whole pool minus exclusions, disjoint."""
+    items = _pool()
+    verdicts = _verdicts(items)
+    excl = {"indomain.jsonl": {"os-1", "mu-2", "os-0"}}
+    kept, _ = build_pool(items, verdicts, excl, {}, take_all="kept")
+    hard, rep = build_pool(items, verdicts, excl, {}, take_all="hard")
+    k, h = {p.question_id for p in kept}, {p.question_id for p in hard}
+    assert not k & h
+    assert k | h == {it.question_id for it in items} - excl["indomain.jsonl"]
+    assert rep.mode == "all_hard" and rep.hard_fraction == 1.0 and not rep.short
+    assert {p.metadata["think_pool"]["tier"] for p in hard} == {"rejected", "unseen"}
+    assert rep.quotas == dict(Counter(source_group(p) for p in hard))
+
+
+def test_main_all_hard_and_exclusive_modes(tmp_path: Path) -> None:
+    items = _pool()
+    prompts = tmp_path / "prompts_v2.jsonl"
+    prompts.write_text("".join(it.model_dump_json() + "\n" for it in items))
+    verd = tmp_path / "filtered.verdicts.jsonl"
+    _write_jsonl(verd, [v.model_dump() for v in _verdicts(items).values()])
+    out = tmp_path / "rest.jsonl"
+    args = ["--prompts", str(prompts), "--verdicts", str(verd), "--out", str(out)]
+    with pytest.raises(SystemExit):
+        main([*args, "--all-kept", "--all-hard"])
+    assert main([*args, "--all-hard"]) == 0
+    rep = json.loads((tmp_path / "rest.jsonl.report.json").read_text())
+    assert rep["mode"] == "all_hard"
+    assert rep["n"] == len(items) - sum(v.kept for v in _verdicts(items).values())

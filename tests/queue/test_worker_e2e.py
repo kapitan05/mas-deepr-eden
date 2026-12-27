@@ -326,3 +326,82 @@ def test_w4_keeper_down_runs_lane0(board: Board, tmp_path: Path) -> None:
         json.loads((board.root / "run" / "302" / "lane0.json").read_text())["state"]
         == "exited"
     )
+
+
+# backlog work: runs until the regular task is done, then completes itself
+FILLER_CMD = (
+    "trap 'echo y >> {o}/{id}.yielded; exit 75' USR1; "
+    "echo start >> {o}/{id}.starts; "
+    "while [ ! -f {o}/late.done ]; do sleep 0.2; done; touch {o}/{id}.done"
+)
+
+
+def test_filler_yields_to_regular_task(board: Board) -> None:
+    """A W2 filler keeps the lane busy, then gives its GPUs to a regular task
+    that becomes ready (no attempt used), and resumes after it."""
+    o = board.repo / "out"
+    add_task(
+        board,
+        id="fill",
+        shape="W2",
+        filler=True,
+        priority=1,
+        cooldown_min=0,
+        done_marker="out/fill.done",
+        cmd=FILLER_CMD.format(o=o, id="fill"),
+    )
+    add_task(
+        board,
+        id="late",
+        shape="W2",
+        priority=50,
+        requires=["out/go"],
+        done_marker="out/late.done",
+        cmd=f"echo $CUDA_VISIBLE_DEVICES > {o}/late.gpus; touch {o}/late.done",
+    )
+    p = start(board, "301")
+    until(lambda: status(board, "fill") == "running")
+    time.sleep(1.5)  # several polls: nothing regular is ready, the filler stays
+    assert not (o / "fill.yielded").exists()
+    (o / "go").touch()
+    wait(p, board)
+    assert (o / "fill.yielded").read_text().count("y") == 1
+    assert sorted((o / "late.gpus").read_text().strip().split(",")) == ["0", "1"]
+    assert status(board, "late") == "done" and status(board, "fill") == "done"
+    st = board.state("fill")
+    assert st.attempts == 0, st  # yield is not a failure
+    assert [h["outcome"] for h in st.history] == ["interrupted", "done"], st.history
+    assert st.history[0]["reason"] == "yield"
+    ev = "\n".join(board.tail_events(40))
+    assert "stop fill (yield to late): USR1" in ev
+
+
+def test_only_needed_fillers_yield(board: Board) -> None:
+    """Two W1 fillers on a W2 lane, a regular W1 task arrives: one yields."""
+    o = board.repo / "out"
+    for tid in ("f1", "f2"):
+        add_task(
+            board,
+            id=tid,
+            filler=True,
+            priority=1,
+            cooldown_min=0,
+            done_marker=f"out/{tid}.done",
+            cmd=FILLER_CMD.format(o=o, id=tid),
+        )
+    add_task(
+        board,
+        id="late",
+        priority=50,
+        requires=["out/go"],
+        done_marker="out/late.done",
+        cmd=f"sleep 1; touch {o}/late.done",
+    )
+    p = start(board, "302")
+    until(lambda: status(board, "f1") == "running" and status(board, "f2") == "running")
+    (o / "go").touch()
+    wait(p, board)
+    yielded = [t for t in ("f1", "f2") if (o / f"{t}.yielded").exists()]
+    assert len(yielded) == 1, yielded
+    assert all(status(board, x) == "done" for x in ("f1", "f2", "late"))
+    assert all(board.state(x).attempts == 0 for x in ("f1", "f2"))
