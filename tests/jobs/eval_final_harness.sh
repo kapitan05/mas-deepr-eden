@@ -142,12 +142,18 @@ check "1: judge served once, node-local weights" [ "$(grep -c "^openai/gpt-oss-1
 check "1: generate x4 with eval config + concurrency" [ "$(grep -c 'generate --config .*eval_gen.yaml.*concurrency=32' "$STUB_LOG/calls.txt")" -eq 4 ]
 check "1: grade x4 with --wandb + judge url" [ "$(grep -c 'eval_final grade .*judge_base_url=http.*--wandb' "$STUB_LOG/calls.txt")" -eq 4 ]
 check "1: RESULTS.tsv lists the model" grep -q '^base-4b$' "$R/RESULTS.tsv"
+check "1: per-call cap = profile max_completion_len on every generate" bash -c "grep '^generate ' $STUB_LOG/calls.txt | grep -c -- '--set max_tokens=4096' | grep -qx 4"
+check "1: PROTOCOL recorded" grep -qx "temperature=0.7 top_p=0.8 max_tokens=4096 gen_set=" "$R/base-4b/PROTOCOL"
 
 # 2. rerun: nothing left -> no server, no generate, still rc 0
 : > "$STUB_LOG/served.txt"; : > "$STUB_LOG/calls.txt"
 run_task out2.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
 check "2: rc 0, nothing served" [ "$RC" -eq 0 -a ! -s "$STUB_LOG/served.txt" ]
 check "2: no generate / grade" [ "$(calls generate)" -eq 0 -a "$(calls 'eval_final grade')" -eq 0 ]
+
+# 2b. same label, other sampling protocol -> refused before any work
+run_task out2b.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-4b-nothink GEN_MAX_TOKENS=100; RC=$?
+check "2b: changed protocol refused (rc 2)" bash -c "[ $RC -eq 2 ] && grep -q 'was run with' $T/out2b.log"
 
 # 3. same label, other model -> refused
 run_task out3.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-8b-think; RC=$?

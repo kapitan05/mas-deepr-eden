@@ -36,6 +36,7 @@ THINKING=${THINKING:-}
 DISABLE_THINKING_IN_REQUEST=${DISABLE_THINKING_IN_REQUEST:-}
 EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-}
 EVAL_TOP_P=${EVAL_TOP_P:-}
+EVAL_MAX_TOKENS=${EVAL_MAX_TOKENS:-}   # per-call cap (profile: max_completion_len)
 PY=${PY:-$UV_PROJECT_ENVIRONMENT/bin/python}
 ELOG=${ELOG:-$REPO/logs/eval-${SLURM_JOB_ID:-manual}}
 EVAL_STOP_FILE=$LOCAL/eval.stop
@@ -142,6 +143,7 @@ eval_step() {  # eval_step DIR GPU -> 0 scored, 1 incomplete/failed, 2 suspect
   gen_extra=(--set thinking="$think_bool" --set disable_thinking_in_request="$disable_bool")
   [ -n "${EVAL_TEMPERATURE:-}" ] && gen_extra+=(--set temperature="$EVAL_TEMPERATURE")
   [ -n "${EVAL_TOP_P:-}" ] && gen_extra+=(--set top_p="$EVAL_TOP_P")
+  [ -n "${EVAL_MAX_TOKENS:-}" ] && gen_extra+=(--set max_tokens="$EVAL_MAX_TOKENS")
 
   name=$(basename "$d"); model=$(step_model "$d")
   elog "$name: serving $model (thinking=$think_bool tp=${EVAL_TP:-1})"
@@ -271,6 +273,7 @@ eval_all() {  # eval_all SFT_OUT [GPU...] (default: the job's GPUs)
     EVAL_TOOL_PARSER=${EVAL_TOOL_PARSER:-$PROFILE_TOOL_PARSER}
     EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-$PROFILE_TEMPERATURE}
     EVAL_TOP_P=${EVAL_TOP_P:-$PROFILE_TOP_P}
+    EVAL_MAX_TOKENS=${EVAL_MAX_TOKENS:-$PROFILE_MAX_COMPLETION_LEN}
   fi
   local gpus=("$@") pids=() rc=0 g missing=()
   [ ${#gpus[@]} -gt 0 ] || IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0}"

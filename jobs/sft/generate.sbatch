@@ -63,6 +63,9 @@ if [ -n "${MODEL_PROFILE:-${TASK_PROFILE:-}}" ] && [ -f "$SRC/jobs/sft/_profile.
   DISABLE_THINKING_IN_REQUEST=${DISABLE_THINKING_IN_REQUEST:-$PROFILE_DISABLE_THINKING_IN_REQUEST}
   TEMPERATURE=${TEMPERATURE:-$PROFILE_TEMPERATURE}
   TOP_P=${TOP_P:-$PROFILE_TOP_P}
+  # per-call completion cap: a looping thinking turn stops here, not at the
+  # 32k context (8B smoke 2026-12-27: 7 min per runaway call)
+  MAX_TOKENS=${MAX_TOKENS:-$PROFILE_MAX_COMPLETION_LEN}
   GPU_MEM_UTIL=${GPU_MEM_UTIL:-$PROFILE_GPU_MEM_UTIL}
   echo "profile: $PROFILE_NAME model=$TEACHER thinking=$THINKING template=$LF_TEMPLATE cutoff=$CUTOFF_LEN"
 fi
@@ -238,6 +241,7 @@ cd "$SRC"
 GEN_EXTRA=(--set thinking="$THINKING_BOOL" --set disable_thinking_in_request="$DISABLE_THINKING_BOOL")
 [ -n "${TEMPERATURE:-}" ] && GEN_EXTRA+=(--set temperature="$TEMPERATURE")
 [ -n "${TOP_P:-}" ] && GEN_EXTRA+=(--set top_p="$TOP_P")
+[ -n "${MAX_TOKENS:-}" ] && GEN_EXTRA+=(--set max_tokens="$MAX_TOKENS")
 uv run python -m mas_deepr_eden.sft.generate --config "$CFG" \
   --set prompts="$PROMPTS" --set out_dir="$OUT" \
   --set teacher_model="$TEACHER" --set teacher_base_urls="$TEACHER_URLS" \

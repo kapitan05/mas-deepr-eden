@@ -12,6 +12,9 @@
 #   CONC         generation concurrency (default 32); JUDGE_CONC (default 64)
 #   LIMIT        first N questions of each set (smoke runs; use their own label)
 #   GEN_SET      extra generate --set KEY=VALUE words (protocol stays logged)
+#   GEN_MAX_TOKENS  per-call completion cap (default: the profile's
+#                max_completion_len; base Qwen3-8B thinking can loop to the
+#                32k context, 2026-12-27 smoke: 2/66 calls, 7 min each)
 #
 # 1. policy phase: vLLM serves the model -> preflight (chat + tools) -> MCP
 #    tools -> generation per bench (resumable; gen/GEN_DONE when complete)
@@ -46,6 +49,7 @@ esac
 BENCHES=${BENCHES:-frames research_qa healthbench simpleqa}
 CONC=${CONC:-32}
 JUDGE_CONC=${JUDGE_CONC:-64}
+GEN_MAX_TOKENS=${GEN_MAX_TOKENS:-$PROFILE_MAX_COMPLETION_LEN}
 JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}
 JUDGE_HF_HOME=${JUDGE_HF_HOME:-/tmp/$USER-hf}
 MIRROR_EVERY_S=${MIRROR_EVERY_S:-900}
@@ -78,9 +82,16 @@ if [ -s "$HOME_ROOT/MODEL" ] && [ "$(head -1 "$HOME_ROOT/MODEL")" != "$IDENT" ];
   exit 2
 fi
 echo "$IDENT" > "$HOME_ROOT/MODEL"
+# Same for the sampling protocol: a run never resumes under other settings.
+PROTO="temperature=$PROFILE_TEMPERATURE top_p=${PROFILE_TOP_P:-} max_tokens=${GEN_MAX_TOKENS:-none} gen_set=${GEN_SET:-}"
+if [ -s "$HOME_ROOT/PROTOCOL" ] && [ "$(cat "$HOME_ROOT/PROTOCOL")" != "$PROTO" ]; then
+  echo "eval_final: $HOME_ROOT was run with '$(cat "$HOME_ROOT/PROTOCOL")', not '$PROTO' (new label or delete it)"
+  exit 2
+fi
+echo "$PROTO" > "$HOME_ROOT/PROTOCOL"
 
 echo "eval_final: label=$MODEL_LABEL profile=$PROFILE_NAME model=$MODEL tp=$TP gpus=${GPUS[*]}" \
-  "benches=[$BENCHES] conc=$CONC limit=${LIMIT:-all} code=${CODE_REV:-?}"
+  "benches=[$BENCHES] conc=$CONC limit=${LIMIT:-all} $PROTO code=${CODE_REV:-?}"
 
 # Resume: what earlier attempts finished (gen shards, grade caches, results).
 timeout -s KILL 900 rsync -a "$HOME_ROOT"/ "$OUT"/ 2>/dev/null || true
@@ -156,6 +167,7 @@ if [ ${#need_gen[@]} -gt 0 ]; then
   gen_extra=(--set thinking="$think_bool" --set disable_thinking_in_request="$disable_bool"
              --set temperature="$PROFILE_TEMPERATURE" --set concurrency="$CONC")
   [ -n "$PROFILE_TOP_P" ] && gen_extra+=(--set top_p="$PROFILE_TOP_P")
+  [ -n "${GEN_MAX_TOKENS:-}" ] && gen_extra+=(--set max_tokens="$GEN_MAX_TOKENS")
   for w in ${GEN_SET:-}; do gen_extra+=(--set "$w"); done
   for b in "${need_gen[@]}"; do
     stopping && break
