@@ -66,6 +66,7 @@ from mas_deepr_eden.sft.filter import (
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
 from mas_deepr_eden.sft.grounding import urls_in
 from mas_deepr_eden.sft.schema import ChatMessage, PromptItem, RubricItem, SFTRecord
+from mas_deepr_eden.thinking import normalize_reasoning, split_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,8 @@ class EvalConfig(BaseModel):
     probe_concurrency: int = 16
     probe_max_tokens: int = 2048
     probe_temperature: float = 0.0
+    thinking: bool = False
+    disable_thinking_in_request: bool = False
     # score / grade
     short_threshold: float = 0.9  # = filter short_f1_threshold
     list_threshold: float = 0.8  # = filter list_f1_threshold
@@ -269,6 +272,7 @@ def probe_cases(
 
 class ProbeReply(BaseModel):
     content: str = ""
+    reasoning_content: str = ""
     tool_calls: list[tuple[str, str]] = Field(default_factory=list)  # name, args
     finish_reason: str | None = None
     prompt_tokens: int = 0
@@ -303,14 +307,15 @@ def score_probe(case: ProbeCase, reply: ProbeReply) -> dict[str, float | None]:
             args_ok = False
     target_text = case.target.content or ""
     wants_final = FINAL_ANSWER_MARKER in target_text
-    return {
+    has_reasoning = bool(reply.reasoning_content.strip())
+    result: dict[str, float | None] = {
         "error": 0.0,
         "action_match": float(want_call == got_call),
         "raw_tool_call_text": float("<tool_call>" in reply.content),
         "tool_name_valid": float(names_ok) if got_call else None,
         "args_valid": float(args_ok) if got_call else None,
         "reason_written": (
-            float(bool(reply.content.strip()))
+            float(bool(reply.content.strip()) or has_reasoning)
             if got_call and case.role == "browser"
             else None
         ),
@@ -324,6 +329,9 @@ def score_probe(case: ProbeCase, reply: ProbeReply) -> dict[str, float | None]:
             else None
         ),
     }
+    if case.target.reasoning_content or has_reasoning:
+        result["thinking_present"] = float(has_reasoning)
+    return result
 
 
 def aggregate_probe(
@@ -358,6 +366,7 @@ async def run_probe(
     concurrency: int,
     max_tokens: int,
     temperature: float,
+    disable_thinking_in_request: bool = False,
 ) -> list[ProbeReply]:
     from openai import AsyncOpenAI
 
@@ -365,6 +374,11 @@ async def run_probe(
         base_url=base_url, api_key=os.environ.get("MAS_SLM_API_KEY", "EMPTY")
     )
     semaphore = asyncio.Semaphore(concurrency)
+    extra_body = (
+        {"chat_template_kwargs": {"enable_thinking": False}}
+        if disable_thinking_in_request
+        else None
+    )
 
     async def _one(case: ProbeCase) -> ProbeReply:
         messages = [m.model_dump(exclude_none=True) for m in case.messages]
@@ -384,6 +398,7 @@ async def run_probe(
                             tools=case.tools or None,  # type: ignore[arg-type]
                             max_tokens=max_tokens,
                             temperature=temperature,
+                            extra_body=extra_body,
                         )
             except Exception as exc:
                 logger.warning(
@@ -392,8 +407,18 @@ async def run_probe(
                 return ProbeReply(error=type(exc).__name__)
         choice = response.choices[0]
         usage = response.usage
+        raw_content = choice.message.content or ""
+        raw_rc = getattr(choice.message, "reasoning_content", None) or getattr(
+            choice.message, "reasoning", None
+        )
+        if raw_rc is None and ("<think>" in raw_content or "</think>" in raw_content):
+            rc, content = split_thinking(raw_content)
+        else:
+            rc = normalize_reasoning(raw_rc) if isinstance(raw_rc, str) else None
+            content = raw_content
         return ProbeReply(
-            content=choice.message.content or "",
+            content=content,
+            reasoning_content=rc or "",
             tool_calls=[
                 (call.function.name, call.function.arguments)
                 for call in choice.message.tool_calls or []
@@ -833,6 +858,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 concurrency=cfg.probe_concurrency,
                 max_tokens=cfg.probe_max_tokens,
                 temperature=cfg.probe_temperature,
+                disable_thinking_in_request=cfg.disable_thinking_in_request,
             )
         )
         result = aggregate_probe(cases, replies)

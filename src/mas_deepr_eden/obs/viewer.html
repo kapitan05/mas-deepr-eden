@@ -63,9 +63,9 @@ for(const t of traces){
   if(res.some(failed))t.flags.push('failed tool call');
   if(res.some(empty))t.flags.push('empty search result');
   if(t.calls.some(c=>c.meta.removed_invalid_calls))t.flags.push('invalid call removed');
-  if(t.calls.some(c=>c.messages.some(m=>m.tool_calls?.length&&!(m.content||'').trim())))t.flags.push('tool call without a reason');
+  if(t.calls.some(c=>c.messages.some(m=>m.tool_calls?.length&&!(m.content||'').trim()&&!(m.reasoning_content||'').trim())))t.flags.push('tool call without a reason');
   if(t.calls.some(c=>c.meta.finish_reason==='length'))t.flags.push('answer cut off');
-  t.text=JSON.stringify([t.question,t.gold,t.calls.map(c=>c.messages.map(m=>[m.content,m.tool_calls]))]).toLowerCase();
+  t.text=JSON.stringify([t.question,t.gold,t.calls.map(c=>c.messages.map(m=>[m.reasoning_content,m.content,m.tool_calls]))]).toLowerCase();
   t.state=t.verdict?(t.verdict.kept?'kept':'rejected'):'not judged';
 }
 $('title').textContent=title;document.title='Traces: '+title;
@@ -135,8 +135,10 @@ function show(t){
       else if(m.role==='user')d.append(el('div','who','Input'),el('pre','code',m.content));
       else{
         const last=i===c.messages.length-1;
+        if(m.reasoning_content)d.append(fold(`Think (${m.reasoning_content.length.toLocaleString()} chars)`,el('pre','code',m.reasoning_content),false));
         d.append(el('div','who',m.tool_calls?.length?'Reason':last?'Output':'Assistant'));
-        d.append(m.content?el('pre',last?'final':'',m.content):el('div','bad','(no text)'));
+        if(m.content)d.append(el('pre',last?'final':'',m.content));
+        else if(!m.reasoning_content||!m.tool_calls?.length)d.append(el('div','bad','(no text)'));
         for(const x of m.tool_calls||[]){
           const k=el('div','call');let a=x.function.arguments;try{a=JSON.stringify(JSON.parse(a),null,2)}catch{}
           k.append(el('div','name',x.function.name),el('pre','code',a));

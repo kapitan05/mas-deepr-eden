@@ -37,7 +37,9 @@ from pydantic import BaseModel
 
 from mas_deepr_eden.sft.export_llamafactory import (
     DEFAULT_DATASET_NAME,
+    DEFAULT_TEMPLATE,
     ShareGPTRow,
+    TemplateMode,
     render_segments,
 )
 
@@ -152,11 +154,16 @@ def flatten(data: object, prefix: str = "") -> dict[str, float]:
     return out
 
 
-def masked_html(row: ShareGPTRow, *, max_chars: int = 30_000) -> str:
+def masked_html(
+    row: ShareGPTRow,
+    *,
+    max_chars: int = 30_000,
+    template: TemplateMode = DEFAULT_TEMPLATE,
+) -> str:
     """Rendered training text; trained spans green, masked spans grey."""
     parts: list[str] = []
     used = 0
-    for text, trained in render_segments(row):
+    for text, trained in render_segments(row, template=template):
         if used >= max_chars:
             parts.append("<i>[truncated]</i>")
             break
@@ -245,6 +252,8 @@ def log_metadata(
         artifact.add_reference(f"file://{data_file.resolve()}")
         run.log_artifact(artifact)
     records_file = data_dir / f"{dataset_name}.records.jsonl"
+    raw_template = (train_cfg or {}).get("template")
+    template: TemplateMode = "qwen3" if raw_template == "qwen3" else DEFAULT_TEMPLATE
     if n_samples > 0 and data_file.exists() and records_file.exists():
         table = wandb.Table(
             columns=["record_id", "role", "source", "n_tokens", "rendered"]
@@ -255,7 +264,7 @@ def log_metadata(
                 record.get("role"),
                 record.get("source"),
                 record.get("n_tokens"),
-                wandb.Html(masked_html(row)),
+                wandb.Html(masked_html(row, template=template)),
             )
         run.log({"data/samples_trained_green": table})
     run.finish()

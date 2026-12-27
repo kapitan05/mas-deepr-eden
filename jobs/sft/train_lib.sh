@@ -232,16 +232,21 @@ project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
 
 export_data() {
   project_env || return 1
-  local e names=""; for e in $EXCLUDE; do names="$names $(basename "$e")"; done
-  event "export $GEN_DIR/filtered.jsonl -> $DATA_DIR (excluding questions of:$names)"
+  local e names="" extra=()
+  for e in $EXCLUDE; do names="$names $(basename "$e")"; done
+  extra=(--max-tokens "${CUTOFF_LEN:-16384}" --template "${LF_TEMPLATE:-qwen3_nothink}" --tokenizer "${TOKENIZER:-Qwen/Qwen3-4B-Instruct-2507}")
+  [ -n "${CHAT_TEMPLATE:-}" ] && extra+=(--chat-template "$SRC/$CHAT_TEMPLATE")
+  event "export $GEN_DIR/filtered.jsonl -> $DATA_DIR (template=${LF_TEMPLATE:-qwen3_nothink} max=${CUTOFF_LEN:-16384}, excluding:$names)"
   # shellcheck disable=SC2086
   run_bg "$PYP" -m mas_deepr_eden.sft.export_llamafactory --records "$GEN_DIR/filtered.jsonl" \
-    --out-dir "$DATA_DIR" --max-tokens 16384 --val-fraction 0.05 --exclude-questions $EXCLUDE
+    --out-dir "$DATA_DIR" "${extra[@]}" --val-fraction 0.05 --exclude-questions $EXCLUDE
 }
 
 filter_data() {  # judge on GPU 0, resumable filter (score cache)
   project_env || return 1
-  local url pid rc
+  local url pid rc extra=()
+  extra=(--set max_tokens="${CUTOFF_LEN:-16384}" --set tokenizer="${TOKENIZER:-Qwen/Qwen3-4B-Instruct-2507}" --set thinking="${THINKING_BOOL:-false}")
+  [ -n "${CHAT_TEMPLATE:-}" ] && extra+=(--set chat_template="$SRC/$CHAT_TEMPLATE")
   event "filter: serving judge $JUDGE_MODEL"
   # shellcheck disable=SC2046
   HF_HOME=$JUDGE_HF_HOME serve judge "$JUDGE_MODEL" 0 3600 --max-model-len 65536 \
@@ -249,7 +254,7 @@ filter_data() {  # judge on GPU 0, resumable filter (score cache)
   url=$SERVE_URL; pid=$SERVE_PID
   run_bg "$PYP" -m mas_deepr_eden.sft.filter --config "$SRC/sft/configs/filter.yaml" \
     --set records="[$GEN_DIR]" --set prompts="$PROMPTS" --set out="$GEN_DIR/filtered.jsonl" \
-    --set judge_model="$JUDGE_MODEL" --set judge_base_url="$url" \
+    "${extra[@]}" --set judge_model="$JUDGE_MODEL" --set judge_base_url="$url" \
     --set judge_self_hosted=true --set judge_concurrency=32
   rc=$?; stop_server "$pid"; event "filter rc=$rc"
   return "$rc"
@@ -607,6 +612,28 @@ train_main() {
       || { echo "cannot clone mas-deepr-eden $CODE_REV"; return 1; }
   fi
   export PYTHONPATH=$SRC/src
+  # Optional ModelProfile (MODEL_PROFILE or worker's TASK_PROFILE): fills unset
+  # config/template/tokenizer/thinking vars while keeping 4B defaults untouched.
+  if [ -n "${MODEL_PROFILE:-${TASK_PROFILE:-}}" ] && [ -f "$SRC/jobs/sft/_profile.sh" ]; then
+    . "$SRC/jobs/sft/_profile.sh"
+    load_profile_vars "${MODEL_PROFILE:-${TASK_PROFILE:-}}" || return 1
+    [ -z "${CFG:-}" ] && [ -n "$PROFILE_SFT_CONFIG" ] && CFG=$SRC/$PROFILE_SFT_CONFIG
+    BASE_MODEL=${BASE_MODEL:-$PROFILE_MODEL_ID}
+    TOKENIZER=${TOKENIZER:-$PROFILE_TOKENIZER}
+    CUTOFF_LEN=${CUTOFF_LEN:-$PROFILE_CUTOFF_LEN}
+    LF_TEMPLATE=${LF_TEMPLATE:-$PROFILE_LF_TEMPLATE}
+    THINKING=${THINKING:-$PROFILE_THINKING}
+    THINKING_BOOL=${THINKING_BOOL:-$PROFILE_THINKING_BOOL}
+    REASONING_PARSER=${REASONING_PARSER:-$PROFILE_REASONING_PARSER}
+    DISABLE_THINKING_IN_REQUEST=${DISABLE_THINKING_IN_REQUEST:-$PROFILE_DISABLE_THINKING_IN_REQUEST}
+    CHAT_TEMPLATE=${CHAT_TEMPLATE:-$PROFILE_CHAT_TEMPLATE}
+    EVAL_MAX_LEN=${EVAL_MAX_LEN:-$PROFILE_MAX_MODEL_LEN}
+    EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-$PROFILE_TEMPERATURE}
+    EVAL_TOP_P=${EVAL_TOP_P:-$PROFILE_TOP_P}
+    export BASE_MODEL TOKENIZER CUTOFF_LEN LF_TEMPLATE THINKING THINKING_BOOL \
+      REASONING_PARSER DISABLE_THINKING_IN_REQUEST CHAT_TEMPLATE \
+      EVAL_MAX_LEN EVAL_TEMPERATURE EVAL_TOP_P
+  fi
   CFG=${CFG:-$SRC/sft/configs/qwen3-4b-sft.yaml}
   event "job start: run=$RUN code=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo home) gpus=${CUDA_VISIBLE_DEVICES:-?} left=$(job_left_s)s"
   df -h /tmp | tail -1

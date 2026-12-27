@@ -1,0 +1,21 @@
+# Primary thesis target: Qwen3-8B in full thinking mode (<think>...</think>),
+# DR-Tulu recipe adapted for mas-deepr multi-agent trajectories.
+name: qwen3-8b-think
+model_id: Qwen/Qwen3-8B
+family: qwen3
+thinking: true
+lf_template: qwen3
+tool_call_parser: hermes
+reasoning_parser: qwen3
+disable_thinking_in_request: false
+tp: 1
+max_model_len: 32768
+cutoff_len: 20480
+max_completion_len: 6144
+temperature: 0.6
+top_p: 0.95
+final_turn_keeps_tools: true
+supports_code_exec: false
+memory: folding
+sft_config: sft/configs/qwen3-8b-think-sft.yaml
+gpu_memory_utilization: 0.85

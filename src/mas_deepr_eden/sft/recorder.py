@@ -56,6 +56,7 @@ from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from pydantic import BaseModel, Field, ValidationError
 
 from mas_deepr_eden.sft.schema import ChatMessage, Exchange, ToolCall, ToolSpec
+from mas_deepr_eden.thinking import normalize_reasoning, split_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,8 @@ class WireMessage(BaseModel):
 
     role: str
     content: str | list[dict[str, object]] | None = None
+    reasoning_content: str | None = None
+    reasoning: str | None = None
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
 
@@ -113,12 +116,17 @@ class _WireResponse(BaseModel):
     usage: _WireUsage | None = None
 
 
-def normalize_message(message: WireMessage) -> ChatMessage:
+def normalize_message(
+    message: WireMessage, *, keep_reasoning: bool = False
+) -> ChatMessage:
     """Wire message -> ``ChatMessage``.
 
     Flattens text content parts to one string, maps ``developer`` to
-    ``system``, drops empty ``tool_calls`` lists and every extra field
-    (``reasoning_content`` / ``reasoning`` included -- we train non-thinking).
+    ``system``, and drops empty ``tool_calls`` lists. With
+    ``keep_reasoning=False`` (default), drops ``reasoning_content`` /
+    ``reasoning``. With ``keep_reasoning=True``, preserves ``reasoning_content``
+    (or ``reasoning``, or leading ``<think>...</think>`` in ``content``) while
+    keeping ``content`` clean of ``<think>`` markup.
     """
     role = "system" if message.role == "developer" else message.role
     content: str | None
@@ -132,14 +140,27 @@ def normalize_message(message: WireMessage) -> ChatMessage:
         content = "".join(parts)
     else:
         content = message.content
+    reasoning_content: str | None = None
+    if keep_reasoning and role == "assistant":
+        raw_rc = (
+            message.reasoning_content
+            if message.reasoning_content is not None
+            else message.reasoning
+        )
+        if raw_rc is None and isinstance(content, str):
+            raw_rc, content = split_thinking(content)
+        reasoning_content = normalize_reasoning(raw_rc)
     if content and message.tool_calls:
         # The server keeps the newline before <tool_call>; the chat template
         # adds its own.
         content = content.rstrip()
+    if message.tool_calls and content == "":
+        content = None
     return ChatMessage.model_validate(
         {
             "role": role,
             "content": content,
+            "reasoning_content": reasoning_content,
             "tool_calls": message.tool_calls or None,
             "tool_call_id": message.tool_call_id,
         }
@@ -259,10 +280,12 @@ _MAX_REASON_CHARS = 800
 
 
 class TurnShape(NamedTuple):
-    """What a chat/completions reply holds: a tool call, and text before it."""
+    """What a chat/completions reply holds: a tool call, visible text before it,
+    and whether reasoning_content / ``<think>`` reasoning was present."""
 
     has_call: bool
     text: str
+    has_reasoning: bool = False
 
 
 def turn_shape(raw: bytes) -> TurnShape | None:
@@ -274,8 +297,15 @@ def turn_shape(raw: bytes) -> TurnShape | None:
         calls = message.get("tool_calls")
     except (ValueError, LookupError, TypeError, AttributeError):
         return None
-    text, marker, _ = content.partition(_RAW_CALL)
-    return TurnShape(has_call=bool(calls or marker), text=text.strip())
+    raw_rc = message.get("reasoning_content")
+    if raw_rc is None:
+        raw_rc = message.get("reasoning")
+    rc_from_content, visible = split_thinking(content)
+    rc = normalize_reasoning(raw_rc) if isinstance(raw_rc, str) else rc_from_content
+    text, marker, _ = visible.partition(_RAW_CALL)
+    return TurnShape(
+        has_call=bool(calls or marker), text=text.strip(), has_reasoning=bool(rc)
+    )
 
 
 @functools.cache
@@ -369,6 +399,156 @@ def attach_signatures(raw: bytes, cache: ThoughtSignatureCache) -> bytes:
     return json.dumps({**data, "messages": new_messages}, ensure_ascii=False).encode()
 
 
+class ReasoningContentCache:
+    """Bounded tool-call-id -> ``reasoning_content`` map (thread-safe).
+
+    MAF drops ``reasoning_content`` when echoing assistant turns into subsequent
+    tool-loop requests. Re-attaching it on the wire preserves Qwen3's multi-step
+    thinking history and vLLM KV-cache prefix hits across Browser rounds.
+    """
+
+    def __init__(self, max_entries: int = 200_000) -> None:
+        self._data: OrderedDict[str, str] = OrderedDict()
+        self._max = max_entries
+        self._lock = threading.Lock()
+
+    def put(self, call_id: str, reasoning: str) -> None:
+        with self._lock:
+            self._data[call_id] = reasoning
+            self._data.move_to_end(call_id)
+            while len(self._data) > self._max:
+                self._data.popitem(last=False)
+
+    def get(self, call_id: str) -> str | None:
+        with self._lock:
+            return self._data.get(call_id)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def _reasoning_of(message: object) -> str | None:
+    if not isinstance(message, dict):
+        return None
+    raw = message.get("reasoning_content")
+    if raw is None:
+        raw = message.get("reasoning")
+    if isinstance(raw, str):
+        return normalize_reasoning(raw)
+    content = message.get("content")
+    if isinstance(content, str):
+        rc, _ = split_thinking(content)
+        return rc
+    return None
+
+
+def remember_reasoning(raw: bytes, cache: ReasoningContentCache) -> int:
+    """Store ``reasoning_content`` for every tool call in a response."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return 0
+    stored = 0
+    for choice in data.get("choices") or [] if isinstance(data, dict) else []:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        reasoning = _reasoning_of(message)
+        if not reasoning or not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict) and isinstance(call.get("id"), str):
+                cache.put(call["id"], reasoning)
+                stored += 1
+    return stored
+
+
+def attach_reasoning(raw: bytes, cache: ReasoningContentCache) -> bytes:
+    """Re-attach cached ``reasoning_content`` to assistant tool-call turns."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        return raw
+    changed = False
+    new_messages = copy.deepcopy(messages)
+    for msg in new_messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        if isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"]:
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            cached = cache.get(str(call.get("id")))
+            if cached:
+                msg["reasoning_content"] = cached
+                changed = True
+                break
+    if not changed:
+        return raw
+    return json.dumps({**data, "messages": new_messages}, ensure_ascii=False).encode()
+
+
+def split_inline_response_thinking(raw: bytes) -> tuple[bytes, bool]:
+    """If a chat response carries inline ``<think>...</think>`` in ``content``
+    without ``reasoning_content``, split it into ``reasoning_content`` + clean
+    ``content`` so MAF parsers and folding memory never see raw ``<think>``.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw, False
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list):
+        return raw, False
+    changed = False
+    for choice in choices:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(message, dict):
+            continue
+        if isinstance(message.get("reasoning_content"), str) and (
+            message["reasoning_content"].strip()
+        ):
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or (
+            "<think>" not in content and "</think>" not in content
+        ):
+            continue
+        rc, visible = split_thinking(content)
+        if rc is None and visible == content:
+            continue
+        if rc is not None:
+            message["reasoning_content"] = rc
+        message["content"] = visible or (None if message.get("tool_calls") else "")
+        changed = True
+    if not changed:
+        return raw, False
+    return json.dumps(data, ensure_ascii=False).encode(), True
+
+
+def inject_disable_thinking(raw: bytes) -> bytes:
+    """Add ``chat_template_kwargs={"enable_thinking": False}`` to a request."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    existing = data.get("chat_template_kwargs")
+    kwargs = dict(existing) if isinstance(existing, dict) else {}
+    if kwargs.get("enable_thinking") is False:
+        return raw
+    kwargs["enable_thinking"] = False
+    return json.dumps(
+        {**data, "chat_template_kwargs": kwargs}, ensure_ascii=False
+    ).encode()
+
+
 def _with_body(request: httpx.Request, body: bytes) -> httpx.Request:
     headers = request.headers.copy()
     headers["Content-Length"] = str(len(body))
@@ -383,7 +563,8 @@ def _with_body(request: httpx.Request, body: bytes) -> httpx.Request:
 
 class _SanitizingTransport(httpx.AsyncBaseTransport):
     """Sanitizes chat request bodies via public ``httpx.Request`` rebuilding;
-    on Google hosts also round-trips Gemini thought signatures."""
+    on Google hosts round-trips Gemini thought signatures; in thinking mode
+    round-trips ``reasoning_content`` and splits inline ``<think>`` blocks."""
 
     def __init__(
         self,
@@ -392,11 +573,17 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         *,
         force_first_search: bool = False,
         turns: Counter[str] | None = None,
+        reasoning: ReasoningContentCache | None = None,
+        keep_reasoning: bool = False,
+        disable_thinking_in_request: bool = False,
     ) -> None:
         self._inner = inner
         self._signatures = signatures
         self._force_first_search = force_first_search
         self._turns = turns if turns is not None else Counter()
+        self._reasoning = reasoning
+        self._keep_reasoning = keep_reasoning
+        self._disable_thinking_in_request = disable_thinking_in_request
 
     async def _send(
         self, request: httpx.Request, data: Mapping[str, Any]
@@ -418,6 +605,10 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         reason on its own, then the call that continues it; a bare forced call.
         Only the clean request is recorded. A later turn without a call is the
         Browser's answer and passes unchanged.
+
+        In thinking mode (``keep_reasoning=True``), ``reasoning_content`` /
+        ``<think>`` counts as the reason and ``_reason_then_call`` is skipped
+        (``continue_final_message`` without ``<think>`` breaks thinking format).
         """
         response = await self._inner.handle_async_request(request)
         if response.status_code != 200:
@@ -427,7 +618,8 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         if shape is None or (not shape.has_call and not first):
             self._turns["answer"] += 1
             return response
-        if shape.has_call and shape.text:
+        has_reason = bool(shape.text or (self._keep_reasoning and shape.has_reasoning))
+        if shape.has_call and has_reason:
             self._turns["plain"] += 1
             return response
         self._turns["plain_no_call" if not shape.has_call else "plain_no_reason"] += 1
@@ -440,11 +632,18 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
 
         retry = await self._send(request, {**sent, "messages": nudged("reminder")})
         got = turn_shape(retry.content) if retry.status_code == 200 else None
-        if got and got.has_call and 0 < len(got.text) <= _MAX_REASON_CHARS:
+        if (
+            got
+            and got.has_call
+            and (
+                (self._keep_reasoning and got.has_reasoning)
+                or 0 < len(got.text) <= _MAX_REASON_CHARS
+            )
+        ):
             self._turns["reminded"] += 1
             return retry
 
-        if continue_text:
+        if continue_text and not self._keep_reasoning:
             fixed = await self._reason_then_call(request, sent, nudged("reason_only"))
             if fixed is not None:
                 self._turns["reason_then_call"] += 1
@@ -502,8 +701,12 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
         if is_chat:
             raw = await request.aread()
             clean = sanitize_chat_body(raw)
+            if self._keep_reasoning and self._reasoning is not None:
+                clean = attach_reasoning(clean, self._reasoning)
             request.extensions[_EXT_CLEAN_BODY] = clean
             wire = attach_signatures(clean, self._signatures) if google else clean  # type: ignore[arg-type]
+            if self._disable_thinking_in_request and not google:
+                wire = inject_disable_thinking(wire)
             if wire is not raw:
                 request = _with_body(request, wire)
             browser = _browser_request(clean) if self._force_first_search else None
@@ -515,10 +718,18 @@ class _SanitizingTransport(httpx.AsyncBaseTransport):
                 response = await self._inner.handle_async_request(request)
         else:
             response = await self._inner.handle_async_request(request)
-        if not google or response.status_code != 200:
+        if not is_chat or response.status_code != 200:
+            return response
+        need_rewrite = google or self._keep_reasoning
+        if not need_rewrite:
             return response
         body = await response.aread()  # decoded; rebuild without encoding hdrs
-        remember_signatures(body, self._signatures)  # type: ignore[arg-type]
+        if google:
+            remember_signatures(body, self._signatures)  # type: ignore[arg-type]
+        if self._keep_reasoning:
+            body, _ = split_inline_response_thinking(body)
+            if self._reasoning is not None:
+                remember_reasoning(body, self._reasoning)
         kept_headers = [
             (k, v)
             for k, v in response.headers.items()
@@ -603,14 +814,24 @@ class ExchangeRecorder:
     the factory patch is undone.
     """
 
-    def __init__(self, sink: ExchangeSink, *, force_first_search: bool = False) -> None:
+    def __init__(
+        self,
+        sink: ExchangeSink,
+        *,
+        force_first_search: bool = False,
+        keep_reasoning: bool = False,
+        disable_thinking_in_request: bool = False,
+    ) -> None:
         self._sink = sink
         self._force_first_search = force_first_search
+        self._keep_reasoning = keep_reasoning
+        self._disable_thinking_in_request = disable_thinking_in_request
         self._seq = itertools.count()
         self._lock = threading.Lock()
         self.n_recorded = 0
         self.n_skipped = 0  # streaming / non-200 / unparsable
         self.signatures = ThoughtSignatureCache()  # Gemini 3.x only
+        self.reasoning = ReasoningContentCache()  # thinking mode round-trip
         self.browser_turns: Counter[str] = Counter()  # how each got its reason
 
     # -- wiring ---------------------------------------------------------
@@ -632,6 +853,9 @@ class ExchangeRecorder:
                 self.signatures,
                 force_first_search=self._force_first_search,
                 turns=self.browser_turns,
+                reasoning=self.reasoning,
+                keep_reasoning=self._keep_reasoning,
+                disable_thinking_in_request=self._disable_thinking_in_request,
             ),
             event_hooks={
                 "request": [self._on_request],
@@ -731,9 +955,14 @@ class ExchangeRecorder:
         return Exchange(
             question_id=qid if isinstance(qid, str) else None,
             seq=int(seq),
-            request_messages=[normalize_message(m) for m in body.messages],
+            request_messages=[
+                normalize_message(m, keep_reasoning=self._keep_reasoning)
+                for m in body.messages
+            ],
             tools=body.tools,
-            response=normalize_message(choice.message),
+            response=normalize_message(
+                choice.message, keep_reasoning=self._keep_reasoning
+            ),
             finish_reason=choice.finish_reason,
             model=parsed.model or body.model,
             prompt_tokens=usage.prompt_tokens,

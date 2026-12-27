@@ -77,6 +77,8 @@ class _Trace:
     browser_runs_without_calls: int = 0
     call_turns: int = 0
     call_turns_without_reason: int = 0
+    thinking_turns: int = 0
+    reasoning_chars: int = 0
 
 
 def _called(response: Mapping[str, Any]) -> list[str]:
@@ -112,9 +114,13 @@ def traces_from_exchanges(rows: Iterable[Row]) -> dict[str, _Trace]:
         trace.invalid_calls.update(n for n in called if n not in offered)
         if ex.get("finish_reason") == "length":
             trace.length_finishes += 1
+        reasoning = str(response.get("reasoning_content") or "").strip()
+        if reasoning:
+            trace.thinking_turns += 1
+            trace.reasoning_chars += len(reasoning)
         if called:
             trace.call_turns += 1
-            if not str(response.get("content") or "").strip():
+            if not str(response.get("content") or "").strip() and not reasoning:
                 trace.call_turns_without_reason += 1
         if role == "browser":
             if offered:

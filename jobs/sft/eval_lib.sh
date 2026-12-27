@@ -24,6 +24,18 @@ JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}
 JUDGE_HF_HOME=${JUDGE_HF_HOME:-/tmp/$USER-hf}
 LOCK_STALE_S=${LOCK_STALE_S:-900}
 EVAL_GRADE=${EVAL_GRADE:-1}            # 0: policy phase only
+# Left unset until eval_all() so MODEL_PROFILE / TASK_PROFILE can fill defaults;
+# eval_step() applies the legacy 4B fallbacks when still unset.
+EVAL_TP=${EVAL_TP:-}
+EVAL_MAX_LEN=${EVAL_MAX_LEN:-}
+EVAL_GPU_MEM_UTIL=${EVAL_GPU_MEM_UTIL:-}
+EVAL_TOOL_PARSER=${EVAL_TOOL_PARSER:-}
+REASONING_PARSER=${REASONING_PARSER:-}
+CHAT_TEMPLATE=${CHAT_TEMPLATE:-}
+THINKING=${THINKING:-}
+DISABLE_THINKING_IN_REQUEST=${DISABLE_THINKING_IN_REQUEST:-}
+EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-}
+EVAL_TOP_P=${EVAL_TOP_P:-}
 PY=${PY:-$UV_PROJECT_ENVIRONMENT/bin/python}
 ELOG=${ELOG:-$REPO/logs/eval-${SLURM_JOB_ID:-manual}}
 EVAL_STOP_FILE=$LOCAL/eval.stop
@@ -50,7 +62,7 @@ step_needs_grade() { [ -f "$1/metrics.json" ] && [ ! -f "$1/graded.json" ]; }
 # are scored before epoch 1 and the base model if a job runs out of time.
 list_steps() { ls -d "$1"/evals/step-*/ 2>/dev/null | sed 's:/$::' | sort -Vr; }
 
-declare -A LOCK_HB=()
+declare -gA LOCK_HB=()
 lock_step() {  # lock_step DIR -> 0 = ours (heartbeat running), 1 = busy
   local l=$1/.lock age
   if ! mkdir "$l" 2> /dev/null; then
@@ -114,20 +126,39 @@ run_gen() {  # run_gen ... -> generate's rc; its pid in $LOCAL/gen-$EVAL_WORKER.
 
 eval_step() {  # eval_step DIR GPU -> 0 scored, 1 incomplete/failed, 2 suspect
   local d=$1 gpu=$2 name model url pid rc s failed=""
+  local serve_extra=() preflight_extra=() probe_extra=() gen_extra=()
+  local think_bool disable_bool
+  think_bool=$([ "${THINKING:-0}" = 1 ] && echo true || echo false)
+  disable_bool=$([ "${DISABLE_THINKING_IN_REQUEST:-0}" = 1 ] && echo true || echo false)
+  [ -n "${REASONING_PARSER:-}" ] && serve_extra+=(--reasoning-parser "$REASONING_PARSER")
+  if [ -n "${CHAT_TEMPLATE:-}" ]; then
+    local tpl=$CHAT_TEMPLATE; [[ "$tpl" = /* ]] || tpl=${SRC:-$REPO}/$tpl
+    serve_extra+=(--chat-template "$tpl")
+  fi
+  [ "${EVAL_TP:-1}" -gt 1 ] && serve_extra+=(--tensor-parallel-size "$EVAL_TP")
+  [ "${THINKING:-0}" = 1 ] && preflight_extra+=(--thinking)
+  [ "${DISABLE_THINKING_IN_REQUEST:-0}" = 1 ] && preflight_extra+=(--disable-thinking)
+  probe_extra=(--set thinking="$think_bool" --set disable_thinking_in_request="$disable_bool")
+  gen_extra=(--set thinking="$think_bool" --set disable_thinking_in_request="$disable_bool")
+  [ -n "${EVAL_TEMPERATURE:-}" ] && gen_extra+=(--set temperature="$EVAL_TEMPERATURE")
+  [ -n "${EVAL_TOP_P:-}" ] && gen_extra+=(--set top_p="$EVAL_TOP_P")
+
   name=$(basename "$d"); model=$(step_model "$d")
-  elog "$name: serving $model"
+  elog "$name: serving $model (thinking=$think_bool tp=${EVAL_TP:-1})"
   serve "policy-$name" "$model" "$gpu" 1500 --served-model-name policy \
-    --max-model-len 32768 --gpu-memory-utilization 0.85 \
-    --enable-auto-tool-choice --tool-call-parser hermes || return 1
+    --max-model-len "${EVAL_MAX_LEN:-32768}" --gpu-memory-utilization "${EVAL_GPU_MEM_UTIL:-0.85}" \
+    --enable-auto-tool-choice --tool-call-parser "${EVAL_TOOL_PARSER:-hermes}" \
+    "${serve_extra[@]}" || return 1
   url=$SERVE_URL; pid=$SERVE_PID
   if ! "$PY" -m mas_deepr_eden.sft.preflight --out "$d/preflight.jsonl" chat \
-      --url "$url" --model policy --tools; then
+      --url "$url" --model policy --tools "${preflight_extra[@]}"; then
     stop_server "$pid"; return 1
   fi
   if [ -s "$VAL_RECORDS" ] && [ ! -s "$d/probe.json" ]; then
     elog "$name: next-turn probe on $(wc -l < "$VAL_RECORDS") validation records"
     "$PY" -m mas_deepr_eden.sft.eval_ckpt probe --config "$EVAL_CFG" --step-dir "$d" \
-      --records "$VAL_RECORDS" --base-url "$url" > "$ELOG/probe-$name.log" 2>&1 \
+      --records "$VAL_RECORDS" --base-url "$url" "${probe_extra[@]}" \
+      > "$ELOG/probe-$name.log" 2>&1 \
       || elog "$name: probe failed (see probe-$name.log)"
   fi
   for s in $EVAL_SETS; do
@@ -139,7 +170,7 @@ eval_step() {  # eval_step DIR GPU -> 0 scored, 1 incomplete/failed, 2 suspect
       --set prompts="$REPO/runs/data/eval/$s.jsonl" --set out_dir="$d/gen/$s" \
       --set exchanges_path="$d/gen/$s/exchanges.jsonl" \
       --set teacher_base_urls="$url" --set mcp_server_url="$MCP_URL" \
-      --set run_id="eval-$name-$s" >> "$ELOG/gen-$name-$s.log" 2>&1
+      --set run_id="eval-$name-$s" "${gen_extra[@]}" >> "$ELOG/gen-$name-$s.log" 2>&1
     rc=$?
     elog "$name: $s rc=$rc ($(cat "$d/gen/$s/done.jsonl" 2>/dev/null | wc -l) done," \
       "$(cat "$d/gen/$s/failed.jsonl" 2>/dev/null | wc -l) failed)"
@@ -227,6 +258,20 @@ eval_stop() {  # USR1 (15 min before the time limit) / TERM
 
 eval_all() {  # eval_all SFT_OUT [GPU...] (default: the job's GPUs)
   EVAL_SFT_OUT=$1; shift
+  if [ -n "${MODEL_PROFILE:-${TASK_PROFILE:-}}" ] && [ -f "${SRC:-$REPO}/jobs/sft/_profile.sh" ]; then
+    . "${SRC:-$REPO}/jobs/sft/_profile.sh"
+    load_profile_vars "${MODEL_PROFILE:-${TASK_PROFILE:-}}" || return 1
+    THINKING=${THINKING:-$PROFILE_THINKING}
+    REASONING_PARSER=${REASONING_PARSER:-$PROFILE_REASONING_PARSER}
+    DISABLE_THINKING_IN_REQUEST=${DISABLE_THINKING_IN_REQUEST:-$PROFILE_DISABLE_THINKING_IN_REQUEST}
+    CHAT_TEMPLATE=${CHAT_TEMPLATE:-$PROFILE_CHAT_TEMPLATE}
+    EVAL_TP=${EVAL_TP:-$PROFILE_TP}
+    EVAL_MAX_LEN=${EVAL_MAX_LEN:-$PROFILE_MAX_MODEL_LEN}
+    EVAL_GPU_MEM_UTIL=${EVAL_GPU_MEM_UTIL:-$PROFILE_GPU_MEM_UTIL}
+    EVAL_TOOL_PARSER=${EVAL_TOOL_PARSER:-$PROFILE_TOOL_PARSER}
+    EVAL_TEMPERATURE=${EVAL_TEMPERATURE:-$PROFILE_TEMPERATURE}
+    EVAL_TOP_P=${EVAL_TOP_P:-$PROFILE_TOP_P}
+  fi
   local gpus=("$@") pids=() rc=0 g missing=()
   [ ${#gpus[@]} -gt 0 ] || IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0}"
   rm -f "$EVAL_STOP_FILE"

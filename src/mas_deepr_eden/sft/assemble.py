@@ -99,7 +99,21 @@ class Conversation:
         return self.exchanges[-1]
 
     def messages(self) -> list[ChatMessage]:
-        return [*self.last.request_messages, self.last.response]
+        """Full message list, re-hydrating ``reasoning_content`` from earlier
+        exchanges in the chain if the client did not echo it back on the wire."""
+        msgs = [*self.last.request_messages, self.last.response]
+        for exchange in self.exchanges[:-1]:
+            rc = exchange.response.reasoning_content
+            if not rc:
+                continue
+            idx = len(exchange.request_messages)
+            if (
+                idx < len(msgs)
+                and msgs[idx].reasoning_content is None
+                and _message_key(msgs[idx]) == _message_key(exchange.response)
+            ):
+                msgs[idx] = msgs[idx].model_copy(update={"reasoning_content": rc})
+        return msgs
 
 
 # -- chaining -----------------------------------------------------------
@@ -374,6 +388,27 @@ def assemble_question(
             continue
         messages, forced_final = fold_forced_final(conversation.messages())
         messages, removed_calls = drop_invalid_tool_calls(messages, offered)
+        meta: dict[str, object] = {
+            "n_calls": len(conversation.exchanges),
+            "n_tool_calls": sum(len(m.tool_calls or []) for m in messages),
+            "first_seq": conversation.exchanges[0].seq,
+            "finish_reason": last.finish_reason,
+            "prompt_tokens": last.prompt_tokens,
+            "completion_tokens": sum(
+                e.completion_tokens for e in conversation.exchanges
+            ),
+            "latency_s": round(sum(e.latency_s for e in conversation.exchanges), 3),
+            "role_matched_by": matched_by,
+            "orphan": conversation.orphan,
+            "forced_final": forced_final,
+            "removed_invalid_calls": removed_calls,
+        }
+        reasoning_chars = sum(
+            len(m.reasoning_content) for m in messages if m.reasoning_content
+        )
+        if reasoning_chars:
+            meta["has_reasoning"] = True
+            meta["reasoning_chars"] = reasoning_chars
         records.append(
             SFTRecord(
                 record_id=f"{question_id}:{role}:{per_role[role]}",
@@ -384,23 +419,7 @@ def assemble_question(
                 messages=messages,
                 tools=tools,
                 teacher_model=last.model,
-                metadata={
-                    "n_calls": len(conversation.exchanges),
-                    "n_tool_calls": sum(len(m.tool_calls or []) for m in messages),
-                    "first_seq": conversation.exchanges[0].seq,
-                    "finish_reason": last.finish_reason,
-                    "prompt_tokens": last.prompt_tokens,
-                    "completion_tokens": sum(
-                        e.completion_tokens for e in conversation.exchanges
-                    ),
-                    "latency_s": round(
-                        sum(e.latency_s for e in conversation.exchanges), 3
-                    ),
-                    "role_matched_by": matched_by,
-                    "orphan": conversation.orphan,
-                    "forced_final": forced_final,
-                    "removed_invalid_calls": removed_calls,
-                },
+                metadata=meta,
             )
         )
         per_role[role] += 1

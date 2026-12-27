@@ -129,28 +129,44 @@ _TOOL = {
 
 
 async def check_chat(
-    client: httpx.AsyncClient, url: str, model: str, *, tools: bool
+    client: httpx.AsyncClient,
+    url: str,
+    model: str,
+    *,
+    tools: bool,
+    thinking: bool = False,
+    disable_thinking: bool = False,
 ) -> Check:
     body: dict[str, object] = {
         "model": model,
         "messages": [{"role": "user", "content": "Say OK."}],
-        "max_tokens": 32,
+        "max_tokens": 256 if thinking else 32,
         "temperature": 0.0,
     }
     if tools:
         body["tools"] = [_TOOL]
+    if disable_thinking:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=2, max=20))
     async def post() -> str:
         response = await client.post(f"{url}/chat/completions", json=body)
         response.raise_for_status()
-        choice = response.json()["choices"][0]["message"]
+        payload = response.json()
+        choice = payload["choices"][0]["message"]
+        rc = choice.get("reasoning_content") or choice.get("reasoning") or ""
         if not (choice.get("content") or choice.get("tool_calls")):
+            if thinking and rc:
+                raise ValueError("thinking exhausted max_tokens without visible reply")
             raise ValueError("empty reply")
-        usage = response.json().get("usage", {})
-        return f"tokens={usage.get('total_tokens')}"
+        usage = payload.get("usage", {})
+        detail = f"tokens={usage.get('total_tokens')}"
+        if thinking:
+            detail += f" reasoning_chars={len(str(rc))}"
+        return detail
 
-    return await timed(f"chat:{model}{'+tools' if tools else ''}", post)
+    suffix = ("+tools" if tools else "") + ("+think" if thinking else "")
+    return await timed(f"chat:{model}{suffix}", post)
 
 
 # -- files --------------------------------------------------------------------
@@ -195,7 +211,16 @@ async def _run(args: argparse.Namespace) -> list[Check]:
         return await check_mcp(fastmcp_caller(args.url))
     if args.command == "chat":
         async with httpx.AsyncClient(timeout=300) as client:
-            return [await check_chat(client, args.url, args.model, tools=args.tools)]
+            return [
+                await check_chat(
+                    client,
+                    args.url,
+                    args.model,
+                    tools=args.tools,
+                    thinking=args.thinking,
+                    disable_thinking=args.disable_thinking,
+                )
+            ]
     return check_files(args.paths)
 
 
@@ -209,6 +234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     chat.add_argument("--url", required=True)
     chat.add_argument("--model", required=True)
     chat.add_argument("--tools", action="store_true")
+    chat.add_argument("--thinking", action="store_true")
+    chat.add_argument("--disable-thinking", action="store_true")
     files = sub.add_parser("files")
     files.add_argument("paths", type=Path, nargs="+")
     args = parser.parse_args(argv)

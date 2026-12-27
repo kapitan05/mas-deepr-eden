@@ -44,7 +44,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import IO, Literal, Protocol
+from typing import IO, Any, Literal, Protocol
 
 import yaml
 from mas_deepr.evals.graders import (  # type: ignore[import-untyped, unused-ignore]
@@ -191,6 +191,8 @@ class FilterConfig(BaseModel):
     reject_trajectory_on_browser_error: bool = True
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
+    thinking: bool = False  # count reasoning_content with Qwen3 thinking template
+    chat_template: Path | None = None  # optional custom .jinja for token counting
 
     # Balancing
     max_role_fraction: dict[Role, float] = Field(
@@ -442,7 +444,12 @@ def record_reject_reasons(
     if (
         require_call_reasons
         and record.role == "browser"
-        and any(m.tool_calls and not (m.content or "").strip() for m in record.messages)
+        and any(
+            m.tool_calls
+            and not (m.content or "").strip()
+            and not (m.reasoning_content or "").strip()
+            for m in record.messages
+        )
     ):
         reasons.append("call_without_reason")
     if require_grounded_numbers and unsupported_numbers(record):
@@ -1416,18 +1423,36 @@ def read_prompt_map(path: Path) -> dict[str, PromptItem]:
     return items
 
 
-def hf_token_counter(tokenizer_name: str) -> Callable[[SFTRecord], int]:
+def hf_token_counter(
+    tokenizer_name: str,
+    *,
+    thinking: bool = False,
+    chat_template: str | None = None,
+) -> Callable[[SFTRecord], int]:
     """Count tokens with the policy tokenizer's chat template (tools included)."""
     from transformers import AutoTokenizer
 
+    from mas_deepr_eden.sft.export_llamafactory import _hf_messages
+
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    tpl_kwargs: dict[str, Any] = {}
+    if chat_template is not None:
+        tpl_kwargs["chat_template"] = chat_template
+    if thinking:
+        tpl_kwargs["enable_thinking"] = True
 
     def _count(record: SFTRecord) -> int:
+        messages: list[Any]
+        try:
+            messages = list(_hf_messages(record, thinking=thinking))
+        except ValueError:
+            messages = [m.model_dump(exclude_none=True) for m in record.messages]
         ids = tokenizer.apply_chat_template(
-            [m.model_dump(exclude_none=True) for m in record.messages],
+            messages,
             tools=[t.model_dump() for t in record.tools] or None,
             tokenize=True,
             return_dict=False,  # transformers 5 returns a 2-key BatchEncoding
+            **tpl_kwargs,
         )
         return len(ids)
 
@@ -1528,7 +1553,18 @@ async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterSta
     used = {r.question_id for r in records}
     if judge is None and needs_judge((items[q] for q in used if q in items), cfg):
         judge = MasDeeprJudge(cfg)
-    counter = hf_token_counter(cfg.tokenizer) if cfg.tokenizer else None
+    chat_template_str = (
+        cfg.chat_template.read_text(encoding="utf-8")
+        if cfg.chat_template is not None
+        else None
+    )
+    counter = (
+        hf_token_counter(
+            cfg.tokenizer, thinking=cfg.thinking, chat_template=chat_template_str
+        )
+        if cfg.tokenizer
+        else None
+    )
     cache = FileScoreCache(cfg.cache_path()) if cfg.use_cache else None
     logger.info(
         "filtering %d records, %d prompt items, %d cached scores",

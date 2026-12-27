@@ -13,6 +13,7 @@ Run with LLaMA-Factory importable (pinned to the Eden commit), e.g.
 Prints counts only (no text).
 """
 
+import argparse
 import json
 import sys
 from collections import Counter
@@ -65,13 +66,22 @@ def assistant_spans(text: str) -> list[tuple[int, int]]:
 
 
 def main() -> None:
-    with open(sys.argv[1]) as handle:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("rows")
+    parser.add_argument("records")
+    parser.add_argument("cutoff_pos", nargs="?", type=int, default=None)
+    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--template", choices=("qwen3_nothink", "qwen3"), default="qwen3_nothink")
+    parser.add_argument("--cutoff", type=int, default=None)
+    args = parser.parse_args()
+    cutoff = args.cutoff or args.cutoff_pos or 24576
+    thinking = args.template == "qwen3"
+    with open(args.rows) as handle:
         rows = json.load(handle)
-    with open(sys.argv[2]) as handle:
+    with open(args.records) as handle:
         records = [json.loads(line) for line in handle]
-    cutoff = int(sys.argv[3]) if len(sys.argv) > 3 else 24576
-    tokenizer = AutoTokenizer.from_pretrained(MODEL)
-    data_args = DataArguments(template="qwen3_nothink", cutoff_len=cutoff)
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    data_args = DataArguments(template=args.template, cutoff_len=cutoff)
     template = get_template_and_fix_tokenizer(tokenizer, data_args)
     attr = DatasetAttr(load_from="file", dataset_name="x", formatting="sharegpt")
     attr.join(
@@ -91,10 +101,12 @@ def main() -> None:
             ex["_prompt"], ex["_response"], ex["_system"], ex["_tools"], [], [], []
         )
         lf_text = tokenizer.decode(ids)
+        tpl_kwargs: dict[str, Any] = {"enable_thinking": True} if thinking else {}
         served = tokenizer.apply_chat_template(
             openai_messages(record),
             tools=[t for t in record["tools"]] or None,
             tokenize=False,
+            **tpl_kwargs,
         )
         result["rows"] += 1
         if lf_text == served:

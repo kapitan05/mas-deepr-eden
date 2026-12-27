@@ -99,9 +99,15 @@ class GenerateConfig(BaseModel):
     drtulu_limit: int | None = None  # rows of dr-tulu-sft-data to scan
 
     # Teacher endpoint(s). Several URLs = replicas, used round-robin.
+    profile: str | None = None  # optional configs/profiles/<name>.yaml defaults
     teacher_model: str = "openai/gpt-oss-120b"
     teacher_key: str = "teacher"
     teacher_family: str = "gpt-oss"
+    # Thinking mode: preserve & round-trip reasoning_content / <think> blocks.
+    thinking: bool = False
+    # Hybrid non-thinking (e.g. base Qwen3-8B served without thinking): inject
+    # chat_template_kwargs={"enable_thinking": false} into outgoing requests.
+    disable_thinking_in_request: bool = False
     # Hosted teacher (e.g. Gemini's OpenAI-compatible endpoint): false + the
     # NAME of the env var holding its key; teacher_base_urls = that endpoint.
     teacher_self_hosted: bool = True
@@ -138,6 +144,7 @@ class GenerateConfig(BaseModel):
     # Sampling
     samples_per_question: int = Field(default=1, ge=1)
     temperature: float | None = Field(default=0.7, ge=0.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     max_tokens: int | None = Field(default=None, gt=0)
 
     # Scheduling / resilience
@@ -166,18 +173,48 @@ class GenerateConfig(BaseModel):
 
 
 def load_config(path: Path | None, overrides: Sequence[str] = ()) -> GenerateConfig:
-    """Read the YAML config and apply ``key=value`` overrides (YAML values)."""
+    """Read the YAML config and apply ``key=value`` overrides (YAML values).
+
+    When ``profile`` is set (in YAML or ``--set profile=<name>``), profile
+    fields fill any keys not explicitly overridden by ``--set`` (and replace
+    base YAML defaults for model/thinking/sampling settings).
+    """
     data: dict[str, object] = {}
     if path is not None:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(loaded, dict):
             raise ValueError(f"{path}: config must be a YAML mapping")
         data = {str(k): v for k, v in loaded.items()}
+    explicit: dict[str, object] = {}
     for override in overrides:
         key, sep, raw = override.partition("=")
         if not sep or not key.strip():
             raise ValueError(f"override {override!r} is not key=value")
-        data[key.strip().replace("-", "_")] = yaml.safe_load(raw)
+        explicit[key.strip().replace("-", "_")] = yaml.safe_load(raw)
+    data.update(explicit)
+    profile_name = data.get("profile")
+    if isinstance(profile_name, str) and profile_name:
+        from mas_deepr_eden.profiles import load_profile
+
+        prof = load_profile(profile_name)
+        # Preserve an explicit YAML ``teacher_model`` (e.g. eval_gen.yaml's
+        # ``policy`` served-model alias) unless the user didn't specify one.
+        profile_defaults: dict[str, object] = {
+            "teacher_family": prof.family,
+            "thinking": prof.thinking,
+            "disable_thinking_in_request": prof.disable_thinking_in_request,
+            "supports_code_exec": prof.supports_code_exec,
+            "memory": prof.memory,
+            "temperature": prof.temperature,
+            "top_p": prof.top_p,
+        }
+        if "teacher_model" not in data:
+            profile_defaults["teacher_model"] = prof.model_id
+        if "final_turn_keeps_tools" not in data:
+            profile_defaults["final_turn_keeps_tools"] = prof.final_turn_keeps_tools
+        for key, value in profile_defaults.items():
+            if key not in explicit:
+                data[key] = value
     return GenerateConfig.model_validate(data)
 
 
@@ -822,7 +859,12 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
         if cfg.exchanges_path is not None:
             tee = stack.enter_context(JsonlSink(cfg.exchanges_path)).write
         sink = BucketSink(tee)
-        recorder = ExchangeRecorder(sink, force_first_search=cfg.force_first_search)
+        recorder = ExchangeRecorder(
+            sink,
+            force_first_search=cfg.force_first_search,
+            keep_reasoning=cfg.thinking,
+            disable_thinking_in_request=cfg.disable_thinking_in_request,
+        )
         pipelines: list[PipelineFn] = []
         with recorder.install():
             for base_url in cfg.teacher_base_urls:
@@ -858,6 +900,8 @@ def build_teacher_runner(cfg: GenerateConfig) -> Iterator[TeacherRunner]:
                         continue
                     if cfg.temperature is not None:
                         agent.default_options["temperature"] = cfg.temperature
+                    if cfg.top_p is not None:
+                        agent.default_options["top_p"] = cfg.top_p
                     if cfg.max_tokens is not None:
                         agent.default_options["max_tokens"] = cfg.max_tokens
                 pipelines.append(_make(pipeline))
