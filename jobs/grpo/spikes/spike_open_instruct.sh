@@ -13,9 +13,9 @@
 #      --activation_memory_budget 0.25 --inflight_updates True (fallback if
 #      DeepSpeedCPUAdam C++ JIT fails on Eden)
 #
-# Each backend runs 3 steps (saving checkpoint at step 2), then resumes from
-# that checkpoint to step 5 to prove resumability, logs per-node GPU VRAM, and
-# writes runs/grpo/spikes/open-instruct/summary.json + DONE on Gate A pass.
+# Observability: live W&B tracking (when WANDB_API_KEY set), Gate A summary to
+# W&B + runs/grpo/spikes/open-instruct/summary.json, events.log, and private HF
+# backup (grpo/spikes/open-instruct).
 set -uo pipefail
 
 SPIKE_NAME=open-instruct
@@ -40,13 +40,14 @@ NGPUS_PER_NODE=${NGPUS_PER_NODE:-2}
 
 GPU_CSV="$LOCAL/logs/gpu-node${NODE_RANK}.csv"
 start_gpu_monitor "$GPU_CSV"
-say "starting spike (model=$MODEL ref=$OI_REF cuda_group=$OI_CUDA_GROUP backends='$OI_BACKENDS')"
+spike_event "start model=$MODEL ref=$OI_REF cuda_group=$OI_CUDA_GROUP backends='$OI_BACKENDS'"
 
-# -- 1. Clone and install open-instruct into node-local venv on BOTH nodes
-OI_DIR=$LOCAL/open-instruct
+# -- 1. Clone and install open-instruct into identical node-local path on BOTH nodes
+OI_DIR=$SPIKE_ENGINE_DIR/open-instruct
+rm -rf "$OI_DIR"
 git clone --depth 1 --branch "$OI_REF" "$OI_REPO" "$OI_DIR" \
   || { git clone -q "$OI_REPO" "$OI_DIR" && git -C "$OI_DIR" checkout -q "$OI_REF"; } \
-  || { say "git clone open-instruct failed"; touch "$RDV/fail"; exit 1; }
+  || { spike_event "git clone open-instruct failed"; touch "$RDV/fail"; exit 1; }
 OI_SHA=$(git -C "$OI_DIR" rev-parse --short HEAD)
 say "open-instruct commit=$OI_SHA"
 
@@ -57,10 +58,11 @@ if ! (cd "$OI_DIR" && uv sync --group "$SYNC_GROUP"); then
   say "uv sync --group $SYNC_GROUP failed -> trying --group $ALT_GROUP"
   SYNC_GROUP=$ALT_GROUP
   (cd "$OI_DIR" && uv sync --group "$SYNC_GROUP") \
-    || { say "open-instruct install failed for both cuda13 and cuda12"; touch "$RDV/fail"; exit 1; }
+    || { spike_event "open-instruct install failed for cuda13 and cuda12"; touch "$RDV/fail"; exit 1; }
 fi
-# Eden Blackwell quirk: pyopenssl>=25.1 avoids OpenSSL GEN_EMAIL import crash.
-uv pip install -q --python "$UV_PROJECT_ENVIRONMENT/bin/python" "pyopenssl>=25.1" || true
+# pyopenssl>=25.1: Eden sm_120 OpenSSL fix; tenacity: hf_backup.py retry decorator.
+uv pip install -q --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
+  "pyopenssl>=25.1" "tenacity>=9.0" || true
 
 OI_PY=$UV_PROJECT_ENVIRONMENT/bin/python
 OI_RAY=$UV_PROJECT_ENVIRONMENT/bin/ray
@@ -74,7 +76,7 @@ try:
     print('flash_attn:', flash_attn.__version__)
 except Exception as e:
     print('flash_attn unavailable:', e)
-" || { say "core imports failed"; touch "$RDV/fail"; exit 1; }
+" || { spike_event "core imports failed"; touch "$RDV/fail"; exit 1; }
 
 # -- 2. Start 2-node Ray cluster
 if [ "$NODE_RANK" != 0 ]; then
@@ -86,10 +88,10 @@ if [ "$NODE_RANK" != 0 ]; then
 fi
 
 start_ray_head "$OI_RAY" "$NGPUS_PER_NODE" "$CPUS_PER_NODE" \
-  || { say "Ray head failed"; touch "$RDV/fail"; exit 1; }
+  || { spike_event "Ray head failed"; touch "$RDV/fail"; exit 1; }
 EXP_GPUS=$((NNODES * NGPUS_PER_NODE))
 wait_ray_cluster "$OI_PY" "$EXP_GPUS" 900 \
-  || { say "Ray cluster did not reach ${EXP_GPUS} GPUs"; touch "$RDV/fail"; exit 1; }
+  || { spike_event "Ray cluster did not reach ${EXP_GPUS} GPUs"; touch "$RDV/fail"; exit 1; }
 
 # -- 3. Generate synthetic long-context dataset readable by both nodes ($RDV/data)
 DATA_DIR=$RDV/data
@@ -111,6 +113,15 @@ export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 export VLLM_DISABLE_COMPILE_CACHE=1
 export VLLM_USE_V1=1
 
+TRACK_ARGS=()
+if spike_wandb_enabled; then
+  TRACK_ARGS=(
+    --with_tracking
+    --wandb_project "$WANDB_PROJECT"
+    --wandb_group_name "spike-oi-${SLURM_JOB_ID:-manual}"
+  )
+fi
+
 PASSED_BACKEND=""
 LAST_TRAIN_OK=0
 LAST_RESUME_OK=0
@@ -123,7 +134,10 @@ run_oi_backend() {
   local bdir=$SPIKE_TMP_CKPT/$backend
   local ckpt_dir=$bdir/ckpt
   local out_dir=$bdir/out
-  mkdir -p "$ckpt_dir" "$out_dir"
+  # CRITICAL: ckpt_dir MUST NOT exist on phase 1; open-instruct tries to resume
+  # whenever os.path.exists(checkpoint_state_dir) is True and crashes if empty!
+  rm -rf "$ckpt_dir"
+  mkdir -p "$bdir" "$out_dir"
 
   # 4 unique prompts * 4 samples = 16 episodes per step -> 48 = 3 steps, 80 = 5 steps.
   local common_args=(
@@ -161,6 +175,7 @@ run_oi_backend() {
     --output_dir "$out_dir"
     --push_to_hub false
     --try_auto_save_to_beaker false
+    "${TRACK_ARGS[@]}"
   )
 
   local script="" extra_args=()
@@ -186,27 +201,32 @@ run_oi_backend() {
 
   local log1="$OUT_HOME/${backend}-run1.log"
   local log2="$OUT_HOME/${backend}-resume.log"
-  say "[$backend] phase 1: 3-step train + checkpoint at step 2 ($script)"
+  spike_event "[$backend] phase 1: 3-step train + checkpoint at step 2 ($script)"
   local t_start=$SECONDS
   (cd "$OI_DIR" && timeout 2400 "$OI_PY" "$script" \
-    --exp_name "spike-${backend}-1" \
+    --exp_name "spike-oi-${backend}-1-${SLURM_JOB_ID:-m}" \
     --total_episodes 48 \
     "${common_args[@]}" "${extra_args[@]}") > "$log1" 2>&1
   local rc1=$?
-  say "[$backend] phase 1 rc=$rc1 ($((SECONDS - t_start))s)"
+  spike_event "[$backend] phase 1 rc=$rc1 ($((SECONDS - t_start))s)"
   if [ "$rc1" -ne 0 ]; then
     tail -30 "$log1" | cut -c1-300
     return 1
   fi
 
-  say "[$backend] phase 2: resume from $ckpt_dir to step 5"
+  if [ ! -d "$ckpt_dir" ]; then
+    spike_event "[$backend] phase 1 exited 0 but $ckpt_dir was not created"
+    return 2
+  fi
+
+  spike_event "[$backend] phase 2: resume from $ckpt_dir to step 5"
   local t_res=$SECONDS
   (cd "$OI_DIR" && timeout 1800 "$OI_PY" "$script" \
-    --exp_name "spike-${backend}-resume" \
+    --exp_name "spike-oi-${backend}-resume-${SLURM_JOB_ID:-m}" \
     --total_episodes 80 \
     "${common_args[@]}" "${extra_args[@]}") > "$log2" 2>&1
   local rc2=$?
-  say "[$backend] phase 2 (resume) rc=$rc2 ($((SECONDS - t_res))s)"
+  spike_event "[$backend] phase 2 (resume) rc=$rc2 ($((SECONDS - t_res))s)"
   if [ "$rc2" -ne 0 ]; then
     tail -30 "$log2" | cut -c1-300
     return 2
@@ -258,6 +278,9 @@ SUM_ARGS=(
   --node1-gpu-csv "$OUT_HOME/gpu-node1.csv"
   --learner-node both
   --extra-json "$RESULTS_JSON"
+  --wandb-project "$WANDB_PROJECT"
+  --wandb-name "spike-open-instruct-${PASSED_BACKEND:-failed}-${SLURM_JOB_ID:-m}"
+  --wandb-group "spike-oi-${SLURM_JOB_ID:-manual}"
   --out "$OUT_HOME/summary.json"
 )
 [ "$LAST_TRAIN_OK" = 1 ] && SUM_ARGS+=(--train-ok)
@@ -268,8 +291,10 @@ PYTHONPATH="$SRC/src" "$OI_PY" -m mas_deepr_eden.grpo.spike_utils write-summary 
 
 if [ -n "$PASSED_BACKEND" ]; then
   touch "$OUT_HOME/DONE"
-  say "PASS ($PASSED_BACKEND) -> $OUT_HOME/DONE"
+  spike_event "PASS ($PASSED_BACKEND) -> $OUT_HOME/DONE"
+  spike_hf_backup "$OI_PY" "$OUT_HOME" "grpo/spikes/open-instruct"
   exit 0
 fi
-say "FAIL: no open-instruct backend passed both train and resume"
+spike_event "FAIL: no open-instruct backend passed both train and resume"
+spike_hf_backup "$OI_PY" "$OUT_HOME" "grpo/spikes/open-instruct"
 exit 1

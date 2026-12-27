@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
 import random
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -32,6 +34,8 @@ from typing import Any, Literal
 
 from mas_deepr_eden.sft.schema import PromptItem, SFTRecord
 from mas_deepr_eden.thinking import split_thinking
+
+logger = logging.getLogger(__name__)
 
 ProbeMode = Literal["base_8b_think", "teacher_think"]
 
@@ -437,6 +441,57 @@ def summarize_think_probe(
     }
 
 
+def _flatten_metrics(data: dict[str, Any], prefix: str = "") -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, value in data.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            out.update(_flatten_metrics(value, f"{name}/"))
+        elif isinstance(value, int | float):  # bool included
+            out[name] = float(value)
+    return out
+
+
+def push_probe_to_wandb(
+    report: dict[str, Any],
+    *,
+    project: str,
+    name: str,
+    traces_html: Path | None = None,
+) -> bool:
+    """Best-effort W&B upload of probe metrics + optional offline traces HTML."""
+    if not os.environ.get("WANDB_API_KEY") or os.environ.get("OBS_WANDB") == "0":
+        return False
+    try:
+        import wandb
+
+        job = os.environ.get("SLURM_JOB_ID")
+        run = wandb.init(
+            project=project,
+            name=name,
+            group=job,
+            job_type="probe",
+            config={
+                "mode": report.get("mode"),
+                "run_dir": report.get("run_dir"),
+                "slurm_job_id": job,
+                "code_sha": os.environ.get("CODE_SHA"),
+                "verdict": report.get("verdict"),
+            },
+            reinit=True,
+        )
+        run.summary.update(_flatten_metrics(report))
+        if traces_html and traces_html.is_file():
+            run.log(
+                {"traces_html": wandb.Html(traces_html.read_text(encoding="utf-8"))}
+            )
+        run.finish()
+        return True
+    except Exception as exc:
+        logger.warning("probe W&B upload failed (%s); continuing", exc)
+        return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -460,6 +515,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sum.add_argument("--tokenizer", default=None)
     p_sum.add_argument("--elapsed-s", type=float, default=None)
     p_sum.add_argument("--out", type=Path, default=None)
+    p_sum.add_argument("--wandb-project", default=None)
+    p_sum.add_argument("--wandb-name", default=None)
+    p_sum.add_argument("--traces-html", type=Path, default=None)
 
     args = parser.parse_args(argv)
     if args.cmd == "slice":
@@ -488,6 +546,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text + "\n", encoding="utf-8")
     print(text)
+    if args.wandb_project:
+        push_probe_to_wandb(
+            report,
+            project=args.wandb_project,
+            name=args.wandb_name or f"{args.mode}-report",
+            traces_html=args.traces_html,
+        )
     return 0
 
 

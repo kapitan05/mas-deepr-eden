@@ -93,6 +93,9 @@ if [ ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]; then
 fi
 PY=$UV_PROJECT_ENVIRONMENT/bin/python
 export HF_HOME=${TEACHER_HF_HOME:-/tmp/$USER-hf}
+export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden}
+export WANDB_DIR=$LOCAL/wandb
+mkdir -p "$WANDB_DIR"
 
 "$PY" -m mas_deepr_eden.obs.context_report "$HOME_OUT" --prompts "$PROMPTS" \
   --profile qwen3-8b-think --out "$HOME_OUT/context.json" \
@@ -106,8 +109,17 @@ echo "=== PROBE_TEACHER_THINK REPORT ==="
 "$PY" -m mas_deepr_eden.sft.probe_report summarize \
   --run-dir "$HOME_OUT" --mode teacher_think --prompts "$PROMPTS" \
   --context-json "$HOME_OUT/context.json" --tokenizer "${STUDENT_TOKENIZER:-Qwen/Qwen3-8B}" \
-  --elapsed-s "$ELAPSED" --out "$HOME_OUT/probe_report.json" || exit 1
+  --elapsed-s "$ELAPSED" --out "$HOME_OUT/probe_report.json" \
+  --wandb-project "$WANDB_PROJECT" \
+  --wandb-name "probe-teacher-think-report-${SLURM_JOB_ID:-manual}" \
+  --traces-html "$HOME_OUT/traces.html" || exit 1
 
 test -s "$HOME_OUT/probe_report.json" || { echo "missing probe_report.json"; exit 1; }
 touch "$HOME_OUT/DONE"
+if [ -n "${HF_BACKUP_REPO:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
+  timeout -s KILL 900 "$PY" -m mas_deepr_eden.sft.hf_backup \
+    --dir "$HOME_OUT" --repo "$HF_BACKUP_REPO" --path-in-repo "probes/teacher-think" \
+    --allow '*.json' '*.jsonl' '*.html' '*.log' '*.txt' '*DONE' \
+    || echo "probe_teacher_think: HF backup warning (non-fatal)"
+fi
 echo "probe_teacher_think: DONE -> $HOME_OUT"

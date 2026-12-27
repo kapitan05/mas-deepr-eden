@@ -81,7 +81,7 @@ case "$PROMPTS" in /*) ;; *) PROMPTS=$REPO/$PROMPTS ;; esac
 if [ ! -s "$PROMPTS" ]; then
   if [ ! -s "$REPO/runs/data/eval/frames.jsonl" ] || [ ! -s "$REPO/runs/data/eval/research_qa.jsonl" ]; then
     echo "building eval sets (frames + research_qa)..."
-    (cd "$SRC" && "$PY" -m mas_deepr_eden.sft.eval_ckpt build-sets \
+    (cd "$REPO" && PYTHONPATH="$SRC/src" "$PY" -m mas_deepr_eden.sft.eval_ckpt build-sets \
       --config "$SRC/sft/configs/eval_ckpt.yaml") || echo "eval_ckpt build-sets fallback"
   fi
   "$PY" -m mas_deepr_eden.sft.probe_report slice \
@@ -182,9 +182,18 @@ echo "=== PROBE_8B_THINK REPORT ==="
 "$PY" -m mas_deepr_eden.sft.probe_report summarize \
   --run-dir "$OUT" --mode base_8b_think --prompts "$PROMPTS" \
   --context-json "$OUT/context.json" --tokenizer "$TOKENIZER" \
-  --elapsed-s "$ELAPSED" --out "$OUT/probe_report.json" || exit 1
+  --elapsed-s "$ELAPSED" --out "$OUT/probe_report.json" \
+  --wandb-project "$WANDB_PROJECT" \
+  --wandb-name "probe-8b-think-report-${SLURM_JOB_ID:-manual}" \
+  --traces-html "$OUT/traces.html" || exit 1
 
 mirror_out
 test -s "$HOME_OUT/probe_report.json" || { echo "missing probe_report.json"; exit 1; }
 touch "$HOME_OUT/DONE"
+if [ -n "${HF_BACKUP_REPO:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
+  timeout -s KILL 900 "$PY" -m mas_deepr_eden.sft.hf_backup \
+    --dir "$HOME_OUT" --repo "$HF_BACKUP_REPO" --path-in-repo "probes/8b-think" \
+    --allow '*.json' '*.jsonl' '*.html' '*.log' '*.txt' '*DONE' \
+    || echo "probe_8b_think: HF backup warning (non-fatal)"
+fi
 echo "probe_8b_think: DONE -> $HOME_OUT"

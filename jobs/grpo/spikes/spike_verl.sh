@@ -11,7 +11,9 @@
 # Uses veRL's universal uv.lock (`--extra vllm --extra fsdp`, which pins the
 # Eden-compatible torch==2.14.0 + vllm==0.35.0 + prebuilt flash-attn==2.8.3 +
 # cupy-cuda13x==14.0.1 ABI world). Auto-detects flash_attn availability for
-# use_remove_padding and proves 3-step train + step-2 checkpoint resume to 5.
+# use_remove_padding, connects via RAY_ADDRESS env (never non-struct Hydra key),
+# proves 3-step train + step-2 checkpoint resume to 5, logs to W&B, and backs
+# up to private HF dataset.
 set -uo pipefail
 
 VERL_MODE=${VERL_MODE:-auto}   # auto | w4 | w2
@@ -42,13 +44,14 @@ NGPUS_PER_NODE=${NGPUS_PER_NODE:-2}
 
 GPU_CSV="$LOCAL/logs/gpu-node${NODE_RANK}.csv"
 start_gpu_monitor "$GPU_CSV"
-say "starting spike (shape=$RUN_SHAPE model=$MODEL ref=$VERL_REF)"
+spike_event "start shape=$RUN_SHAPE model=$MODEL ref=$VERL_REF"
 
-# -- 1. Clone & install veRL via its committed universal uv.lock
-VERL_DIR=$LOCAL/verl
+# -- 1. Clone & install veRL into identical node-local path on BOTH nodes
+VERL_DIR=$SPIKE_ENGINE_DIR/verl
+rm -rf "$VERL_DIR"
 git clone --depth 1 --branch "$VERL_REF" "$VERL_REPO" "$VERL_DIR" \
   || { git clone -q "$VERL_REPO" "$VERL_DIR" && git -C "$VERL_DIR" checkout -q "$VERL_REF"; } \
-  || { say "git clone verl failed"; touch "$RDV/fail"; exit 1; }
+  || { spike_event "git clone verl failed"; touch "$RDV/fail"; exit 1; }
 VERL_SHA=$(git -C "$VERL_DIR" rev-parse --short HEAD)
 say "verl commit=$VERL_SHA"
 
@@ -56,9 +59,10 @@ export UV_PROJECT_ENVIRONMENT=$VERL_DIR/.venv
 if ! (cd "$VERL_DIR" && uv sync --frozen --extra vllm --extra fsdp); then
   say "uv sync --frozen failed -> retrying without --frozen"
   (cd "$VERL_DIR" && uv sync --extra vllm --extra fsdp) \
-    || { say "verl install failed"; touch "$RDV/fail"; exit 1; }
+    || { spike_event "verl install failed"; touch "$RDV/fail"; exit 1; }
 fi
-uv pip install -q --python "$UV_PROJECT_ENVIRONMENT/bin/python" "pyopenssl>=25.1" || true
+uv pip install -q --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
+  "pyopenssl>=25.1" "tenacity>=9.0" || true
 
 VERL_PY=$UV_PROJECT_ENVIRONMENT/bin/python
 VERL_RAY=$UV_PROJECT_ENVIRONMENT/bin/ray
@@ -70,7 +74,7 @@ import torch, vllm, ray, transformers, verl
 print('versions:', 'torch', torch.__version__, 'cuda', torch.version.cuda,
       'vllm', vllm.__version__, 'ray', ray.__version__,
       'transformers', transformers.__version__)
-" || { say "verl core imports failed"; touch "$RDV/fail"; exit 1; }
+" || { spike_event "verl core imports failed"; touch "$RDV/fail"; exit 1; }
 if "$VERL_PY" -c "import flash_attn" >/dev/null 2>&1; then
   FA2_OK=1
   say "flash_attn available -> use_remove_padding=True"
@@ -89,10 +93,10 @@ if [ "$RUN_SHAPE" = "w4" ] && [ "$NODE_RANK" != 0 ]; then
 fi
 
 start_ray_head "$VERL_RAY" "$NGPUS_PER_NODE" "$CPUS_PER_NODE" \
-  || { say "Ray head failed"; touch "$RDV/fail"; exit 1; }
+  || { spike_event "Ray head failed"; touch "$RDV/fail"; exit 1; }
 EXP_GPUS=$([ "$RUN_SHAPE" = "w4" ] && echo $((NNODES * NGPUS_PER_NODE)) || echo "$NGPUS_PER_NODE")
 wait_ray_cluster "$VERL_PY" "$EXP_GPUS" 900 \
-  || { say "Ray cluster did not reach ${EXP_GPUS} GPUs"; touch "$RDV/fail"; exit 1; }
+  || { spike_event "Ray cluster did not reach ${EXP_GPUS} GPUs"; touch "$RDV/fail"; exit 1; }
 
 # -- 3. Generate synthetic long-context parquet dataset ($RDV/data)
 DATA_DIR=$RDV/data
@@ -118,11 +122,20 @@ LAST_TRAIN_OK=0
 LAST_RESUME_OK=0
 T0=$SECONDS
 
+if spike_wandb_enabled; then
+  VERL_LOGGER='["console","wandb"]'
+else
+  VERL_LOGGER='["console"]'
+fi
+
 run_verl_mode() {
   local mode=$1
   local ckpt_dir=$SPIKE_TMP_CKPT/$mode
+  rm -rf "$ckpt_dir"
   mkdir -p "$ckpt_dir"
 
+  # Note: ray.init() reads RAY_ADDRESS from env automatically; do NOT pass
+  # ray_kwargs.ray_init.address (not in verl's strict Hydra struct!).
   local common_args=(
     algorithm.adv_estimator=grpo
     algorithm.use_kl_in_reward=False
@@ -156,15 +169,14 @@ run_verl_mode() {
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="$PPO_MAX_TOKEN_LEN"
     actor_rollout_ref.rollout.n=4
     trainer.critic_warmup=0
-    'trainer.logger=["console"]'
-    trainer.project_name=mas-deepr-eden-spike
-    trainer.experiment_name="verl-${mode}"
+    "trainer.logger=$VERL_LOGGER"
+    trainer.project_name="$WANDB_PROJECT"
+    trainer.experiment_name="spike-verl-${mode}-${SLURM_JOB_ID:-m}"
     trainer.val_before_train=False
     trainer.test_freq=-1
     trainer.save_freq=2
     trainer.default_local_dir="$ckpt_dir"
     trainer.n_gpus_per_node="$NGPUS_PER_NODE"
-    ray_kwargs.ray_init.address="$RAY_ADDRESS"
     ray_kwargs.ray_init.runtime_env.py_executable=null
   )
 
@@ -197,25 +209,25 @@ run_verl_mode() {
 
   local log1="$OUT_HOME/${mode}-run1.log"
   local log2="$OUT_HOME/${mode}-resume.log"
-  say "[$mode] phase 1: 3-step train + checkpoint at step 2"
+  spike_event "[$mode] phase 1: 3-step train + checkpoint at step 2"
   local t_s=$SECONDS
   (cd "$VERL_DIR" && timeout 2400 "$VERL_PY" -m verl.trainer.main_ppo \
     "${common_args[@]}" "${mode_args[@]}" \
     trainer.total_training_steps=3 trainer.resume_mode=disable) > "$log1" 2>&1
   local rc1=$?
-  say "[$mode] phase 1 rc=$rc1 ($((SECONDS - t_s))s)"
+  spike_event "[$mode] phase 1 rc=$rc1 ($((SECONDS - t_s))s)"
   if [ "$rc1" -ne 0 ]; then
     tail -30 "$log1" | cut -c1-300
     return 1
   fi
 
-  say "[$mode] phase 2: resume from $ckpt_dir to step 5"
+  spike_event "[$mode] phase 2: resume from $ckpt_dir to step 5"
   local t_r=$SECONDS
   (cd "$VERL_DIR" && timeout 1800 "$VERL_PY" -m verl.trainer.main_ppo \
     "${common_args[@]}" "${mode_args[@]}" \
     trainer.total_training_steps=5 trainer.resume_mode=auto) > "$log2" 2>&1
   local rc2=$?
-  say "[$mode] phase 2 (resume) rc=$rc2 ($((SECONDS - t_r))s)"
+  spike_event "[$mode] phase 2 (resume) rc=$rc2 ($((SECONDS - t_r))s)"
   if [ "$rc2" -ne 0 ]; then
     tail -30 "$log2" | cut -c1-300
     return 2
@@ -266,6 +278,9 @@ SUM_ARGS=(
   --node0-gpu-csv "$OUT_HOME/gpu-node0.csv"
   --learner-node "$LEARNER_NODE"
   --extra-json "$RESULTS_JSON"
+  --wandb-project "$WANDB_PROJECT"
+  --wandb-name "spike-${SPIKE_NAME}-${PASSED_MODE:-failed}-${SLURM_JOB_ID:-m}"
+  --wandb-group "spike-${SPIKE_NAME}-${SLURM_JOB_ID:-manual}"
   --out "$OUT_HOME/summary.json"
 )
 [ "$RUN_SHAPE" = "w4" ] && SUM_ARGS+=(--node1-gpu-csv "$OUT_HOME/gpu-node1.csv")
@@ -277,8 +292,10 @@ PYTHONPATH="$SRC/src" "$VERL_PY" -m mas_deepr_eden.grpo.spike_utils write-summar
 
 if [ -n "$PASSED_MODE" ]; then
   touch "$OUT_HOME/DONE"
-  say "PASS ($PASSED_MODE) -> $OUT_HOME/DONE"
+  spike_event "PASS ($PASSED_MODE) -> $OUT_HOME/DONE"
+  spike_hf_backup "$VERL_PY" "$OUT_HOME" "grpo/spikes/${SPIKE_NAME}"
   exit 0
 fi
-say "FAIL: no veRL mode passed cleanly"
+spike_event "FAIL: no veRL mode passed cleanly"
+spike_hf_backup "$VERL_PY" "$OUT_HOME" "grpo/spikes/${SPIKE_NAME}"
 exit 1

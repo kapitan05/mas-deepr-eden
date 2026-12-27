@@ -224,9 +224,9 @@ data_ready() {
 
 project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
   [ -n "${PROJECT_ENV:-}" ] && return 0
-  . "$REPO/jobs/sft/_mas_env.sh" || return 1
+  . "${SRC:-$REPO}/jobs/sft/_mas_env.sh" || return 1
   PYP=$UV_PROJECT_ENVIRONMENT/bin/python; PY=$PYP
-  . "$REPO/jobs/sft/eval_lib.sh"
+  . "${SRC:-$REPO}/jobs/sft/eval_lib.sh"
   PROJECT_ENV=1
 }
 
@@ -547,7 +547,7 @@ eval_stage() {
 backup_artifacts() {  # best effort, at job exit: thesis artifacts -> HF (backup_artifacts.sh)
   [ -n "${PYP:-}" ] || return 0   # no python env yet (job died early): nothing new to push
   PY=$PYP SRC=$SRC BACKUP_TIMEOUT_S=240 timeout -s KILL 300 \
-    bash "$REPO/jobs/sft/backup_artifacts.sh" > "$LOCAL/backup.log" 2>&1
+    bash "${SRC:-$REPO}/jobs/sft/backup_artifacts.sh" > "$LOCAL/backup.log" 2>&1
   tlog "artifacts backup rc=$?: $(grep -c 'backup ok' "$LOCAL/backup.log") ok, $(grep -c 'backup FAILED' "$LOCAL/backup.log") failed"
 }
 
@@ -574,7 +574,7 @@ mid_eval_main() {  # entry point (like train_main, but only mid_eval)
   trap on_stop USR1 TERM
   trap 'cleanup_pids "${PIDS[@]}"; backup_artifacts' EXIT
   PIDS=()
-  SRC=$REPO; [ -d "$LOCAL/code/.git" ] && SRC=$LOCAL/code   # the training run's clone (CODE_REV)
+  SRC=${SRC:-${CODE:-$REPO}}; [ -d "$LOCAL/code/.git" ] && SRC=$LOCAL/code   # the training run's clone (CODE_REV)
   export PYTHONPATH=$SRC/src
   mid_eval
 }
@@ -605,7 +605,7 @@ train_main() {
   trap on_stop USR1 TERM
   trap 'stop_group "$TPID"; stop_watcher; cleanup_pids "${PIDS[@]}"; backup_artifacts; run_unlock' EXIT
   PIDS=()
-  SRC=$REPO
+  SRC=${SRC:-${CODE:-$REPO}}
   if [ -n "${CODE_REV:-}" ]; then
     SRC=$LOCAL/code
     git clone -q https://github.com/kapitan05/mas-deepr-eden.git "$SRC" && git -C "$SRC" checkout -q "$CODE_REV" \

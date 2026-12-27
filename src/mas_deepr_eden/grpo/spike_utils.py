@@ -14,11 +14,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
 import random
+import socket
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 DatasetFormat = Literal["trl", "open_instruct", "verl"]
 
@@ -275,10 +280,64 @@ def build_spike_summary(
         "node0_gpu": node0,
         "node1_gpu": node1,
         "gate_a": gate,
+        "provenance": {
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+            "task_id": os.environ.get("TASK_ID"),
+            "code_sha": os.environ.get("CODE_SHA"),
+            "host": socket.gethostname().split(".")[0],
+        },
     }
     if extra:
         summary["extra"] = extra
     return summary
+
+
+def _flatten_metrics(data: dict[str, Any], prefix: str = "") -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, value in data.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            out.update(_flatten_metrics(value, f"{name}/"))
+        elif isinstance(value, int | float):
+            out[name] = float(value)
+    return out
+
+
+def push_spike_to_wandb(
+    summary: dict[str, Any],
+    *,
+    project: str,
+    name: str,
+    group: str | None = None,
+    job_type: str = "grpo-spike",
+) -> bool:
+    """Best-effort W&B upload of spike Gate A summary & per-GPU peaks."""
+    if not os.environ.get("WANDB_API_KEY") or os.environ.get("OBS_WANDB") == "0":
+        return False
+    try:
+        import wandb
+
+        run = wandb.init(
+            project=project,
+            name=name,
+            group=group or os.environ.get("SLURM_JOB_ID"),
+            job_type=job_type,
+            config={
+                "engine": summary.get("engine"),
+                "model": summary.get("model"),
+                "mode": summary.get("mode"),
+                "sync_status": summary.get("sync_status"),
+                "provenance": summary.get("provenance"),
+                "extra": summary.get("extra"),
+            },
+            reinit=True,
+        )
+        run.summary.update(_flatten_metrics(summary))
+        run.finish()
+        return True
+    except Exception as exc:
+        logger.warning("spike W&B upload failed (%s); continuing", exc)
+        return False
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -316,6 +375,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sum.add_argument("--vram-limit-gib", type=float, default=78.0)
     p_sum.add_argument("--extra-json", type=Path, default=None)
     p_sum.add_argument("--out", type=Path, required=True)
+    p_sum.add_argument("--wandb-project", default=None)
+    p_sum.add_argument("--wandb-name", default=None)
+    p_sum.add_argument("--wandb-group", default=None)
+    p_sum.add_argument("--job-type", default="grpo-spike")
 
     args = parser.parse_args(argv)
     if args.cmd == "gen-dataset":
@@ -356,6 +419,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
     print(json.dumps(summary))
+    if args.wandb_project:
+        push_spike_to_wandb(
+            summary,
+            project=args.wandb_project,
+            name=args.wandb_name or f"spike-{args.engine}-{args.mode}",
+            group=args.wandb_group,
+            job_type=args.job_type,
+        )
     return 0
 
 

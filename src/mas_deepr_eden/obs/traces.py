@@ -201,6 +201,8 @@ def trace_rows(
                 "browser_no_tool_calls": t.browser_runs_without_calls,
                 "call_turns": t.call_turns,
                 "call_turns_without_reason": t.call_turns_without_reason,
+                "thinking_turns": t.thinking_turns,
+                "reasoning_chars": t.reasoning_chars,
                 "kept": bool(verdict.get("kept")) if verdict else None,
                 "reject_reason": (verdict or {}).get("reason") or "",
                 "record_rejects": ",".join(reasons),
@@ -253,6 +255,18 @@ def source_summary(rows: Iterable[Row]) -> dict[str, Row]:
             "calls_without_reason_pct": _pct(
                 sum(r["call_turns_without_reason"] for r in items),
                 sum(r["call_turns"] for r in items),
+            ),
+            "thinking_turn_pct": _pct(
+                sum(r.get("thinking_turns", 0) for r in items),
+                sum(r["requests"] for r in items),
+            ),
+            "reasoning_chars_p50": _quantile(
+                [
+                    int(r.get("reasoning_chars", 0))
+                    for r in items
+                    if r.get("reasoning_chars")
+                ],
+                0.5,
             ),
             "yield_pct": _pct(sum(bool(r["kept"]) for r in graded), len(graded)),
             "graded": len(graded),

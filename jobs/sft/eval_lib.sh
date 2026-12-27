@@ -16,8 +16,8 @@
 # <step>/preflight.jsonl (every check, with timings).
 
 EVAL_SETS=${EVAL_SETS:-indomain frames research_qa}
-EVAL_CFG=${EVAL_CFG:-$REPO/sft/configs/eval_ckpt.yaml}
-EVAL_GEN_CFG=${EVAL_GEN_CFG:-$REPO/sft/configs/eval_gen.yaml}
+EVAL_CFG=${EVAL_CFG:-${SRC:-${CODE:-$REPO}}/sft/configs/eval_ckpt.yaml}
+EVAL_GEN_CFG=${EVAL_GEN_CFG:-${SRC:-${CODE:-$REPO}}/sft/configs/eval_gen.yaml}
 EVAL_DATA_DIR=${EVAL_DATA_DIR:-$REPO/runs/data/sft}
 VAL_RECORDS=${VAL_RECORDS:-$EVAL_DATA_DIR/mas_deepr_sft_val.records.jsonl}
 JUDGE_MODEL=${JUDGE_MODEL:-openai/gpt-oss-120b}

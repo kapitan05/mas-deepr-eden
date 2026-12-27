@@ -16,12 +16,18 @@ from mas_deepr_eden.grpo.spike_utils import (
     evaluate_gate_a,
     generate_spike_dataset,
     parse_gpu_csv,
+    push_spike_to_wandb,
 )
+from mas_deepr_eden.obs.traces import source_summary, trace_rows
 from mas_deepr_eden.profiles import load_profile
 from mas_deepr_eden.queue.board import parse_task
 from mas_deepr_eden.queue.cli import main as qctl_main
 from mas_deepr_eden.queue.schema import TaskSpec
-from mas_deepr_eden.sft.probe_report import build_probe_slice, summarize_think_probe
+from mas_deepr_eden.sft.probe_report import (
+    build_probe_slice,
+    push_probe_to_wandb,
+    summarize_think_probe,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 TASKS_DIR = ROOT / "configs" / "tasks" / "milestone2"
@@ -465,6 +471,7 @@ def test_spike_trl_8b_helpers_trl120_and_trl118(tmp_path: Path) -> None:
         save_steps: int = 500
         save_total_limit: int | None = None
         report_to: str = "none"
+        run_name: str | None = None
         optim: str = "adamw_torch"
         parallelism_config: Any = None
 
@@ -496,10 +503,14 @@ def test_spike_trl_8b_helpers_trl120_and_trl118(tmp_path: Path) -> None:
         max_completion_len=2048,
         token_budget=16384,
         lr=1e-6,
+        report_to="wandb",
+        run_name="spike-trl-bnb8bit",
     )
     assert kw120["token_budget"] == 16384
     assert kw120["epsilon_high"] == 0.28
     assert kw120["optim"] == "adamw_bnb_8bit"
+    assert kw120["report_to"] == "wandb"
+    assert kw120["run_name"] == "spike-trl-bnb8bit"
 
     kw118 = mod.build_async_grpo_kwargs(
         FakeConfig118,
@@ -521,6 +532,7 @@ def test_spike_trl_8b_helpers_trl120_and_trl118(tmp_path: Path) -> None:
     yaml_text = yaml_path.read_text(encoding="utf-8")
     assert "fsdp_version: 2" in yaml_text
     assert "fsdp_offload_params: true" in yaml_text
+    assert "fsdp_state_dict_type: FULL_STATE_DICT" in yaml_text
 
     (tmp_path / "checkpoint-2").mkdir()
     (tmp_path / "checkpoint-10").mkdir()
@@ -547,6 +559,9 @@ def test_spike_trl_8b_helpers_trl120_and_trl118(tmp_path: Path) -> None:
     [
         "jobs/sft/generate.sbatch",
         "jobs/sft/_mas_env.sh",
+        "jobs/sft/train_lib.sh",
+        "jobs/sft/eval_lib.sh",
+        "jobs/sft/backup_artifacts.sh",
         "jobs/sft/probe_8b_think.sh",
         "jobs/sft/probe_teacher_think.sh",
         "jobs/grpo/spikes/_spike_common.sh",
@@ -561,3 +576,97 @@ def test_milestone2_shell_scripts_syntax(rel_path: str) -> None:
         ["bash", "-n", str(ROOT / rel_path)], capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit Regressions: Observability, HF Backup, and Engine Quirks
+# ---------------------------------------------------------------------------
+
+
+def test_traces_exposes_thinking_metrics() -> None:
+    exchanges = [
+        {
+            "question_id": "q1",
+            "prompt_tokens": 200,
+            "completion_tokens": 100,
+            "tools": [{"type": "function", "function": {"name": "wikipedia_search"}}],
+            "request_messages": [
+                {"role": "system", "content": "You are a Web Browser agent."},
+                {"role": "user", "content": "Q"},
+            ],
+            "response": {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "Let me search Wikipedia first.",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "wikipedia_search", "arguments": "{}"},
+                    }
+                ],
+            },
+        }
+    ]
+    rows = trace_rows(exchanges=exchanges)
+    assert len(rows) == 1
+    assert rows[0]["thinking_turns"] == 1
+    assert rows[0]["reasoning_chars"] == len("Let me search Wikipedia first.")
+    agg = source_summary(rows)
+    assert agg["all"]["thinking_turn_pct"] == 100.0
+    assert agg["all"]["reasoning_chars_p50"] == len("Let me search Wikipedia first.")
+
+
+def test_wandb_push_helpers_noop_without_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    summary = build_spike_summary(
+        engine="verl",
+        model="Qwen/Qwen3-8B",
+        mode="separate_async",
+        train_ok=True,
+        resume_ok=True,
+    )
+    assert "provenance" in summary
+    assert push_spike_to_wandb(summary, project="p", name="n") is False
+    assert (
+        push_probe_to_wandb({"mode": "base_8b_think"}, project="p", name="n") is False
+    )
+
+
+def _non_comment_code(path: Path) -> str:
+    return "\n".join(
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
+def test_audit_script_invariants() -> None:
+    oi = _non_comment_code(ROOT / "jobs/grpo/spikes/spike_open_instruct.sh")
+    assert 'rm -rf "$ckpt_dir"' in oi
+    assert 'mkdir -p "$ckpt_dir"' not in oi
+    assert "--wandb_project " in oi
+    assert "--wandb_project_name" not in oi
+    assert "spike_hf_backup" in oi
+
+    verl = _non_comment_code(ROOT / "jobs/grpo/spikes/spike_verl.sh")
+    assert "ray_kwargs.ray_init.address" not in verl
+    assert "spike_hf_backup" in verl
+    assert "tenacity" in verl
+
+    trl = _non_comment_code(ROOT / "jobs/grpo/spikes/spike_trl_8b.sh")
+    assert "serve_subphase" in trl
+    assert "wandb" in trl
+    assert "tenacity" in trl
+    assert "spike_hf_backup" in trl
+
+    p8b = _non_comment_code(ROOT / "jobs/sft/probe_8b_think.sh")
+    assert 'cd "$REPO"' in p8b
+    assert "--wandb-project" in p8b
+    assert "mas_deepr_eden.sft.hf_backup" in p8b
+
+    backup = _non_comment_code(ROOT / "jobs/sft/backup_artifacts.sh")
+    for needle in ("runs/probes/*", "runs/grpo/*", "runs/gen/*", "runs/queue"):
+        assert needle in backup

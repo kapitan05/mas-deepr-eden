@@ -7,17 +7,22 @@ VRAM-control modes (selected via ``SPIKE_MODE``):
   - ``bnb8bit``: FSDP2 + ``optim="adamw_bnb_8bit"`` + ``token_budget``
   - ``lora``: PEFT LoRA (r=64, all-linear) + FSDP2 + ``token_budget``
 
+Phase split (``SPIKE_PHASE``):
+  - ``train``: runs steps ``0 -> STEPS_INITIAL`` (saving ``checkpoint-<k>``)
+  - ``resume``: runs in a fresh process (against a freshly restarted vLLM
+    server so no stale NCCL weight-transfer communicator persists), resuming
+    from ``checkpoint-<k>`` up to ``STEPS_INITIAL + STEPS_RESUME`` and writing
+    final consolidated weights (or CPU-merged LoRA weights) for ``compare.py``.
+  - ``all``: single-process convenience mode when ``STEPS_RESUME=0``.
+
 Dynamic TRL compatibility: inspects ``AsyncGRPOConfig`` fields so the same
 script runs cleanly on ``trl>=1.20.0`` (with ``token_budget``, ``epsilon_high``,
 ``score_centering``, ``peft_config``) AND falls back cleanly on ``trl==1.18.2``.
 
-Also verifies checkpoint save (``save_strategy="steps"``, ``save_steps=2``) and
-resume (``resume_from_checkpoint``) before saving final weights for
-``jobs/diag/compare.py``.
-
 Env:
-  MODEL, VLLM_URL, PROMPTS, OUT, STATE, SPIKE_MODE, N_LEARN, STEPS_INITIAL,
-  STEPS_RESUME, MAX_COMPLETION_LEN, TOKEN_BUDGET, LR, USE_ACCELERATE_FSDP_YAML.
+  MODEL, VLLM_URL, PROMPTS, OUT, STATE, SPIKE_MODE, SPIKE_PHASE, N_LEARN,
+  STEPS_INITIAL, STEPS_RESUME, MAX_COMPLETION_LEN, TOKEN_BUDGET, LR,
+  USE_ACCELERATE_FSDP_YAML, WANDB_API_KEY, WANDB_PROJECT, OBS_WANDB.
 Stdout: numeric step / memory / status lines only (no prompt/answer text).
 """
 
@@ -94,6 +99,8 @@ def build_async_grpo_kwargs(
     num_generations: int = 4,
     save_steps: int = 2,
     parallelism_config: Any = None,
+    report_to: str = "none",
+    run_name: str | None = None,
 ) -> dict[str, Any]:
     """Build AsyncGRPOConfig kwargs filtered to fields supported by installed TRL."""
     supported = {f.name for f in dataclasses.fields(config_cls)}
@@ -119,8 +126,10 @@ def build_async_grpo_kwargs(
         "save_strategy": "steps",
         "save_steps": save_steps,
         "save_total_limit": 2,
-        "report_to": "none",
+        "report_to": report_to,
     }
+    if run_name:
+        raw["run_name"] = run_name
     if mode == "bnb8bit":
         raw["optim"] = "adamw_bnb_8bit"
     if parallelism_config is not None:
@@ -143,7 +152,11 @@ def latest_checkpoint(out_dir: Path) -> Path | None:
 def write_fsdp2_accelerate_yaml(
     path: Path, *, num_processes: int = 2, offload_params: bool = True
 ) -> Path:
-    """Write an accelerate FSDP2 config YAML with optional CPU parameter offload."""
+    """Write an accelerate FSDP2 config YAML with optional CPU parameter offload.
+
+    Uses ``FULL_STATE_DICT`` so ``trainer.save_model`` always emits consolidated
+    HF safetensors directly loadable by ``jobs/diag/compare.py``.
+    """
     content = (
         "compute_environment: LOCAL_MACHINE\n"
         "debug: false\n"
@@ -156,7 +169,7 @@ def write_fsdp2_accelerate_yaml(
         f"  fsdp_cpu_ram_efficient_loading: {'true' if offload_params else 'false'}\n"
         f"  fsdp_offload_params: {'true' if offload_params else 'false'}\n"
         "  fsdp_reshard_after_forward: true\n"
-        "  fsdp_state_dict_type: SHARDED_STATE_DICT\n"
+        "  fsdp_state_dict_type: FULL_STATE_DICT\n"
         "  fsdp_version: 2\n"
         "machine_rank: 0\n"
         "main_training_function: main\n"
@@ -187,6 +200,10 @@ def _build_peft_config(mode: str) -> Any:
     )
 
 
+def _wandb_enabled() -> bool:
+    return bool(os.environ.get("WANDB_API_KEY")) and os.environ.get("OBS_WANDB") != "0"
+
+
 def main() -> None:
     import inspect
 
@@ -196,6 +213,7 @@ def main() -> None:
     from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 
     mode = os.environ.get("SPIKE_MODE", "fsdp2_offload")
+    phase = os.environ.get("SPIKE_PHASE", "train")  # train | resume | all
     model_id = os.environ["MODEL"]
     vllm_url = os.environ["VLLM_URL"]
     prompts_path = Path(os.environ["PROMPTS"])
@@ -208,8 +226,9 @@ def main() -> None:
     steps_resume = int(os.environ.get("STEPS_RESUME", "2"))
     max_completion_len = int(os.environ.get("MAX_COMPLETION_LEN", "2048"))
     token_budget = int(os.environ.get("TOKEN_BUDGET", "16384"))
-    lr = float(os.environ.get("LR", "1e-6"))
+    lr = float(os.environ.get("LR", "1e-5"))
     use_accel_fsdp = os.environ.get("USE_ACCELERATE_FSDP_YAML", "0") == "1"
+    job = os.environ.get("SLURM_JOB_ID", "manual")
 
     class StepMonitor(TrainerCallback):
         def __init__(self) -> None:
@@ -224,8 +243,9 @@ def main() -> None:
             reserved = torch.cuda.max_memory_reserved() / gib
             self.peak_alloc_gib = max(self.peak_alloc_gib, alloc)
             self.peak_reserved_gib = max(self.peak_reserved_gib, reserved)
+            rank_s = os.environ.get("RANK", "0")
             print(
-                f"SPIKE_STEP mode={mode} rank={os.environ.get('RANK', '0')} "
+                f"SPIKE_STEP mode={mode} phase={phase} rank={rank_s} "
                 f"step={state.global_step} wall_s={now - self.last:.1f} "
                 f"alloc_peak_gib={alloc:.2f} reserved_peak_gib={reserved:.2f}",
                 flush=True,
@@ -248,96 +268,105 @@ def main() -> None:
         )
 
     dataset = load_spike_dataset(prompts_path, limit=64)
+    report_to = "wandb" if _wandb_enabled() else "none"
+    target_steps = steps_initial + steps_resume if phase == "resume" else steps_initial
+    monitor = StepMonitor()
+    cfg_kwargs = build_async_grpo_kwargs(
+        AsyncGRPOConfig,
+        output_dir=str(out_dir),
+        max_steps=target_steps,
+        vllm_url=vllm_url,
+        mode=mode,
+        max_completion_len=max_completion_len,
+        token_budget=token_budget,
+        lr=lr,
+        save_steps=max(1, steps_initial - 1),
+        parallelism_config=parallel,
+        report_to=report_to,
+        run_name=f"spike-trl-{mode}-{phase}-{job}",
+    )
+    t_kwargs: dict[str, Any] = {
+        "model": model_id,
+        "reward_funcs": numeric_reward,
+        "args": AsyncGRPOConfig(**cfg_kwargs),
+        "train_dataset": dataset,
+        "callbacks": [monitor],
+    }
+    if peft_cfg is not None:
+        t_kwargs["peft_config"] = peft_cfg
+    trainer = AsyncGRPOTrainer(**t_kwargs)
 
-    def make_trainer(max_steps: int, monitor: StepMonitor) -> Any:
-        cfg_kwargs = build_async_grpo_kwargs(
-            AsyncGRPOConfig,
-            output_dir=str(out_dir),
-            max_steps=max_steps,
-            vllm_url=vllm_url,
-            mode=mode,
-            max_completion_len=max_completion_len,
-            token_budget=token_budget,
-            lr=lr,
-            save_steps=max(1, steps_initial - 1),
-            parallelism_config=parallel,
-        )
-        t_kwargs: dict[str, Any] = {
-            "model": model_id,
-            "reward_funcs": numeric_reward,
-            "args": AsyncGRPOConfig(**cfg_kwargs),
-            "train_dataset": dataset,
-            "callbacks": [monitor],
-        }
-        if peft_cfg is not None:
-            t_kwargs["peft_config"] = peft_cfg
-        return AsyncGRPOTrainer(**t_kwargs)
+    resume_ckpt: Path | None = None
+    if phase == "resume":
+        resume_ckpt = latest_checkpoint(out_dir)
+        if resume_ckpt is None:
+            raise RuntimeError(
+                f"phase=resume requested but no checkpoint-* in {out_dir}"
+            )
+        t0 = time.time()
+        trainer.train(resume_from_checkpoint=str(resume_ckpt))
+        wall_s = time.time() - t0
+    else:
+        t0 = time.time()
+        trainer.train()
+        wall_s = time.time() - t0
 
-    # -- Phase 1: initial training + checkpoint save
-    mon1 = StepMonitor()
-    t0 = time.time()
-    trainer = make_trainer(steps_initial, mon1)
-    trainer.train()
-    train1_s = time.time() - t0
-    train_ok = trainer.state.global_step >= steps_initial
+    ok = trainer.state.global_step >= target_steps
+    ckpt_after = latest_checkpoint(out_dir)
 
-    ckpt = latest_checkpoint(out_dir)
-    resume_ok = False
-    final_steps = trainer.state.global_step
-    peak_alloc = mon1.peak_alloc_gib
-    peak_reserved = mon1.peak_reserved_gib
-
-    # -- Phase 2: resume from latest checkpoint to verify resumability
-    if train_ok and steps_resume > 0 and ckpt is not None:
-        del trainer
-        torch.cuda.empty_cache()
-        mon2 = StepMonitor()
-        trainer = make_trainer(steps_initial + steps_resume, mon2)
-        trainer.train(resume_from_checkpoint=str(ckpt))
-        final_steps = trainer.state.global_step
-        resume_ok = final_steps >= steps_initial + steps_resume
-        peak_alloc = max(peak_alloc, mon2.peak_alloc_gib)
-        peak_reserved = max(peak_reserved, mon2.peak_reserved_gib)
-    elif train_ok and steps_resume == 0:
-        resume_ok = True
-
-    # Save final weights for jobs/diag/compare.py verification.
+    save_final = phase in ("resume", "all") or steps_resume == 0
     final_dir = out_dir / "final"
-    trainer.save_model(str(final_dir))
+    if save_final:
+        trainer.save_model(str(final_dir))
+
     rank = int(os.environ.get("RANK", "0"))
     if rank == 0:
-        trainer.processing_class.save_pretrained(str(final_dir))
-        compare_ref = final_dir
-        if mode == "lora":
-            # Merge LoRA adapter on CPU so compare.py can load AutoModelForCausalLM.
-            from peft import PeftModel
-            from transformers import AutoModelForCausalLM
+        compare_ref: Path | None = None
+        if save_final:
+            trainer.processing_class.save_pretrained(str(final_dir))
+            compare_ref = final_dir
+            if mode == "lora":
+                from peft import PeftModel
+                from transformers import AutoModelForCausalLM
 
-            merged_dir = out_dir / "final_merged"
-            base = AutoModelForCausalLM.from_pretrained(
-                model_id, dtype=torch.bfloat16, device_map="cpu"
-            )
-            merged = PeftModel.from_pretrained(base, str(final_dir)).merge_and_unload()
-            merged.save_pretrained(str(merged_dir))
-            trainer.processing_class.save_pretrained(str(merged_dir))
-            compare_ref = merged_dir
+                merged_dir = out_dir / "final_merged"
+                base = AutoModelForCausalLM.from_pretrained(
+                    model_id, dtype=torch.bfloat16, device_map="cpu"
+                )
+                merged = PeftModel.from_pretrained(
+                    base, str(final_dir)
+                ).merge_and_unload()
+                merged.save_pretrained(str(merged_dir))
+                trainer.processing_class.save_pretrained(str(merged_dir))
+                compare_ref = merged_dir
 
-        result = {
-            "mode": mode,
-            "train_ok": train_ok,
-            "resume_ok": resume_ok,
-            "final_steps": final_steps,
-            "checkpoint_found": str(ckpt) if ckpt else None,
-            "compare_ref": str(compare_ref),
-            "train1_s": round(train1_s, 1),
-            "peak_alloc_gib": round(peak_alloc, 2),
-            "peak_reserved_gib": round(peak_reserved, 2),
-        }
-        (state_dir / f"result-{mode}.json").write_text(
-            json.dumps(result, indent=1) + "\n", encoding="utf-8"
+        result_path = state_dir / f"result-{mode}.json"
+        existing: dict[str, Any] = (
+            json.loads(result_path.read_text(encoding="utf-8"))
+            if result_path.is_file()
+            else {"mode": mode}
         )
-        print(f"SPIKE_RESULT {json.dumps(result)}", flush=True)
-        if not (train_ok and resume_ok):
+        existing[f"{phase}_ok"] = ok
+        existing[f"{phase}_steps"] = trainer.state.global_step
+        existing[f"{phase}_wall_s"] = round(wall_s, 1)
+        existing["peak_alloc_gib"] = round(
+            max(float(existing.get("peak_alloc_gib", 0.0)), monitor.peak_alloc_gib), 2
+        )
+        existing["peak_reserved_gib"] = round(
+            max(
+                float(existing.get("peak_reserved_gib", 0.0)),
+                monitor.peak_reserved_gib,
+            ),
+            2,
+        )
+        existing["checkpoint_found"] = str(ckpt_after) if ckpt_after else None
+        if resume_ckpt is not None:
+            existing["resumed_from"] = str(resume_ckpt)
+        if compare_ref is not None:
+            existing["compare_ref"] = str(compare_ref)
+        result_path.write_text(json.dumps(existing, indent=1) + "\n", encoding="utf-8")
+        print(f"SPIKE_RESULT {json.dumps(existing)}", flush=True)
+        if not ok:
             raise SystemExit(1)
 
 

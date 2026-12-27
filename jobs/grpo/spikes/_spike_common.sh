@@ -1,5 +1,5 @@
-# Shared Eden W4/W2 helpers for GRPO engine spikes (Milestone 2.3–2.5).
-# Sourced after setting SPIKE_NAME (e.g. open-instruct | trl | verl).
+# Shared Eden W4/W2 helpers for GRPO engine spikes (Milestone 2.3-2.5).
+# Sourced after setting SPIKE_NAME (e.g. open-instruct | trl | verl | verl-w2).
 #
 # Compatible with BOTH:
 #   - Eden board worker W4/W2 (TASK_NODE_RANK, TASK_NNODES, MASTER_ADDR, TASK_LOCAL, CODE)
@@ -24,7 +24,7 @@ export MASTER_ADDR=${MASTER_ADDR:-$NODE_IP}
 export MASTER_PORT=${MASTER_PORT:-29500}
 export RAY_PORT=${RAY_PORT:-$((MASTER_PORT + 100))}
 
-# Eden networking + node-local caches (never put heavy files or sockets on Lustre).
+# Eden networking + node-local caches + observability (never write heavy/socket files to Lustre).
 export VLLM_HOST_IP=$NODE_IP
 export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-eno16905np1}
 export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-eno16905np1}
@@ -38,11 +38,15 @@ export HF_HOME=${SPIKE_HF_HOME:-/tmp/$USER-hf}
 export FLASHINFER_WORKSPACE_BASE=$LOCAL
 export TRITON_CACHE_DIR=$LOCAL/triton
 export TORCH_EXTENSIONS_DIR=$LOCAL/torch-ext
+export WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden}
+export WANDB_DIR=$LOCAL/wandb
 # Keep RAY_TMPDIR short (<30 chars) so AF_UNIX plasma socket paths never exceed 108 bytes.
 export RAY_TMPDIR="/tmp/r-${SLURM_JOB_ID:-m}-${NODE_RANK}-$$"
-# Fixed node-local checkpoint path shared in name across nodes (deleted on cleanup).
+# Identical node-local paths across both nodes (avoids 1-second TASK_LOCAL timestamp skew in Ray).
+export SPIKE_ENGINE_DIR="/tmp/${USER}-eng-${SPIKE_NAME}-${JOB_TAG}"
 export SPIKE_TMP_CKPT="/tmp/${USER}-sc-${SPIKE_NAME}-${JOB_TAG}"
-mkdir -p "$HF_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$RAY_TMPDIR" "$SPIKE_TMP_CKPT"
+mkdir -p "$HF_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$WANDB_DIR" \
+  "$RAY_TMPDIR" "$SPIKE_ENGINE_DIR" "$SPIKE_TMP_CKPT"
 
 # Shared rendezvous & persistent results on Lustre home (small JSON/CSV/logs only).
 RDV=${RDV:-$REPO/runs/rdv/spike-${SPIKE_NAME}-${JOB_TAG}}
@@ -50,6 +54,31 @@ OUT_HOME=${OUT_HOME:-$REPO/runs/grpo/spikes/${SPIKE_NAME}}
 mkdir -p "$RDV" "$OUT_HOME" "$LOCAL/logs"
 
 say() { echo "[$(date +%T) ${SPIKE_NAME} r${NODE_RANK}/n${NNODES} $(hostname)] $*"; }
+
+spike_event() {  # append timestamped milestone to persistent OUT_HOME/events.log
+  say "$*"
+  echo "$(date +%F' '%T) job=${SLURM_JOB_ID:-manual} r${NODE_RANK} $(hostname) $*" \
+    >> "$OUT_HOME/events.log" 2>/dev/null || true
+}
+
+spike_wandb_enabled() {
+  [ -n "${WANDB_API_KEY:-}" ] && [ "${OBS_WANDB:-1}" != 0 ]
+}
+
+spike_hf_backup() {  # spike_hf_backup PYTHON_BIN LOCAL_DIR PATH_IN_REPO (best effort)
+  local py_bin=$1 dir=$2 repo_path=$3
+  if [ -z "${HF_BACKUP_REPO:-}" ] || [ -z "${HF_TOKEN:-}" ]; then
+    say "HF backup skipped (no HF_TOKEN/HF_BACKUP_REPO)"
+    return 0
+  fi
+  [ -d "$dir" ] || return 0
+  PYTHONPATH="$SRC/src${PYTHONPATH:+:$PYTHONPATH}" timeout -s KILL 600 \
+    "$py_bin" -m mas_deepr_eden.sft.hf_backup \
+      --dir "$dir" --repo "$HF_BACKUP_REPO" --path-in-repo "$repo_path" \
+      --allow '*.json' '*.jsonl' '*.csv' '*.tsv' '*.log' '*.txt' '*.html' '*.yaml' '*DONE' \
+    && say "HF backup ok -> ${HF_BACKUP_REPO}:${repo_path}" \
+    || say "HF backup warning (non-fatal)"
+}
 
 rdv_put() {  # rdv_put FILE VALUE (atomic write)
   local dst=$1 val=$2
@@ -93,7 +122,7 @@ spike_cleanup() {
   if [ -n "${RAY_BIN_ACTIVE:-}" ] && [ -x "$RAY_BIN_ACTIVE" ]; then
     "$RAY_BIN_ACTIVE" stop --force >/dev/null 2>&1 || true
   fi
-  rm -rf "$RAY_TMPDIR" "$SPIKE_TMP_CKPT" 2>/dev/null || true
+  rm -rf "$RAY_TMPDIR" "$SPIKE_TMP_CKPT" "$SPIKE_ENGINE_DIR" 2>/dev/null || true
 }
 
 start_ray_head() {  # start_ray_head RAY_BIN NUM_GPUS NUM_CPUS

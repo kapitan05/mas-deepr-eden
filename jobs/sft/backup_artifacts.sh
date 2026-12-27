@@ -35,14 +35,26 @@ push() {  # push DIR PATH_IN_REPO [GLOB...]
     echo "$(date +%T) backup FAILED $2"; RC=1
   fi
 }
-SMALL=('*.json' '*.jsonl' '*.tsv' '*.log' '*.txt' '*.env' '*.yaml'
-       '*READY' '*KEEP' '*ON_HF' '*MODEL_ID' '*SUBMITTED' '*TRAIN_*' '*RESUME_FAILED')
-push "$REPO/runs/gen/v2" gen/v2
+SMALL=('*.json' '*.jsonl' '*.tsv' '*.csv' '*.log' '*.txt' '*.env' '*.yaml' '*.html'
+       '*READY' '*KEEP' '*ON_HF' '*MODEL_ID' '*SUBMITTED' '*TRAIN_*' '*RESUME_FAILED' '*DONE')
+for d in "$REPO"/runs/gen/*/; do
+  [ -d "$d" ] && push "${d%/}" "gen/$(basename "$d")"
+done
 push "$REPO/runs/data/sft" data/sft
 push "$REPO/runs/data/sft-raw" data/sft-raw '*.json'
 push "$REPO/runs/data/eval" data/eval
 for d in "$REPO"/runs/sft/*/; do
   [ -d "$d" ] && push "${d%/}" "sft/$(basename "$d")" "${SMALL[@]}"
 done
+for d in "$REPO"/runs/probes/*/; do
+  [ -d "$d" ] && push "${d%/}" "probes/$(basename "$d")" "${SMALL[@]}"
+done
+for d in "$REPO"/runs/grpo/*/; do
+  [ -d "$d" ] && push "${d%/}" "grpo/$(basename "$d")" "${SMALL[@]}"
+done
+if [ -d "$REPO/runs/queue" ]; then
+  push "$REPO/runs/queue" queue 'events.log' 'BOARD.txt' 'config.env' \
+    'tasks/*.json' 'state/*.json' 'failed/*.txt' 'logs/*/*.log'
+fi
 push "$REPO/logs" logs '*.out' '*.log' '*.jsonl' '*.txt' '*.json'
 exit "$RC"
