@@ -43,6 +43,7 @@ done
 push "$REPO/runs/data/sft" data/sft
 push "$REPO/runs/data/sft-raw" data/sft-raw '*.json'
 push "$REPO/runs/data/eval" data/eval
+push "$REPO/runs/data/rl" data/rl '*.jsonl' '*.json' '*DONE'
 for d in "$REPO"/runs/sft/*/; do
   [ -d "$d" ] && push "${d%/}" "sft/$(basename "$d")" "${SMALL[@]}"
 done

@@ -23,10 +23,12 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
 
+from mas_deepr_eden.sft.grounding import canonical_url, urls_in
 from mas_deepr_eden.thinking import split_thinking
 
 
@@ -65,9 +67,25 @@ current_turns: ContextVar[list[Turn] | None] = ContextVar("current_turns", defau
 current_reasoning: ContextVar[dict[str, str] | None] = ContextVar(
     "current_reasoning", default=None
 )
+current_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "current_records", default=None
+)
+current_shown_urls: ContextVar[set[str] | None] = ContextVar(
+    "current_shown_urls", default=None
+)
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_RAW_LEAK_RE = re.compile(r"<tool_call>|<\|call\|>|to=functions\.", re.IGNORECASE)
 _END_TOKENS = ("<|im_end|>", "<|endoftext|>")
+
+
+@dataclass
+class CollectedTrace:
+    """All turns, per-request metadata, and shown URLs from one rollout."""
+
+    turns: list[Turn] = field(default_factory=list)
+    records: list[dict[str, Any]] = field(default_factory=list)
+    shown_urls: set[str] = field(default_factory=set)
 
 
 @contextmanager
@@ -83,6 +101,24 @@ def collect_turns() -> Iterator[list[Turn]]:
     finally:
         current_turns.reset(turns_token)
         current_reasoning.reset(reasoning_token)
+
+
+@contextmanager
+def collect_rollout_trace() -> Iterator[CollectedTrace]:
+    """Collect turns + per-turn role/leak records + shown URLs for one rollout."""
+    trace = CollectedTrace()
+    reasoning: dict[str, str] = {}
+    t_turns = current_turns.set(trace.turns)
+    t_reason = current_reasoning.set(reasoning)
+    t_recs = current_records.set(trace.records)
+    t_urls = current_shown_urls.set(trace.shown_urls)
+    try:
+        yield trace
+    finally:
+        current_turns.reset(t_turns)
+        current_reasoning.reset(t_reason)
+        current_records.reset(t_recs)
+        current_shown_urls.reset(t_urls)
 
 
 def _text(content: object) -> str:
@@ -282,11 +318,19 @@ def request_record(
     msg = choice["message"]
     called = [c["function"]["name"] for c in msg.get("tool_calls") or []]
     rc = msg.get("reasoning_content") or ""
+    visible = str(msg.get("content") or "")
+    raw_leak = bool(_RAW_LEAK_RE.search(visible))
+    tool_choice = body.get("tool_choice")
+    no_tools_allowed = (not offered) or tool_choice == "none"
     from mas_deepr_eden.sft.assemble import identify_role
 
     identified = identify_role(system, sorted(offered))
+    role = identified[0] if identified else "unknown"
+    final_turn_leak = bool(
+        role == "browser" and no_tools_allowed and (called or raw_leak)
+    )
     return {
-        "role": identified[0] if identified else "unknown",
+        "role": role,
         "n_messages": len(messages),
         "tools_offered": len(offered),
         "prompt_tokens": len(turn.prompt_ids),
@@ -296,7 +340,31 @@ def request_record(
         "invalid_tool_calls": [n for n in called if n not in offered],
         "has_reasoning": bool(rc),
         "reasoning_chars": len(rc),
+        "raw_tool_call_leak": raw_leak,
+        "final_turn_leak": final_turn_leak,
     }
+
+
+def _collect_shown_urls(body: dict[str, Any], target: set[str]) -> None:
+    """Record URLs present in user/tool messages or fetch_page call arguments."""
+    for message in body.get("messages") or []:
+        role = message.get("role")
+        if role in ("user", "tool"):
+            target.update(urls_in(_text(message.get("content"))))
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            if fn.get("name") != "fetch_page":
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict) and parsed.get("url"):
+                    u = canonical_url(str(parsed["url"]))
+                    if u:
+                        target.add(u)
 
 
 class TokenBridgeTransport(httpx.AsyncBaseTransport):
@@ -362,6 +430,9 @@ class TokenBridgeTransport(httpx.AsyncBaseTransport):
         turns = current_turns.get()
         if turns is not None:
             turns.append(turn)
+        shown = current_shown_urls.get()
+        if shown is not None:
+            _collect_shown_urls(body, shown)
         payload = build_response(
             self.tokenizer,
             str(body.get("model", "")),
@@ -369,6 +440,11 @@ class TokenBridgeTransport(httpx.AsyncBaseTransport):
             enable_thinking=self.enable_thinking,
         )
         self._remember_reasoning(payload)
-        if self.request_log is not None:
-            self.request_log(request_record(body, turn, payload))
+        recs = current_records.get()
+        if self.request_log is not None or recs is not None:
+            rec = request_record(body, turn, payload)
+            if recs is not None:
+                recs.append(rec)
+            if self.request_log is not None:
+                self.request_log(rec)
         return httpx.Response(200, json=payload)

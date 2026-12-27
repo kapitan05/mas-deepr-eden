@@ -115,20 +115,20 @@ Every stage loads one profile YAML from `configs/profiles/<profile>.yaml` (match
 ### Milestone 3 — Engine-Agnostic Multi-Agent GRPO Core
 *Built in `src/mas_deepr_eden/grpo/` cleanly decoupled from the trainer engine.*
 
-- [ ] **3.1 Disjoint RL Prompt Pool (`src/mas_deepr_eden/grpo/prompts.py`):**
+- [x] **3.1 Disjoint RL Prompt Pool (`src/mas_deepr_eden/grpo/prompts.py`):**
   - Short (~50%): Held-out train split of **MuSiQue (3–4 hop)**, **2WikiMultiHopQA**, **HotpotQA**, **BioASQ** — strictly excluded from SFT pool and decontaminated against FRAMES, ResearchQA, HealthBench, SimpleQA.
   - Long (~50%): **`rl-research/dr-tulu-rl-data`** (**ScholarQA + OpenScholar**, ~1,944 prompts; explicitly exclude SearchArena & FRAMES duplicate #2098 per [`ledger.md`](../thesis/ledger.md) `D4`).
   - Include a 100-question reachability diagnostic script for OpenScholar/ScholarQA under our `wiki_paper` free tools.
-- [ ] **3.2 Phased Reward Engine (`src/mas_deepr_eden/grpo/rewards.py`):**
+- [x] **3.2 Phased Reward Engine (`src/mas_deepr_eden/grpo/rewards.py`):**
   - **Stage 1 (Verifiable Short-Form):**
-    - Binary `exact_match` / `F1 > 0.9` (+ optional Gemini Flash semantic-equivalence check on near-misses) on `FINAL ANSWER:`.
+    - Binary `exact_match` / `F1 > 0.9` (+ optional semantic-equivalence check on near-misses) on `FINAL ANSWER:`.
     - Deterministic zero-cost gates: penalize missing `FINAL ANSWER:`, invalid/unoffered tool calls, raw `<tool_call>` leaks, and uncited/hallucinated URLs (`require_shown_sources` from `sft/filter.py`).
     - No turn-count penalty early (let Browser search depth grow from ~1.5 → 3–4+).
-  - **Stage 2 (Mixed 50/50 Short + DR-Tulu Evolving Rubrics via Gemini Flash API):**
-    - Async Gemini Flash judge client (semaphore-paced, tenacious retries, deterministic `temperature=0.0`, cost/latency telemetry logged to W&B).
-    - Persistent rubric scoring + **group-level evolving rubrics** (judge inspects the $G$ rollouts of a prompt and emits discriminating criteria; **50/50 normalized weight** between persistent and evolving rubrics per [`fix-plan.md`](fix-plan.md) #12).
+  - **Stage 2 (Mixed 50/50 Short + DR-Tulu Evolving Rubrics via `gpt-6-luna`):**
+    - Async OpenAI-compatible judge client (`gpt-6-luna` default w/ `reasoning_effort` & `max_completion_tokens`, SQLite WAL cache, semaphore-paced, tenacious retries, cost/latency telemetry logged to W&B).
+    - Persistent rubric scoring + **group-level evolving rubrics** (`RubricBuffer` persisted across checkpoints, DR-Tulu zero-variance pruning, **50/50 normalized weight** between persistent and evolving rubrics per [`fix-plan.md`](fix-plan.md) #12).
     - Multiplied/gated by deterministic URL grounding check (cannot hallucinate citations to game the rubric judge).
-- [ ] **3.3 Multi-Role Rollout Adapter & Observability (`src/mas_deepr_eden/grpo/rollout_adapter.py`):**
+- [x] **3.3 Multi-Role Rollout Adapter & Observability (`src/mas_deepr_eden/grpo/rollout_adapter.py`, `jobs/grpo/grpo_lib.sh`):**
   - Wraps `mas_deepr.agents.topology.run_pipeline(..., memory="folding")` + `TokenBridgeTransport` + **persistent SQLite MCP cache** shared across steps (on node-local `/tmp` or SSD Lustre).
   - Emits per-role sequences `(prompt_ids, output_ids, old_logprobs, role)` sharing the rollout's group advantage $A_i$.
   - Enforces **token-level loss averaging** across the batch/rollout (prevents short Manager turns from getting 10× higher per-token gradient weight than Browser/Synthesizer turns).
