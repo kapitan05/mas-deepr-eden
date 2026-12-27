@@ -232,9 +232,27 @@ def pick(ready: list[Task], ctx: LaneCtx) -> Task | None:
     return cands[0]
 
 
+def _config_value(raw: str) -> str:
+    """The value as bash would read it: inside quotes, or up to a ` #` comment."""
+    v = raw.strip()
+    if v[:1] in ("'", '"'):
+        end = v.find(v[0], 1)
+        if end > 0:
+            return v[1:end]
+    return re.sub(r"\s+#.*$", "", v)
+
+
+def _is_number(v: str) -> bool:
+    try:
+        float(v)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_config(text: str) -> dict[str, str]:
     """KEY=VALUE lines (bash-sourceable subset: no spaces around =, optional
-    quotes, # comments)."""
+    quotes, # comments, also after a value)."""
     out: dict[str, str] = {}
     for line in text.splitlines():
         line = line.strip()
@@ -243,10 +261,7 @@ def parse_config(text: str) -> dict[str, str]:
         m = re.fullmatch(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)", line)
         if not m:
             continue
-        v = m.group(2).strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
-            v = v[1:-1]
-        out[m.group(1)] = v
+        out[m.group(1)] = _config_value(m.group(2))
     return out
 
 
@@ -283,15 +298,25 @@ class Board:
     def __init__(self, root: Path, repo: Path | None = None) -> None:
         self.root = Path(root)
         self.repo = Path(repo) if repo else self.root.parent.parent
+        self._bad_config: set[tuple[str, str]] = set()
         for d in ("tasks", "state", "locks", "logs", "failed", "launch", "run"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
 
     # -- config / events ---------------------------------------------------
     def config(self) -> dict[str, str]:
+        """DEFAULT_CONFIG updated from config.env. A number setting that does not
+        parse keeps its default (one event per bad value): workers re-read this
+        every poll, and a typo must not crash every running job (2075930)."""
         cfg = dict(DEFAULT_CONFIG)
         p = self.root / "config.env"
         if p.exists():
             cfg.update(parse_config(p.read_text()))
+        for k, d in DEFAULT_CONFIG.items():
+            if _is_number(d) and not _is_number(cfg[k]):
+                if (k, cfg[k]) not in self._bad_config:
+                    self._bad_config.add((k, cfg[k]))
+                    self.event(f"config.env: {k}={cfg[k]!r} is not a number; using {d}")
+                cfg[k] = d
         return cfg
 
     def event(self, msg: str, **who: Any) -> None:

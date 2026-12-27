@@ -91,6 +91,26 @@ def test_nodelist_and_config() -> None:
         "B": "x y",
         "C": "z",
     }
+    # bash semantics: ` #` after a value starts a comment; not inside quotes
+    assert parse_config("A=60   # temp\nB='x # y' # c\nC=u#v\nD=\n") == {
+        "A": "60",
+        "B": "x # y",
+        "C": "u#v",
+        "D": "",
+    }
+
+
+def test_bad_number_config_keeps_default(board: Board) -> None:
+    (board.root / "config.env").write_text(
+        "IDLE_EXIT_MIN=sixty\nPOLL_S=7  # fast\nCODE_REV=main # pinned\n"
+    )
+    for _ in range(3):
+        cfg = board.config()
+        assert cfg["IDLE_EXIT_MIN"] == "5"  # default, not a crash
+        assert cfg["POLL_S"] == "7"
+        assert cfg["CODE_REV"] == "main"
+    ev = (board.root / "events.log").read_text()
+    assert ev.count("IDLE_EXIT_MIN='sixty' is not a number; using 5") == 1
 
 
 def test_status_flow(board: Board) -> None:
