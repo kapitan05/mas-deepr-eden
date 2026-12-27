@@ -8,6 +8,12 @@ Each tick, for every board (runs/queue, test boards runs/queue-test-*):
   2. every POOL_EVERY_S: keep POOL_<shape> PENDING workers per shape (main board
      only). A job counts as gone only when squeue AND sacct agree (squeue blips).
   3. every BOARD_EVERY_S: BOARD.txt (workers, tasks, launches, recent events).
+  4. chains (<board>/chains.txt, one group of job ids per line): when a member
+     runs on node N, pin the group's pending members to N (ReqNodeList; edits
+     keep queue age). A relay (SFT copies) then never runs two members at once
+     (the 2nd would see the run lock and exit) and the next member inherits N
+     the moment the previous one ends. Pending members pinned to a node that
+     is down/drained while no member runs are unpinned.
 Stdlib only (system python3 on the login node).
 """
 
@@ -229,6 +235,117 @@ def top_up(b: Board, runner: Runner = run) -> list[str]:
     return submitted
 
 
+CHAIN_FILE = "chains.txt"
+ACTIVE = ("RUNNING", "COMPLETING")
+BAD_NODE = ("down", "drain", "fail", "maint", "reboot", "unk", "not_resp", "inval")
+
+
+def read_chains(path: Path) -> list[list[str]]:
+    """Groups of >= 2 job ids, one group per line; '#' starts a comment."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    groups = []
+    for line in text.splitlines():
+        ids = [x for x in line.split("#", 1)[0].split() if x.isdigit()]
+        if len(ids) >= 2:
+            groups.append(ids)
+    return groups
+
+
+def our_jobs(runner: Runner = run) -> dict[str, tuple[str, str, str]] | None:
+    """{job: (state, nodes, requested nodes)} from one squeue; None on failure."""
+    user = os.environ.get("USER", "")
+    rc, out = runner(["squeue", "-h", "-u", user, "-o", "%i|%T|%N|%n"], 60)
+    if rc != 0:
+        return None
+    jobs = {}
+    for line in out.splitlines():
+        p = line.strip().split("|")
+        if len(p) >= 4 and p[0].isdigit():
+            jobs[p[0]] = (p[1].split(" ")[0], p[2].strip(), p[3].strip())
+    return jobs
+
+
+def bad_nodes(nodes: set[str], runner: Runner = run) -> set[str] | None:
+    """The members of `nodes` (node expressions) with a down/drained node."""
+    bad = set()
+    for expr in sorted(nodes):
+        rc, out = runner(["sinfo", "-h", "-N", "-n", expr, "-o", "%N|%T"], 60)
+        if rc != 0 or not out.strip():
+            return None  # no answer: change nothing
+        states = [ln.split("|")[-1].strip().lower() for ln in out.splitlines()]
+        if any(s.startswith(BAD_NODE) for s in states):
+            bad.add(expr)
+    return bad
+
+
+def pin_chains(b: Board, runner: Runner = run) -> list[tuple[str, str]]:
+    """Apply chains.txt; returns [(job, new ReqNodeList)] for the changes."""
+    groups = read_chains(b.root / CHAIN_FILE)
+    if not groups:
+        return []
+    jobs = our_jobs(runner)
+    if jobs is None:
+        return []
+    changes: list[tuple[str, str]] = []
+    for g in groups:
+        live = [(j, jobs[j]) for j in g if j in jobs]
+        active = [(j, s) for j, s in live if s[0] in ACTIVE and s[1]]
+        pending = [(j, s) for j, s in live if s[0] == "PENDING"]
+        if active:
+            lead, (_, node, _) = active[0]
+            if len(active) > 1:
+                b.event(
+                    "keeper: chain "
+                    + " ".join(g)
+                    + ": several members active at once: "
+                    + ", ".join(f"{j}@{s[1]}" for j, s in active)
+                )
+            for j, s in pending:
+                if s[2] == node:
+                    continue
+                rc, _ = runner(
+                    ["scontrol", "update", f"JobId={j}", f"ReqNodeList={node}"], 60
+                )
+                b.event(f"keeper: chain pin {j} -> {node} (follows {lead}) rc={rc}")
+                if rc == 0:
+                    changes.append((j, node))
+            continue
+        pinned = {s[2] for _, s in pending if s[2]}
+        if not pinned:
+            continue
+        bad = bad_nodes(pinned, runner)
+        if not bad:
+            continue
+        for j, s in pending:
+            if s[2] in bad:
+                rc, _ = runner(["scontrol", "update", f"JobId={j}", "ReqNodeList="], 60)
+                b.event(
+                    f"keeper: chain unpin {j} (pinned node {s[2]} is down/drained, "
+                    f"no member running) rc={rc}"
+                )
+                if rc == 0:
+                    changes.append((j, ""))
+    return changes
+
+
+def chain_lines(b: Board, runner: Runner = run) -> list[str]:
+    groups = read_chains(b.root / CHAIN_FILE)
+    if not groups:
+        return []
+    jobs = our_jobs(runner) or {}
+    lines = ["", "CHAINS (job state node|pin)"]
+    for g in groups:
+        cells = []
+        for j in g:
+            st, node, req = jobs.get(j, ("gone", "", ""))
+            cells.append(f"{j} {st} {node or ('pin ' + req if req else '-')}")
+        lines.append("  " + "  ->  ".join(cells))
+    return lines
+
+
 def write_board(b: Board, runner: Runner = run) -> None:
     user = os.environ.get("USER", "")
     rc, out = runner(["squeue", "-h", "-u", user, "-o", "%i|%j|%T|%N|%Q|%L|%R"], 60)
@@ -250,6 +367,7 @@ def write_board(b: Board, runner: Runner = run) -> None:
         s, d = st[t.id]
         lines.append(f"  {t.id:<32} {t.shape:<4} {t.priority:>5} {s:<9} {d}")
     lines += [f"  INVALID {k}: {v}" for k, v in errors.items()]
+    lines += chain_lines(b, runner)
     waiting = [
         p.name
         for p in (b.root / "launch").glob("*.json")
@@ -289,6 +407,7 @@ def tick(repo: Path, runner: Runner = run) -> None:
         b = Board(root, repo)
         cfg = b.config()
         process_launches(b, runner, now)
+        pin_chains(b, runner)
         if name == "queue" and due(b, "pool", float(cfg["POOL_EVERY_S"]), now):
             top_up(b, runner)
         if due(b, "board", float(cfg["BOARD_EVERY_S"]), now):
