@@ -141,6 +141,8 @@ eval_step() {  # eval_step DIR GPU -> 0 scored, 1 incomplete/failed, 2 suspect
   [ "${THINKING:-0}" = 1 ] && preflight_extra+=(--thinking)
   [ "${DISABLE_THINKING_IN_REQUEST:-0}" = 1 ] && preflight_extra+=(--disable-thinking)
   probe_extra=(--set thinking="$think_bool" --set disable_thinking_in_request="$disable_bool")
+  # the config's 2048 cuts long <think> replies: the probe would score them as misses
+  [ "$think_bool" = true ] && [ -n "${EVAL_MAX_TOKENS:-}" ] && probe_extra+=(--set probe_max_tokens="$EVAL_MAX_TOKENS")
   gen_extra=(--set thinking="$think_bool" --set disable_thinking_in_request="$disable_bool")
   [ -n "${EVAL_TEMPERATURE:-}" ] && gen_extra+=(--set temperature="$EVAL_TEMPERATURE")
   [ -n "${EVAL_TOP_P:-}" ] && gen_extra+=(--set top_p="$EVAL_TOP_P")

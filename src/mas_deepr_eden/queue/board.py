@@ -62,6 +62,9 @@ DEFAULT_CONFIG: dict[str, str] = {
     "LAUNCH_TIMEOUT_S": "900",  # keeper must start an srun request by then
     "REEXEC_CHECK_S": "300",  # idle lanes look for newer worker code this often
     "KEEP_TASK_LOCAL": "0",
+    "REAP_S": "20",  # leftovers of an ended task: SIGTERM, this long, SIGKILL
+    "PEER_FAIL_GRACE_S": "300",  # W4: stop a rank this long after its peer failed
+    "IO_RETRY_S": "900",  # W4 result writes: retry a failing home this long
     "POOL_W4": "0",  # keeper: target number of PENDING workers per shape
     "POOL_W2": "0",
     "POOL_W1": "0",
@@ -349,9 +352,15 @@ class Board:
         return tasks, errors
 
     def state(self, tid: str) -> State:
+        """Missing or corrupt file = fresh state. A read error (EIO, ESTALE) is
+        raised: taken as "open" it would run a done task again."""
         p = self.root / "state" / f"{tid}.json"
         try:
-            d = json.loads(p.read_text())
+            text = p.read_text()
+        except FileNotFoundError:
+            return State()
+        try:
+            d = json.loads(text)
             return State(
                 status=d.get("status", "open")
                 if d.get("status") in STATUSES
@@ -360,8 +369,14 @@ class Board:
                 not_before=float(d.get("not_before", 0.0)),
                 history=list(d.get("history", []))[-20:],
             )
-        except (OSError, ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             return State()
+
+    def defer(self, tid: str, seconds: float) -> None:
+        """Not ready for this long (no attempt used)."""
+        st = self.state(tid)
+        st.not_before = max(st.not_before, time.time() + seconds)
+        self.save_state(tid, st)
 
     def save_state(self, tid: str, st: State) -> None:
         st.history = st.history[-20:]
@@ -416,8 +431,12 @@ class Board:
                 self.event(f"stale lock of {tid} taken over (owner {info[0]})")
                 shutil.rmtree(trash, ignore_errors=True)
                 continue
-            write_json_atomic(d / "owner.json", {**owner, "token": token})
-            (d / "heartbeat").touch()
+            try:
+                write_json_atomic(d / "owner.json", {**owner, "token": token})
+                (d / "heartbeat").touch()
+            except OSError:  # quota / hiccup: no half-made lock left behind
+                shutil.rmtree(d, ignore_errors=True)
+                raise
             return token
         return None
 

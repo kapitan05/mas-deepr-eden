@@ -15,7 +15,9 @@ code. Filler tasks (backlog work, e.g. extra data generation) keep lanes busy
 when nothing regular is ready, and yield: a filler gets USR1 (reason "yield",
 no attempt used) as soon as a ready regular task needs its GPUs. Tasks get
 USR1 (leader only) STOP_MARGIN_S before the job ends, then SIGTERM / SIGKILL
-to their process group.
+to their process group. GPUs are handed on only after every process of the ended
+task is gone (its group, and strays found by their TASK_LOCAL). Home I/O errors
+(Lustre hiccup, quota) never end a worker: the step is retried at the next poll.
 
 Stdlib only (system python3 on the nodes).
 """
@@ -32,6 +34,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,6 +53,46 @@ from mas_deepr_eden.queue.board import (
 )
 
 FINAL_REASONS = ("deadline", "slurm-usr1", "sigterm", "cancelled", "yield")
+FETCH_TIMEOUT_S = 300  # no polling (heartbeat, stop) of other tasks meanwhile
+FETCH_RETRY_S = 600
+# /proc scan for leftovers of a task: argv = its process group, its TASK_LOCAL
+LEFTOVERS_PY = """
+import glob, os, sys
+want = ("TASK_LOCAL=" + sys.argv[2]).encode()
+for d in glob.glob("/proc/[0-9]*"):
+    try:
+        if os.stat(d).st_uid != os.getuid():
+            continue
+        state, _, pgrp = open(d + "/stat").read().rpartition(")")[2].split()[:3]
+        if state in "ZX":
+            continue
+        if pgrp == sys.argv[1]:
+            print(os.path.basename(d), flush=True)
+        elif want in open(d + "/environ", "rb").read().split(bytes(1)):
+            print(os.path.basename(d), flush=True)
+    except (OSError, ValueError):
+        pass
+"""
+
+
+def exit_code(rc: int) -> int:
+    """Popen's -N (killed by signal N) as the shell's 128 + N."""
+    return 128 - rc if rc < 0 else rc
+
+
+def read_rc(p: Path) -> int:
+    """A rank's exit code; missing (srun died) or torn = 1."""
+    try:
+        return exit_code(int(p.read_text().split()[0]))
+    except (FileNotFoundError, ValueError, IndexError):
+        return 1
+
+
+def combined_rc(rcs: list[int]) -> int:
+    """One code for the ranks of a W4 task: a real failure beats 75 ("not now",
+    no attempt used) and 0; otherwise a failing rank would be retried forever."""
+    bad = [rc for rc in rcs if rc not in (0, 75)]
+    return max(bad or rcs)
 
 
 def code_sha(code: Path) -> str:
@@ -102,10 +145,23 @@ class Run:
     log: str
     tlocal: Path
     started: float = field(default_factory=time.time)
+    rc: int | None = None  # set once it ended and its leftovers are gone
     usr1_at: float | None = None
     term_at: float | None = None
     kill_at: float | None = None
     reason: str = ""
+
+
+@dataclass
+class Lane:
+    kind: str
+    total: int
+    free: list[str]
+    allow_reexec: bool
+    peer: int | None = None
+    runs: list[Run] = field(default_factory=list)
+    idle_since: float | None = None
+    last_code_check: float = field(default_factory=time.time)
 
 
 class Worker:
@@ -156,7 +212,29 @@ class Worker:
     def left(self) -> float:
         return self.end - time.time()
 
+    def io_error(self, what: str, e: OSError) -> None:
+        msg = f"{what}: home I/O error, retrying: {e}"
+        if msg not in self.reported_errors:  # one event per kind of error
+            self.reported_errors.add(msg)
+            self.event(msg)
+
+    def persist[T](self, what: str, fn: Callable[[], T]) -> T | None:
+        """fn() (board I/O), retried for IO_RETRY_S while home gives errors; None
+        when it kept failing."""
+        t_end = time.time() + self.f("IO_RETRY_S")
+        while True:
+            try:
+                return fn()
+            except OSError as e:
+                self.io_error(what, e)
+                if time.time() >= t_end or self.left() < 60:
+                    return None
+                time.sleep(min(self.f("POLL_S"), 10.0))
+
     def sleep(self, s: float) -> None:
+        if self.stopping:  # still pace the loops that wait for tasks to stop
+            time.sleep(min(s, 2.0))
+            return
         t_end = time.time() + s
         while not self.stopping and time.time() < t_end:
             time.sleep(min(1.0, max(0.0, t_end - time.time())))
@@ -212,7 +290,7 @@ class Worker:
         if os.environ.get("WK_NO_FETCH") == "1":
             return self.code
         sh = self.code / "jobs" / "worker" / "worker.sh"
-        rc, out = run_quiet(["bash", str(sh), "fetch", rev], 900)
+        rc, out = run_quiet(["bash", str(sh), "fetch", rev], FETCH_TIMEOUT_S)
         lines = out.strip().splitlines()
         path = Path(lines[-1]) if rc == 0 and lines else None
         if path is None or not path.is_dir():
@@ -285,7 +363,7 @@ class Worker:
                 f"gpus={','.join(gpus) or '-'} code={code_sha(code)} "
                 f"start {time.strftime('%F %T')}\n# cmd: {t.cmd}\n".encode()
             )
-            lf.flush()
+        with open(log, "ab") as lf:
             proc = subprocess.Popen(
                 ["bash", "-c", t.cmd],
                 cwd=str(code),
@@ -318,12 +396,51 @@ class Worker:
             return "deadline"
         if time.time() - r.started > r.task.timeout_min * 60:
             return "timeout"
-        if self.b.state(r.task.id).status == "cancelled":
-            return "cancelled"
+        with contextlib.suppress(OSError):
+            if self.b.state(r.task.id).status == "cancelled":
+                return "cancelled"
         return ""
+
+    def leftovers(self, r: Run) -> list[int]:
+        """Live processes of an ended task: its group and, by TASK_LOCAL in their
+        environment, those with a session of their own (train_lib's setsid)."""
+        pgid = r.proc.pid
+        if Path("/proc/self/stat").exists():
+            # a helper: reading /proc can block on a process stuck in I/O
+            argv = [sys.executable, "-I", "-c", LEFTOVERS_PY, str(pgid), str(r.tlocal)]
+            rc, out = run_quiet(argv, 30)
+            if rc == 0:
+                return [int(x) for x in out.split() if x.isdigit()]
+        try:  # not Linux, or the scan failed: the group only
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return []
+        return [pgid]
+
+    def reap(self, r: Run) -> None:
+        """End what the task left running before its GPUs are handed on: a vLLM or
+        torchrun that survives keeps its GPU memory and the next task runs OOM."""
+        self._signal(r, signal.SIGTERM, group=True)
+        t_end, termed = time.time() + self.f("REAP_S"), False
+        while pids := self.leftovers(r):
+            expired = time.time() >= t_end
+            if expired or not termed:
+                sig = signal.SIGKILL if expired else signal.SIGTERM
+                for pid in pids:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.kill(pid, sig)
+                termed = True
+            if expired:
+                self._signal(r, signal.SIGKILL, group=True)
+                self.event(f"{r.task.id}: SIGKILL to {len(pids)} leftover processes")
+                time.sleep(1)
+                return
+            time.sleep(0.5)
 
     def poll(self, r: Run) -> int | None:
         """Drive one running task's stop sequence; its exit code once it ended."""
+        if r.rc is not None:
+            return r.rc
         rc = r.proc.poll()
         now = time.time()
         if rc is None:
@@ -334,9 +451,9 @@ class Worker:
                 r.usr1_at, r.reason = now, trig
                 self.event(f"stop {r.task.id} ({trig}): USR1")
                 self._signal(r, signal.SIGUSR1, group=False)
-                if trig == "sigterm":
-                    r.term_at = now
-                    self._signal(r, signal.SIGTERM, group=True)
+            if trig == "sigterm" and r.term_at is None:
+                r.term_at = now
+                self._signal(r, signal.SIGTERM, group=True)
             if (
                 r.usr1_at is not None
                 and r.term_at is None
@@ -357,8 +474,9 @@ class Worker:
                 self.event(f"stop {r.task.id}: SIGKILL")
                 self._signal(r, signal.SIGKILL, group=True)
             return None
-        self._signal(r, signal.SIGTERM, group=True)  # leftovers of the group
-        return rc
+        self.reap(r)
+        r.rc = exit_code(rc)
+        return r.rc
 
     def finish(self, r: Run, rc: int) -> str:
         t = r.task
@@ -423,71 +541,76 @@ class Worker:
     def run_lane(
         self, kind: str, gpus: list[str], *, allow_reexec: bool, peer: int | None = None
     ) -> None:
-        free = list(gpus)
-        runs: list[Run] = []
-        idle_since: float | None = None
-        last_code_check = time.time()
-        closing = self.b.root / "run" / self.job / "closing"
+        ln = Lane(kind, len(gpus), list(gpus), allow_reexec, peer)
         while True:
-            self.cfg = self.b.config()
-            for r in list(runs):
-                rc = self.poll(r)
-                if rc is not None:
-                    self.finish(r, rc)
-                    runs.remove(r)
-                    free += r.gpus
-            stop_now = self.stopping or self.left() <= self.f("STOP_MARGIN_S")
-            if stop_now and not runs:
-                break
-            tasks = self.load()
-            started = False
-            no_new = stop_now or (
-                peer is None and self.lane_no > 0 and closing.exists()
-            )
-            if not no_new:
-                self.maybe_yield(runs, tasks, kind, free, len(gpus))
-            skip: set[str] = set()
-            while not no_new and not (kind == "CPU" and runs):
-                ctx = LaneCtx(
-                    kind,
-                    len(free),
-                    len(gpus),
-                    self.node,
-                    self.left(),
-                    self.tmp_free_gb(),
-                )
-                t = pick([x for x in self.b.ready(tasks) if x.id not in skip], ctx)
-                if t is None:
+            try:
+                if self.lane_step(ln):
                     break
-                nr = self.start(t, free[: t.gpus])
-                if nr is None:
-                    skip.add(t.id)
-                    continue
-                free = free[t.gpus :]
-                runs.append(nr)
-                started = True
-            self.lane_status("running" if runs else "idle", runs)
-            if runs or started:
-                idle_since = None
-            else:
-                now = time.time()
-                idle_since = idle_since or now
-                if peer is not None and self.peer_busy(peer):
-                    idle_since = now  # keep the job alive while the other lane works
-                limit = (
-                    self.f("GRACE_MIN")
-                    if self.expected(tasks, kind)
-                    else self.f("IDLE_EXIT_MIN")
-                )
-                if no_new or now - idle_since >= limit * 60:
-                    if not no_new:
-                        self.event(f"idle {limit:g} min, nothing to run: lane exits")
-                    break
-                if allow_reexec and now - last_code_check >= self.f("REEXEC_CHECK_S"):
-                    last_code_check = now
-                    self.maybe_reexec()
-            self.sleep(min(self.f("POLL_S"), 10.0) if runs else self.f("POLL_S"))
+            except OSError as e:  # running tasks go on; the next step retries
+                self.io_error("lane", e)
+                self.sleep(min(self.f("POLL_S"), 10.0))
         self.lane_status("exited", [])
+
+    def lane_step(self, ln: Lane) -> bool:
+        """One poll of a lane; True when the lane is finished."""
+        with contextlib.suppress(OSError):  # else: the settings of the last poll
+            self.cfg = self.b.config()
+        ended = [(r, rc) for r in ln.runs if (rc := self.poll(r)) is not None]
+        for r, rc in ended:
+            self.finish(r, rc)
+            ln.runs.remove(r)
+            ln.free += r.gpus
+        stop_now = self.stopping or self.left() <= self.f("STOP_MARGIN_S")
+        if stop_now and not ln.runs:
+            return True
+        closing = self.b.root / "run" / self.job / "closing"
+        tasks = self.load()
+        started = False
+        no_new = stop_now or (ln.peer is None and self.lane_no > 0 and closing.exists())
+        if not no_new:
+            self.maybe_yield(ln.runs, tasks, ln.kind, ln.free, ln.total)
+        skip: set[str] = set()
+        while not no_new and not (ln.kind == "CPU" and ln.runs):
+            ctx = LaneCtx(
+                ln.kind,
+                len(ln.free),
+                ln.total,
+                self.node,
+                self.left(),
+                self.tmp_free_gb(),
+            )
+            t = pick([x for x in self.b.ready(tasks) if x.id not in skip], ctx)
+            if t is None:
+                break
+            nr = self.start(t, ln.free[: t.gpus])
+            if nr is None:
+                skip.add(t.id)
+                continue
+            ln.free = ln.free[t.gpus :]
+            ln.runs.append(nr)
+            started = True
+        self.lane_status("running" if ln.runs else "idle", ln.runs)
+        if ln.runs or started:
+            ln.idle_since = None
+        else:
+            now = time.time()
+            ln.idle_since = ln.idle_since or now
+            if ln.peer is not None and self.peer_busy(ln.peer):
+                ln.idle_since = now  # keep the job alive while the other lane works
+            limit = (
+                self.f("GRACE_MIN")
+                if self.expected(tasks, ln.kind)
+                else self.f("IDLE_EXIT_MIN")
+            )
+            if no_new or now - ln.idle_since >= limit * 60:
+                if not no_new:
+                    self.event(f"idle {limit:g} min, nothing to run: lane exits")
+                return True
+            if ln.allow_reexec and now - ln.last_code_check >= self.f("REEXEC_CHECK_S"):
+                ln.last_code_check = now
+                self.maybe_reexec()
+        self.sleep(min(self.f("POLL_S"), 10.0) if ln.runs else self.f("POLL_S"))
+        return False
 
     def maybe_yield(
         self,
@@ -528,16 +651,17 @@ class Worker:
         token = self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
         if token is None:
             return None
-        code = self.fetch(t.code_rev or self.cfg["CODE_REV"])
-        if code is None:
+        tag = f"l{self.lane_no}-{'-'.join(gpus) or 'cpu'}"
+        try:
+            code = self.fetch(t.code_rev or self.cfg["CODE_REV"])
+            if code is not None:
+                return self.spawn(t, gpus, code, token, tag)
+            self.b.defer(t.id, FETCH_RETRY_S)
+        except OSError:
             self.b.release(t.id, token)
-            st = self.b.state(t.id)
-            st.not_before = time.time() + 600
-            self.b.save_state(t.id, st)
-            return None
-        return self.spawn(
-            t, gpus, code, token, f"l{self.lane_no}-{'-'.join(gpus) or 'cpu'}"
-        )
+            raise
+        self.b.release(t.id, token)
+        return None
 
     def maybe_reexec(self) -> None:
         if os.environ.get("WK_NO_FETCH") == "1":
@@ -619,11 +743,14 @@ class Worker:
             return
         keeper_ok = True
         while not self.stopping and keeper_ok:
-            tasks = self.load()
             ctx = LaneCtx(
                 "W4", len(gpus), len(gpus), self.node, self.left(), self.tmp_free_gb()
             )
-            t = pick(self.b.ready(tasks), ctx)
+
+            def choose(ctx: LaneCtx = ctx) -> Task | None:
+                return pick(self.b.ready(self.load()), ctx)
+
+            t = self.persist("w4", choose)
             if t is None:
                 break
             keeper_ok = self.run_multi_task(t, nodes, gpus)
@@ -637,34 +764,49 @@ class Worker:
         self.event("W4: no W4 task ready, two W2 lanes")
         self.run_lane("W2", gpus, allow_reexec=False, peer=1 if keeper_ok else None)
         closing = self.b.root / "run" / self.job / "closing"
-        closing.parent.mkdir(parents=True, exist_ok=True)
-        closing.touch()
+
+        def close() -> None:
+            closing.parent.mkdir(parents=True, exist_ok=True)
+            closing.touch()
+
+        self.persist("closing", close)
         while keeper_ok and self.peer_alive(1) and self.left() > 60:
             self.sleep(10)
 
     def run_multi_task(self, t: Task, nodes: list[str], gpus: list[str]) -> bool:
         """Run a W4 task on both nodes; False when the keeper never launched it."""
         owner = {**self.who(), "pid": os.getpid(), "gpus": gpus, "since": time.time()}
-        token = self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
+        token = self.persist(
+            "lock", lambda: self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
+        )
         if token is None:
+            self.sleep(5)  # someone else has it: not ready at the next look
             return True
         code = self.fetch(t.code_rev or self.cfg["CODE_REV"])
         if code is None:
+            self.persist("defer", lambda: self.b.defer(t.id, FETCH_RETRY_S))
             self.b.release(t.id, token)
             return True
-        attempt = len(self.b.state(t.id).history) + 1
-        run_dir = self.b.root / "run" / self.job / f"{t.id}-{attempt}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        req = self.request_launch(
-            "multi",
-            nodes,
-            {
-                "task": t.id,
-                "run_dir": str(run_dir),
-                "master_ip": self.ip,
-                "rev": code_sha(code),
-            },
-        )
+        # one directory per attempt: old rc files must never answer for a new one
+        run_dir = self.b.root / "run" / self.job / f"{t.id}-{token}"
+
+        def launch() -> Path:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            return self.request_launch(
+                "multi",
+                nodes,
+                {
+                    "task": t.id,
+                    "run_dir": str(run_dir),
+                    "master_ip": self.ip,
+                    "rev": code_sha(code),
+                },
+            )
+
+        req = self.persist("launch", launch)
+        if req is None:
+            self.b.release(t.id, token)
+            return False
         started_at = time.time()
         if not self.wait_started(req):
             self.b.release(t.id, token)
@@ -672,31 +814,33 @@ class Worker:
         self.event(f"start {t.id} (W4) on {','.join(nodes)} code={code_sha(code)}")
         rc_files = [run_dir / f"rc.{i}" for i in range(len(nodes))]
         srun_rc = req.with_suffix(".rc")
-        while not all(p.exists() for p in rc_files) and not srun_rc.exists():
-            self.b.heartbeat(t.id)
-            if self.left() < 30:
-                break
-            self.sleep(10)
-        rcs = []
-        for p in rc_files:
+        while self.left() >= 30:
             try:
-                rcs.append(int(p.read_text().split()[0]))
-            except (OSError, ValueError, IndexError):
-                rcs.append(1)
-        rc = max(rcs)
-        interrupted = any(run_dir.glob("interrupted.*"))
-        log0 = run_dir / "log.0"
-        outcome = self.b.record(
-            t,
-            rc,
-            interrupted=interrupted,
-            ran_s=time.time() - started_at,
-            who=self.who(),
-            log=log0.read_text().strip() if log0.exists() else "",
-            reason="per-node rc " + ",".join(map(str, rcs)),
-        )
+                if all(p.exists() for p in rc_files) or srun_rc.exists():
+                    break
+            except OSError as e:
+                self.io_error("w4 wait", e)
+            self.b.heartbeat(t.id)
+            self.sleep(10)
+        ran_s = time.time() - started_at
+        rcs: list[int] = []
+
+        def result() -> str:
+            rcs[:] = [read_rc(p) for p in rc_files]
+            log0 = run_dir / "log.0"
+            return self.b.record(
+                t,
+                combined_rc(rcs),
+                interrupted=any(run_dir.glob("interrupted.*")),
+                ran_s=ran_s,
+                who=self.who(),
+                log=log0.read_text().strip() if log0.exists() else "",
+                reason="per-node rc " + ",".join(map(str, rcs)),
+            )
+
+        outcome = self.persist("record", result)
         self.b.release(t.id, token)
-        self.event(f"end {t.id} rc={rc} (nodes {rcs}) -> {outcome}")
+        self.event(f"end {t.id} (nodes {rcs}) -> {outcome}")
         return True
 
     def run_multi(
@@ -721,17 +865,38 @@ class Worker:
                 29500 + int(self.job) % 1000 if self.job.isdigit() else 29500
             ),
         }
-        r = self.spawn(t, gpus, self.code, None, f"n{rank}", extra)
-        (run_dir / f"log.{rank}").write_text(r.log + "\n")
+        r = self.persist(
+            "spawn", lambda: self.spawn(t, gpus, self.code, None, f"n{rank}", extra)
+        )
+        if r is None:
+            sys.exit(5)  # home is gone for good: the srun's exit code tells
+        self.persist("log", lambda: (run_dir / f"log.{rank}").write_text(r.log + "\n"))
+        peers = [run_dir / f"rc.{i}" for i in range(len(nodes)) if i != rank]
+        peer_failed_at: float | None = None
         rc = None
         while rc is None:
             self.sleep(5)
             rc = self.poll(r)
+            if rc is not None or r.usr1_at is not None:
+                continue
+            with contextlib.suppress(OSError):
+                if any(p.exists() and read_rc(p) != 0 for p in peers):
+                    peer_failed_at = peer_failed_at or time.time()
+            if peer_failed_at is not None and time.time() - peer_failed_at > self.f(
+                "PEER_FAIL_GRACE_S"
+            ):  # it would wait for the dead rank until timeout_min
+                r.usr1_at = r.term_at = time.time()
+                r.reason = "peer-failed"
+                self.event(f"stop {task_id} rank {rank}: its peer failed: SIGTERM")
+                self._signal(r, signal.SIGTERM, group=True)
         if r.reason in FINAL_REASONS:
-            (run_dir / f"interrupted.{rank}").write_text(r.reason + "\n")
+            self.persist(
+                "interrupted",
+                lambda: (run_dir / f"interrupted.{rank}").write_text(r.reason + "\n"),
+            )
         if self.cfg["KEEP_TASK_LOCAL"] != "1":
             shutil.rmtree(r.tlocal, ignore_errors=True)
-        rc_file.write_text(f"{rc}\n")
+        self.persist("rc", lambda: rc_file.write_text(f"{rc}\n"))
         self.event(f"multi {task_id} rank {rank} rc={rc}")
 
     # -- entry -----------------------------------------------------------------
