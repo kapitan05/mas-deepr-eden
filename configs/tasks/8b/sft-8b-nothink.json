@@ -21,7 +21,7 @@
   "retries": 2,
   "timeout_min": 1430,
   "min_left_min": 150,
-  "min_tmp_gb": 130,
+  "min_tmp_gb": 250,
   "cooldown_min": 5,
   "note": "Fallback (Gate B): Qwen3-8B no-think SFT on the v2 data (re-exported for Qwen3-8B + qwen3_nothink.jinja). Starts only after `touch runs/sft/qwen3-8b-nothink/GO`."
 }
