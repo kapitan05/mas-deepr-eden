@@ -251,7 +251,7 @@ echo v2-newer > "$R/par-4b/frames/gen/marker.txt"   # newer home data while simp
 wait "$TP"; RC=$?
 check "13: simpleqa task rc 0 + results, no label DONE" bash -c "[ $RC -eq 0 ] && test -s $R/par-4b/simpleqa/results.json -a ! -f $R/par-4b/DONE"
 check "13: newer file of another bench not overwritten" grep -qx v2-newer "$R/par-4b/frames/gen/marker.txt"
-check "13: own log folders" test -s "$R/par-4b/logs/simpleqa/gen-simpleqa.log" -a -s "$R/par-4b/logs/frames/gen-frames.log"
+check "13: own log folders" bash -c "test -f $R/par-4b/logs/simpleqa/gen-simpleqa.log -a -f $R/par-4b/logs/frames/gen-frames.log -a ! -e $R/par-4b/logs/simpleqa/gen-frames.log"
 run_task out13c.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=research_qa; RC=$?
 check "13: 3 of 4 -> still no DONE" bash -c "[ $RC -eq 0 ] && test ! -f $R/par-4b/DONE"
 run_task out13d.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=healthbench; RC=$?
