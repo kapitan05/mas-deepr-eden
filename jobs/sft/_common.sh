@@ -57,7 +57,11 @@ cleanup_pids() {  # cleanup_pids PID...: TERM them, wait for THESE only. A bare
 # holds plain `export VAR=value` lines (last in this file: it can use the
 # helpers above); printed into the job log, so no secrets (Eden files are
 # public; secrets stay in .env).
-if [ -n "${SLURM_JOB_ID:-}" ] && [ -f "$REPO/runs/overrides/$SLURM_JOB_ID.env" ]; then
+# Not inside board tasks (TASK_ID, set by queue/worker.py) or an adopted worker
+# (WK_ADOPTED): they share the job id, and an adopt override would make them
+# re-enter a worker (2075930). Task settings come from the task spec instead.
+if [ -n "${SLURM_JOB_ID:-}" ] && [ -z "${TASK_ID:-}" ] && [ -z "${WK_ADOPTED:-}" ] \
+  && [ -f "$REPO/runs/overrides/$SLURM_JOB_ID.env" ]; then
   echo "overrides from runs/overrides/$SLURM_JOB_ID.env:"
   sed 's/^/  | /' "$REPO/runs/overrides/$SLURM_JOB_ID.env"
   . "$REPO/runs/overrides/$SLURM_JOB_ID.env"

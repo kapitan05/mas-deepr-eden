@@ -193,3 +193,51 @@ def test_default_quotas_fit_v2_groups() -> None:
     groups = Counter(source_group(it) for it in read_prompts(p))
     for g, n in DEFAULT_QUOTAS.items():
         assert groups[g] >= n, (g, groups[g], n)
+
+
+def test_build_pool_all_kept_is_every_kept_question() -> None:
+    """--all-kept: exactly the v2-kept questions (the 4B training set) minus the
+    exclusions, every group, no rejected/unseen; prefixes stay stratified."""
+    items = _pool()
+    verdicts = _verdicts(items)
+    excl = {"indomain.jsonl": {"os-1", "mu-2"}}
+    pool, rep = build_pool(items, verdicts, excl, {}, all_kept=True, seed=0)
+    want = {
+        q for q, v in verdicts.items() if v.kept and q not in excl["indomain.jsonl"]
+    }
+    assert {p.question_id for p in pool} == want and len(pool) == len(want)
+    assert rep.mode == "all_kept" and rep.hard_fraction == 0.0 and not rep.short
+    by_group = Counter(source_group(p) for p in pool)
+    assert rep.quotas == dict(by_group) and set(by_group) == {
+        "dr_tulu_sft/openscholar",
+        "musique",
+        "2wiki",
+    }
+    assert all(p.metadata["think_pool"]["tier"] == "kept" for p in pool)
+    head = Counter(source_group(p) for p in pool[:20])  # stratified prefix
+    for g, n in by_group.items():
+        assert abs(head[g] - 20 * n / len(pool)) <= 1.5, (g, head)
+    _, rep2 = build_pool(items, verdicts, excl, {}, all_kept=True, seed=0)
+    assert rep2.ids_sha256 == rep.ids_sha256
+    with pytest.raises(ValueError, match="no quotas"):
+        build_pool(items, verdicts, excl, {"musique": 3}, all_kept=True)
+    with pytest.raises(ValueError, match="verdicts"):
+        build_pool(items, {}, excl, {}, all_kept=True)
+
+
+def test_main_all_kept_args(tmp_path: Path) -> None:
+    items = _pool()
+    prompts = tmp_path / "prompts_v2.jsonl"
+    prompts.write_text("".join(it.model_dump_json() + "\n" for it in items))
+    verd = tmp_path / "filtered.verdicts.jsonl"
+    _write_jsonl(verd, [v.model_dump() for v in _verdicts(items).values()])
+    out = tmp_path / "p.jsonl"
+    base = ["--prompts", str(prompts), "--out", str(out)]
+    assert main([*base, "--all-kept"]) == 2  # no verdicts
+    assert (
+        main([*base, "--verdicts", str(verd), "--all-kept", "--quota", "2wiki=1"]) == 2
+    )
+    assert main([*base, "--verdicts", str(verd), "--all-kept"]) == 0
+    rep = json.loads((tmp_path / "p.jsonl.report.json").read_text())
+    assert rep["mode"] == "all_kept"
+    assert rep["n"] == sum(v.kept for v in _verdicts(items).values())

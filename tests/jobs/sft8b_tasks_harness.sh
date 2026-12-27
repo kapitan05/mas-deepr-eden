@@ -163,6 +163,18 @@ if mod == "export_llamafactory":
                           "by_role": {"manager": 20, "browser": 40, "synthesizer": 20},
                           "by_source": {"2wiki": len(rows)}, "tokens": {"mean": 150}}}))
     sys.exit(0)
+if mod == "think_gate":  # the real one: tests/sft/test_think_gate.py (pydantic)
+    d = Path(opt("--probe-dir"))
+    if (d / "VETO").exists():
+        sys.exit(4)
+    if (d / "APPROVED").exists():
+        print(json.dumps({"decision": "approved-before"})); sys.exit(0)
+    rep = json.loads((d / "probe_report.json").read_text())
+    ok = rep.get("think_presence_pct", 0) >= 90
+    res = {"decision": "approved" if ok else "failed", "reasons": [] if ok else ["think_presence_pct low"],
+           "pool_questions": sum(1 for _ in open(opt("--pool"))), "cutoff": int(opt("--cutoff"))}
+    (d / ("APPROVED" if ok else "GATE_FAILED.json")).write_text(json.dumps(res))
+    print(json.dumps(res)); sys.exit(0 if ok else 3)
 if mod in ("preflight", "hf_backup", "wandb_meta"):
     sys.exit(0)
 sys.exit(f"fakepy: unexpected {a}")
@@ -270,13 +282,26 @@ GEN=(GEN_SBATCH=$STUB/generate.sbatch TASK_PROFILE=qwen3-235b-think MIN_ROWS=10)
 G=$R/runs/gen/v3-think; D=$R/runs/data/sft-8b-think; P=$R/runs/data/prompts_think.jsonl
 
 # == gen_task ======================================================================
-# G1. time too short for the teacher -> 75 before anything heavy (pool built)
+GD=$R/runs/probes/teacher-think; mkdir -p "$GD"; EV=$R/runs/sft/qwen3-8b-think/events.log
+# G0. Gate B: VETO blocks; a failing probe report refuses; neither generates
+touch "$GD/VETO"; echo '{"think_presence_pct": 100}' > "$GD/probe_report.json"
+task gen_task.sh g0a.log "${GEN[@]}"; RC=$?
+check "G0: VETO -> rc 2, no generation, no APPROVED" bash -c "[ $RC -eq 2 ] && [ ! -s $STUB_LOG/gen.txt ] && [ ! -e $GD/APPROVED ] && grep -q 'VETO' $EV"
+check "G0: pool built from all v2-kept questions (in-domain excluded)" bash -c "[ -s $P.report.json ] && grep -q 'think_pool .*--all-kept' $STUB_LOG/py.txt && grep -q 'exclude $R/runs/data/eval/indomain.jsonl' $STUB_LOG/py.txt"
+rm "$GD/VETO"; echo '{"think_presence_pct": 10}' > "$GD/probe_report.json"
+task gen_task.sh g0b.log "${GEN[@]}"; RC=$?
+check "G0: failing probe -> rc 2, GATE_FAILED.json, no APPROVED, no generation" bash -c "[ $RC -eq 2 ] && [ -s $GD/GATE_FAILED.json ] && [ ! -e $GD/APPROVED ] && [ ! -s $STUB_LOG/gen.txt ]"
+check "G0: gate got the pool + cutoff 20480; event says FAILED" bash -c "grep -q 'think_gate --probe-dir $GD --pool $P --cutoff 20480' $STUB_LOG/py.txt && grep -q 'Gate B FAILED' $EV"
+echo '{"think_presence_pct": 100}' > "$GD/probe_report.json"; rm "$GD/GATE_FAILED.json"
+
+# G1. gate passes -> APPROVED; time too short for the teacher -> 75 before anything heavy
 task gen_task.sh g1.log "${GEN[@]}" TASK_DEADLINE=$(( $(date +%s) + 600 )); RC=$?
+check "G1: gate auto-approves (APPROVED + event)" bash -c "[ -s $GD/APPROVED ] && grep -q 'Gate B auto-APPROVED' $EV"
 check "G1: rc 75, generation not started" bash -c "[ $RC -eq 75 ] && [ ! -s $STUB_LOG/gen.txt ]"
-check "G1: pool built from v2 (in-domain excluded)" bash -c "[ -s $P.report.json ] && grep -q 'exclude $R/runs/data/eval/indomain.jsonl' $STUB_LOG/py.txt"
 check "G1: says why" grep -q "generation next time" "$T/g1.log"
 
 # G2. USR1 during generation -> 75; POOL_SHA pinned; generation half done
+N_GATE=$(grep -c think_gate "$STUB_LOG/py.txt")
 task_bg gen_task.sh g2.log "${GEN[@]}" STUB_GEN_STOP_AFTER=3
 waitfor "$STUB_LOG/gen-waiting"; kill -USR1 "$TASK_PID"; wait "$TASK_PID"; RC=$?
 check "G2: rc 75 after USR1" [ "$RC" -eq 75 ]
@@ -285,6 +310,7 @@ check "G2: generate.sbatch with the teacher profile, FILTER=0, Qwen3-8B tokens, 
 check "G2: POOL_SHA pinned" test -s "$G/POOL_SHA"
 check "G2: 3 of 6 questions done" [ "$(wc -l < "$G/done.jsonl")" -eq 3 ]
 check "G2: no filter yet" bash -c "! grep -q sft.filter $STUB_LOG/py.txt"
+check "G2: approved before -> gate not re-run" bash -c "[ \$(grep -c think_gate $STUB_LOG/py.txt) -eq $N_GATE ] && grep -q 'Gate B: approved before' $T/g2.log"
 
 # G3. pool edited after generation began -> refuse (rc 2)
 cp "$P" "$T/pool.bak"; echo '{"question_id":"x","source":"2wiki","prompt":"x","kind":"short_form"}' >> "$P"

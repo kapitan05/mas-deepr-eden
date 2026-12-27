@@ -4,9 +4,14 @@
 # judge gpt-oss-120b filter -> LLaMA-Factory export (template qwen3,
 # Qwen3-8B token counts, cutoff 20480). Every phase resumes where the last
 # attempt stopped:
-#   0. pool      $PROMPTS from the v2 pool (data/think_pool.py, seeded) if
-#                missing; its sha is pinned in $OUT/POOL_SHA at the first
-#                generation (a changed pool mid-run -> exit 2, needs a human)
+#   0. pool      $PROMPTS from the v2 pool (data/think_pool.py --all-kept:
+#                every question the 4B run trained on) if missing; its sha is
+#                pinned in $OUT/POOL_SHA at the first generation (a changed
+#                pool mid-run -> exit 2, needs a human)
+#   gate         Gate B (sft/think_gate.py) on the teacher probe report in
+#                $GATE_DIR: pass -> $GATE_DIR/APPROVED, generation starts in
+#                this same slot; fail -> GATE_FAILED.json, exit 2 (a human
+#                decides: touch APPROVED to override). VETO there blocks.
 #   1. generate  jobs/sft/generate.sbatch FILTER=0 (teacher + MCP + generate.py
 #                + raw export) until every pool question is done or failed
 #   2. data      train_lib data_stage: data_ready.py decides -> judge + filter
@@ -36,7 +41,9 @@ SFT_OUT=$(abs "${SFT_OUT:-runs/data/sft-8b-think}")
 SFT_RAW_OUT=$(abs "${SFT_RAW_OUT:-${SFT_OUT}-raw}")
 POOL_SRC=$(abs "${POOL_SRC:-runs/data/prompts_v2.jsonl}")
 POOL_VERDICTS=$(abs "${POOL_VERDICTS:-runs/gen/v2/filtered.verdicts.jsonl}")
-POOL_ARGS=${POOL_ARGS:-}                         # e.g. "--quota musique=800 --hard-fraction 0.3"
+POOL_ARGS=${POOL_ARGS:---all-kept}               # or e.g. "--quota musique=800 --hard-fraction 0.3"
+GATE=${GATE:-1}                                  # 0: no Gate B check (manual runs)
+GATE_DIR=$(abs "${GATE_DIR:-runs/probes/teacher-think}")
 _NEARDUP=$REPO/runs/data/eval/train_exclude_neardup.jsonl
 EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl$([ -s "$_NEARDUP" ] && echo " $_NEARDUP")}
 POOL_EXCLUDE=${POOL_EXCLUDE:-$EXCLUDE$([ -s "$REPO/runs/data/rl_prompts.jsonl" ] && echo " $REPO/runs/data/rl_prompts.jsonl")}
@@ -102,6 +109,24 @@ if [ -s "$OUT/POOL_SHA" ] && [ "$(cat "$OUT/POOL_SHA")" != "$SHA" ]; then
 fi
 N_POOL=$(wc -l < "$PROMPTS_EFF")
 log "pool $PROMPTS_EFF: $N_POOL questions, sha $SHA"
+
+# -- gate B (before any teacher GPU time) ------------------------------------------
+if [ "$GATE" = 1 ]; then
+  if [ -e "$GATE_DIR/VETO" ]; then event "Gate B: VETO in $GATE_DIR: not generating (rm VETO + qctl release to go on)"; exit 2; fi
+  if [ ! -e "$GATE_DIR/APPROVED" ]; then
+    venv || { log "uv sync failed"; exit 1; }
+    "$LOCAL/venv/bin/python" -m mas_deepr_eden.sft.think_gate --probe-dir "$GATE_DIR" \
+      --pool "$PROMPTS_EFF" --cutoff "$CUTOFF_LEN" > "$LOCAL/gate.json"; G=$?
+    case $G in
+      0) event "Gate B auto-APPROVED: $(head -c 500 "$LOCAL/gate.json")" ;;
+      3) event "Gate B FAILED: $(head -c 700 "$LOCAL/gate.json") -> needs a human (details $GATE_DIR/GATE_FAILED.json; to override: touch $GATE_DIR/APPROVED + qctl release gen-8b-think)"
+         exit 2 ;;
+      *) event "Gate B check error rc=$G: $(head -c 300 "$LOCAL/gate.json")"; exit 2 ;;
+    esac
+  else
+    log "Gate B: approved before ($(head -c 200 "$GATE_DIR/APPROVED" | tr '\n' ' '))"
+  fi
+fi
 
 # -- 1. generation -----------------------------------------------------------------
 data_ready > "$LOCAL/data_ready.json"; RC=$?

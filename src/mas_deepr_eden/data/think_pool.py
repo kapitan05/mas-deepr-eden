@@ -15,6 +15,10 @@ and the in-domain tracking set stays held out. Stages:
               (harder: room for the thinking teacher to do better), the rest
               from kept ones (high yield); a short tier is filled from the
               other one
+    all-kept  ``--all-kept``: instead of quotas, EVERY question the v2 filter kept
+              (after exclusions), i.e. exactly the questions the 4B SFT run
+              trained and validated on; no rejected/unseen ones (decided
+              2026-12-27: same questions as 4B, comparable runs)
     order     interleaved by group: item k of a group with n picks sits at
               (k + 0.5) / n, so ANY prefix of the file is stratified too.
               generate.py works through the file in order, so a run cut short
@@ -28,7 +32,7 @@ counts per group x tier and the sha256 of the ordered question ids.
     python -m mas_deepr_eden.data.think_pool --prompts runs/data/prompts_v2.jsonl \\
         --verdicts runs/gen/v2/filtered.verdicts.jsonl \\
         --exclude runs/data/eval/indomain.jsonl runs/data/rl_prompts.jsonl \\
-        --out runs/data/prompts_think.jsonl
+        --out runs/data/prompts_think.jsonl [--all-kept]
 """
 
 import argparse
@@ -78,6 +82,7 @@ class PoolReport(BaseModel):
 
     n: int
     seed: int
+    mode: Literal["quotas", "all_kept"] = "quotas"
     hard_fraction: float
     quotas: dict[str, int]
     inputs: dict[str, str]  # file name -> sha256
@@ -182,8 +187,18 @@ def build_pool(
     *,
     hard_fraction: float = DEFAULT_HARD_FRACTION,
     seed: int = DEFAULT_SEED,
+    all_kept: bool = False,
 ) -> tuple[list[PromptItem], PoolReport]:
-    """The ordered pool + its report (inputs left for the caller to fill)."""
+    """The ordered pool + its report (inputs left for the caller to fill).
+
+    ``all_kept``: ``quotas`` must be empty; every group gets all its kept
+    questions (``hard_fraction`` 0), the quotas used land in the report."""
+    if all_kept:
+        if quotas:
+            raise ValueError("all_kept takes no quotas")
+        if not verdicts:
+            raise ValueError("all_kept needs the v2 verdicts")
+        hard_fraction = 0.0
     if not 0.0 <= hard_fraction <= 1.0:
         raise ValueError(f"hard_fraction must be in [0, 1], got {hard_fraction}")
     # generation keys everything by question_id: keep the first row of an id
@@ -207,6 +222,7 @@ def build_pool(
     report = PoolReport(
         n=0,
         seed=seed,
+        mode="all_kept" if all_kept else "quotas",
         hard_fraction=hard_fraction,
         quotas=dict(quotas),
         inputs={},
@@ -221,13 +237,17 @@ def build_pool(
         if it.question_id in excluded_ids:
             continue
         g = source_group(it)
-        if g not in quotas:
+        if g not in quotas and not all_kept:
             continue
         tier, reason = tier_of(it.question_id, verdicts)
         meta = dict(it.metadata)
         meta["think_pool"] = {"tier": tier, "v2_reason": reason}
         tagged = it.model_copy(update={"metadata": meta})
         by_group.setdefault(g, {t: [] for t in TIERS})[tier].append(tagged)
+    if all_kept:
+        quotas = {g: len(tiers["kept"]) for g, tiers in by_group.items()}
+        quotas = {g: n for g, n in quotas.items() if n}
+        report.quotas = dict(quotas)
     rng = random.Random(seed)
     picked: dict[str, list[PromptItem]] = {}
     for g in sorted(quotas):  # sorted: seeded-deterministic
@@ -278,6 +298,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--exclude", type=Path, nargs="*", default=[])
     p.add_argument("--quota", type=_parse_quota, action="append", default=[])
     p.add_argument("--hard-fraction", type=float, default=DEFAULT_HARD_FRACTION)
+    p.add_argument(
+        "--all-kept",
+        action="store_true",
+        help="every v2-kept question (after exclusions); no quotas, no hard tier",
+    )
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--out", type=Path, required=True)
     return p.parse_args(argv)
@@ -286,7 +311,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     a = _parse_args(argv)
-    quotas = dict(a.quota) if a.quota else dict(DEFAULT_QUOTAS)
+    if a.all_kept and a.quota:
+        print("--all-kept takes no --quota", file=sys.stderr)
+        return 2
+    if a.all_kept and not a.verdicts:
+        print("--all-kept needs --verdicts", file=sys.stderr)
+        return 2
+    quotas: dict[str, int] = (
+        {} if a.all_kept else dict(a.quota) if a.quota else dict(DEFAULT_QUOTAS)
+    )
     items = read_prompts(a.prompts)
     verdicts = read_verdicts(a.verdicts) if a.verdicts else {}
     excludes = {p.name: read_ids(p) for p in a.exclude if p.is_file()}
@@ -301,6 +334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         quotas,
         hard_fraction=a.hard_fraction,
         seed=a.seed,
+        all_kept=a.all_kept,
     )
     inputs = [a.prompts, *([a.verdicts] if a.verdicts else []), *a.exclude]
     report.inputs = {p.name: file_sha256(p) for p in inputs}
@@ -310,6 +344,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             {
                 "out": str(a.out),
                 "n": report.n,
+                "mode": report.mode,
                 "picked": report.picked,
                 "short": report.short,
                 "report": str(rep),
