@@ -52,8 +52,19 @@ mkdir -p "$HF_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$WANDB_DIR" \
 RDV=${RDV:-$REPO/runs/rdv/spike-${SPIKE_NAME}-${JOB_TAG}}
 OUT_HOME=${OUT_HOME:-$REPO/runs/grpo/spikes/${SPIKE_NAME}}
 mkdir -p "$RDV" "$OUT_HOME" "$LOCAL/logs"
+printf '%s %s\n' "$NODE_IP" "$(hostname)" > "$RDV/node${NODE_RANK}_host"
 
 say() { echo "[$(date +%T) ${SPIKE_NAME} r${NODE_RANK}/n${NNODES} $(hostname)] $*"; }
+
+spike_gate_a_passed() {  # spike_gate_a_passed PYTHON_BIN SUMMARY_JSON -> 0 iff gate_a_pass is True
+  local py_bin=$1 summary=$2
+  [ -s "$summary" ] || return 1
+  "$py_bin" - "$summary" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1], encoding="utf-8").read())
+sys.exit(0 if d.get("gate_a", {}).get("gate_a_pass") is True else 1)
+PY
+}
 
 spike_event() {  # append timestamped milestone to persistent OUT_HOME/events.log
   say "$*"

@@ -268,33 +268,51 @@ touch "$RDV/done"
 # Give Node 1 a brief window to copy gpu-node1.csv.
 sleep 8
 
+OI_LOG=""
+[ -n "$PASSED_BACKEND" ] && OI_LOG="$OUT_HOME/${PASSED_BACKEND}-run1.log"
+NODE0_HOSTS=$(cat "$RDV/node0_host" 2>/dev/null || echo "$NODE_IP")
+NODE1_HOSTS=$(cat "$RDV/node1_host" 2>/dev/null || true)
+LEARNER_GPUS=""
+SYNC_S=""
+if [ -n "$OI_LOG" ] && [ -f "$OI_LOG" ]; then
+  # shellcheck disable=SC2086
+  LEARNER_GPUS=$(PYTHONPATH="$SRC/src" "$OI_PY" -m mas_deepr_eden.grpo.spike_utils \
+    detect-learner-gpus --log "$OI_LOG" \
+    --node0-hosts $NODE0_HOSTS --node1-hosts $NODE1_HOSTS \
+    --ngpus-per-node "$NGPUS_PER_NODE" 2>/dev/null || true)
+  SYNC_S=$(PYTHONPATH="$SRC/src" "$OI_PY" -m mas_deepr_eden.grpo.spike_utils \
+    parse-sync-seconds --log "$OI_LOG" 2>/dev/null || true)
+fi
+
 SUM_ARGS=(
   --engine open-instruct
   --model "$MODEL"
   --mode "${PASSED_BACKEND:-failed}"
-  --sync-status "$([ "$LAST_TRAIN_OK" = 1 ] && echo INTERNAL_NCCL_OK || echo FAILED)"
+  --sync-status "$([ "$LAST_TRAIN_OK" = 1 ] && echo UNVERIFIED || echo FAILED)"
   --wall-seconds "$WALL_S"
   --node0-gpu-csv "$OUT_HOME/gpu-node0.csv"
   --node1-gpu-csv "$OUT_HOME/gpu-node1.csv"
-  --learner-node both
+  --learner-node node1
   --extra-json "$RESULTS_JSON"
   --wandb-project "$WANDB_PROJECT"
   --wandb-name "spike-open-instruct-${PASSED_BACKEND:-failed}-${SLURM_JOB_ID:-m}"
   --wandb-group "spike-oi-${SLURM_JOB_ID:-manual}"
   --out "$OUT_HOME/summary.json"
 )
+[ -n "$LEARNER_GPUS" ] && SUM_ARGS+=(--learner-gpus "$LEARNER_GPUS")
+[ -n "$SYNC_S" ] && SUM_ARGS+=(--sync-seconds "$SYNC_S")
 [ "$LAST_TRAIN_OK" = 1 ] && SUM_ARGS+=(--train-ok)
 [ "$LAST_RESUME_OK" = 1 ] && SUM_ARGS+=(--resume-ok)
 
 echo "=== SPIKE OPEN-INSTRUCT SUMMARY ==="
 PYTHONPATH="$SRC/src" "$OI_PY" -m mas_deepr_eden.grpo.spike_utils write-summary "${SUM_ARGS[@]}" || true
 
-if [ -n "$PASSED_BACKEND" ]; then
+if spike_gate_a_passed "$OI_PY" "$OUT_HOME/summary.json"; then
   touch "$OUT_HOME/DONE"
   spike_event "PASS ($PASSED_BACKEND) -> $OUT_HOME/DONE"
   spike_hf_backup "$OI_PY" "$OUT_HOME" "grpo/spikes/open-instruct"
   exit 0
 fi
-spike_event "FAIL: no open-instruct backend passed both train and resume"
+spike_event "FAIL: Gate A did not pass (backend=${PASSED_BACKEND:-failed}; see summary.json)"
 spike_hf_backup "$OI_PY" "$OUT_HOME" "grpo/spikes/open-instruct"
 exit 1

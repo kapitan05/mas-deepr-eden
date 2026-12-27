@@ -439,7 +439,7 @@ class _FakeTurn:
 
 
 class _TinyTokenizer:
-    eos_token_id = 99
+    eos_token_id: int | None = 99
 
     def apply_chat_template(
         self, conversation: list[dict[str, Any]], **_: Any

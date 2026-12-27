@@ -17,7 +17,7 @@ SRC=${SRC:-${CODE:-$HOME/mas-deepr-eden}}
 OUT_DIR=${OUT_DIR:-$REPO/runs/data/rl}
 case "$OUT_DIR" in /*) ;; *) OUT_DIR=$REPO/$OUT_DIR ;; esac
 N_SHORT=${N_SHORT:-2000}
-N_LONG=${N_LONG:-2000}
+N_LONG=${N_LONG:-1800}
 SEED=${SEED:-1}
 mkdir -p "$OUT_DIR"
 

@@ -187,6 +187,7 @@ run_verl_mode() {
       trainer.nnodes=1
       actor_rollout_ref.rollout.nnodes=1
       actor_rollout_ref.rollout.n_gpus_per_node="$NGPUS_PER_NODE"
+      actor_rollout_ref.rollout.checkpoint_engine.backend=nccl
       trainer.v1.separate_async.parameter_sync_step=1
       trainer.v1.separate_async.max_outstanding_batches=2
     )
@@ -268,12 +269,36 @@ cp "$GPU_CSV" "$OUT_HOME/gpu-node0.csv" 2>/dev/null || true
 touch "$RDV/done"
 [ "$RUN_SHAPE" = "w4" ] && sleep 8
 
-LEARNER_NODE=$([ "$RUN_SHAPE" = "w4" ] && echo both || echo node0)
+VERL_LOG=""
+[ -n "$PASSED_MODE" ] && VERL_LOG="$OUT_HOME/${PASSED_MODE}-run1.log"
+NODE0_HOSTS=$(cat "$RDV/node0_host" 2>/dev/null || echo "$NODE_IP")
+NODE1_HOSTS=$(cat "$RDV/node1_host" 2>/dev/null || true)
+LEARNER_GPUS=""
+SYNC_S=""
+if [ -n "$VERL_LOG" ] && [ -f "$VERL_LOG" ]; then
+  if [ "$PASSED_MODE" = "separate_async" ]; then
+    # shellcheck disable=SC2086
+    LEARNER_GPUS=$(PYTHONPATH="$SRC/src" "$VERL_PY" -m mas_deepr_eden.grpo.spike_utils \
+      detect-learner-gpus --log "$VERL_LOG" \
+      --node0-hosts $NODE0_HOSTS --node1-hosts $NODE1_HOSTS \
+      --ngpus-per-node "$NGPUS_PER_NODE" 2>/dev/null || true)
+  fi
+  SYNC_S=$(PYTHONPATH="$SRC/src" "$VERL_PY" -m mas_deepr_eden.grpo.spike_utils \
+    parse-sync-seconds --log "$VERL_LOG" 2>/dev/null || true)
+fi
+
+if [ "$PASSED_MODE" = "colocate_w4" ]; then
+  LEARNER_NODE=both
+elif [ "$RUN_SHAPE" = "w4" ]; then
+  LEARNER_NODE=node1
+else
+  LEARNER_NODE=node0
+fi
 SUM_ARGS=(
   --engine verl
   --model "$MODEL"
   --mode "${PASSED_MODE:-failed}"
-  --sync-status "$([ "$LAST_TRAIN_OK" = 1 ] && echo INTERNAL_SYNC_OK || echo FAILED)"
+  --sync-status "$([ "$LAST_TRAIN_OK" = 1 ] && echo UNVERIFIED || echo FAILED)"
   --wall-seconds "$WALL_S"
   --node0-gpu-csv "$OUT_HOME/gpu-node0.csv"
   --learner-node "$LEARNER_NODE"
@@ -284,18 +309,20 @@ SUM_ARGS=(
   --out "$OUT_HOME/summary.json"
 )
 [ "$RUN_SHAPE" = "w4" ] && SUM_ARGS+=(--node1-gpu-csv "$OUT_HOME/gpu-node1.csv")
+[ -n "$LEARNER_GPUS" ] && SUM_ARGS+=(--learner-gpus "$LEARNER_GPUS")
+[ -n "$SYNC_S" ] && SUM_ARGS+=(--sync-seconds "$SYNC_S")
 [ "$LAST_TRAIN_OK" = 1 ] && SUM_ARGS+=(--train-ok)
 [ "$LAST_RESUME_OK" = 1 ] && SUM_ARGS+=(--resume-ok)
 
 echo "=== SPIKE VERL SUMMARY ==="
 PYTHONPATH="$SRC/src" "$VERL_PY" -m mas_deepr_eden.grpo.spike_utils write-summary "${SUM_ARGS[@]}" || true
 
-if [ -n "$PASSED_MODE" ]; then
+if spike_gate_a_passed "$VERL_PY" "$OUT_HOME/summary.json"; then
   touch "$OUT_HOME/DONE"
   spike_event "PASS ($PASSED_MODE) -> $OUT_HOME/DONE"
   spike_hf_backup "$VERL_PY" "$OUT_HOME" "grpo/spikes/${SPIKE_NAME}"
   exit 0
 fi
-spike_event "FAIL: no veRL mode passed cleanly"
+spike_event "FAIL: Gate A did not pass (mode=${PASSED_MODE:-failed}; see summary.json)"
 spike_hf_backup "$VERL_PY" "$OUT_HOME" "grpo/spikes/${SPIKE_NAME}"
 exit 1

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 from collections import defaultdict
 from collections.abc import Sequence
@@ -204,15 +205,112 @@ def parse_gpu_csv(path: Path) -> dict[str, Any]:
     }
 
 
+_RAY_ACTOR_IP_RE = re.compile(
+    r"\(([A-Za-z0-9_.:-]+)\s+pid=\d+(?:,\s*ip=([0-9A-Za-z._:-]+))?\)"
+)
+_LEARNER_ACTOR_TOKENS = (
+    "policytrainerraygroup",
+    "actorrolloutrefworker",
+    "workerdict",
+    "actorworker",
+    "learner",
+)
+_VLLM_ACTOR_TOKENS = (
+    "llmrayactor",
+    "vllm",
+    "enginecore",
+    "asyncllm",
+)
+_SYNC_TIME_PATTERNS = (
+    re.compile(
+        r"(?:perf/weight_sync_time|time/broadcast_weights|broadcast_weights_time|"
+        r"timing_s/update_weights|timing_s/sync_weights|weight_sync_time|"
+        r"sync_weights_time|SPIKE_SYNC[^\n]*?sync_s)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def detect_learner_gpus(
+    log_text: str,
+    *,
+    node0_hosts: Sequence[str],
+    node1_hosts: Sequence[str],
+    ngpus_per_node: int = 2,
+) -> list[str] | None:
+    """Identify learner GPU IDs (e.g. ``['node1:0', 'node1:1']``) from Ray logs.
+
+    Matches Ray actor prefixes ``(ActorName pid=..., ip=...)`` against Node 0 /
+    Node 1 IPs/hostnames so disaggregated 2+2 spikes measure ONLY learner GPUs
+    and never include vLLM's memory reservation.
+    """
+    n0 = {h.strip() for h in node0_hosts if h.strip()}
+    n1 = {h.strip() for h in node1_hosts if h.strip()}
+    learner_nodes: set[str] = set()
+    vllm_nodes: set[str] = set()
+
+    for m in _RAY_ACTOR_IP_RE.finditer(log_text):
+        actor = m.group(1).lower()
+        ip = (m.group(2) or "").strip()
+        node: str | None = None
+        if ip:
+            if ip in n0:
+                node = "node0"
+            elif ip in n1:
+                node = "node1"
+        else:
+            # Ray omits ip= for actors running on the head node (node0).
+            node = "node0"
+        if node is None:
+            continue
+        if any(tok in actor for tok in _VLLM_ACTOR_TOKENS):
+            vllm_nodes.add(node)
+        elif any(tok in actor for tok in _LEARNER_ACTOR_TOKENS):
+            learner_nodes.add(node)
+
+    # Disaggregated fallback: if only vLLM's node was logged, learner is on the other.
+    if not learner_nodes and len(vllm_nodes) == 1 and n0 and n1:
+        other = "node1" if "node0" in vllm_nodes else "node0"
+        learner_nodes.add(other)
+
+    if not learner_nodes:
+        return None
+    out: list[str] = []
+    for node in sorted(learner_nodes):
+        for g in range(ngpus_per_node):
+            out.append(f"{node}:{g}")
+    return out
+
+
+def parse_sync_seconds(log_text: str) -> float | None:
+    """Extract max measured weight-sync duration (seconds) from engine logs."""
+    vals: list[float] = []
+    for pat in _SYNC_TIME_PATTERNS:
+        for m in pat.finditer(log_text):
+            try:
+                v = float(m.group(1))
+            except ValueError:
+                continue
+            if v >= 0.0:
+                vals.append(v)
+    return round(max(vals), 3) if vals else None
+
+
 def evaluate_gate_a(
     *,
     train_ok: bool,
     resume_ok: bool,
     learner_peak_gib: float,
     sync_status: str = "SKIPPED",
+    sync_seconds: float | None = None,
     vram_limit_gib: float = 78.0,
+    max_sync_seconds: float = 15.0,
 ) -> dict[str, Any]:
-    """Evaluate Gate A acceptance criteria from docs/plan/grpo-8b-plan.md."""
+    """Evaluate Gate A acceptance criteria from docs/plan/grpo-8b-plan.md.
+
+    Requires a measured weight-sync parity match (``REPLICAS_MATCH``);
+    ``SKIPPED``, ``FAILED``, and unverified ``INTERNAL_*`` statuses fail Gate A.
+    """
     reasons: list[str] = []
     if not train_ok:
         reasons.append("train_failed")
@@ -224,11 +322,25 @@ def evaluate_gate_a(
         reasons.append(f"learner_peak_gib={learner_peak_gib:.2f}>{vram_limit_gib:.1f}")
     if sync_status == "REPLICAS_MISMATCH":
         reasons.append("weight_sync_mismatch")
+    elif sync_status != "REPLICAS_MATCH":
+        reasons.append(f"sync_not_verified:{sync_status}")
+    if sync_seconds is not None and sync_seconds > max_sync_seconds:
+        reasons.append(f"sync_seconds={sync_seconds:.2f}>{max_sync_seconds:.1f}")
     return {
         "gate_a_pass": len(reasons) == 0,
         "reasons": reasons,
         "vram_limit_gib": vram_limit_gib,
+        "max_sync_seconds": max_sync_seconds,
     }
+
+
+def _gpu_peaks_by_id(node0: dict[str, Any], node1: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for node_name, data in (("node0", node0), ("node1", node1)):
+        for gkey, gval in (data.get("gpus") or {}).items():
+            idx = gkey.removeprefix("gpu")
+            out[f"{node_name}:{idx}"] = float(gval.get("peak_gib", 0.0))
+    return out
 
 
 def build_spike_summary(
@@ -244,8 +356,10 @@ def build_spike_summary(
     node0_gpu_csv: Path | None = None,
     node1_gpu_csv: Path | None = None,
     learner_node: Literal["node0", "node1", "both"] = "node1",
+    learner_gpus: Sequence[str] | None = None,
     extra: dict[str, Any] | None = None,
     vram_limit_gib: float = 78.0,
+    max_sync_seconds: float = 15.0,
 ) -> dict[str, Any]:
     node0: dict[str, Any] = (
         parse_gpu_csv(node0_gpu_csv) if node0_gpu_csv else {"gpus": {}, "peak_gib": 0.0}
@@ -253,19 +367,32 @@ def build_spike_summary(
     node1: dict[str, Any] = (
         parse_gpu_csv(node1_gpu_csv) if node1_gpu_csv else {"gpus": {}, "peak_gib": 0.0}
     )
-    if learner_node == "node0":
+    selected_gpus = [g.strip() for g in (learner_gpus or []) if g.strip()]
+    if selected_gpus:
+        peaks = _gpu_peaks_by_id(node0, node1)
+        learner_peak = max((peaks.get(g, 0.0) for g in selected_gpus), default=0.0)
+        rollout_peak = max(
+            (v for k, v in peaks.items() if k not in set(selected_gpus)), default=0.0
+        )
+    elif learner_node == "node0":
         learner_peak = float(node0["peak_gib"])
+        rollout_peak = float(node1["peak_gib"])
     elif learner_node == "both":
         learner_peak = max(float(node0["peak_gib"]), float(node1["peak_gib"]))
+        rollout_peak = 0.0
     else:
-        learner_peak = float(node1["peak_gib"]) or float(node0["peak_gib"])
+        # Never fall back to node0 (vLLM) when node1 learner telemetry is missing.
+        learner_peak = float(node1["peak_gib"])
+        rollout_peak = float(node0["peak_gib"])
 
     gate = evaluate_gate_a(
         train_ok=train_ok,
         resume_ok=resume_ok,
         learner_peak_gib=learner_peak,
         sync_status=sync_status,
+        sync_seconds=sync_seconds,
         vram_limit_gib=vram_limit_gib,
+        max_sync_seconds=max_sync_seconds,
     )
     summary: dict[str, Any] = {
         "engine": engine,
@@ -277,6 +404,8 @@ def build_spike_summary(
         "sync_seconds": round(sync_seconds, 2) if sync_seconds is not None else None,
         "wall_seconds": round(wall_seconds, 1) if wall_seconds is not None else None,
         "learner_peak_gib": round(learner_peak, 2),
+        "rollout_peak_gib": round(rollout_peak, 2),
+        "learner_gpus": selected_gpus or None,
         "node0_gpu": node0,
         "node1_gpu": node1,
         "gate_a": gate,
@@ -358,6 +487,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_gpu = sub.add_parser("parse-gpu-csv", help="Parse nvidia-smi CSV telemetry")
     p_gpu.add_argument("csv_path", type=Path)
 
+    p_det = sub.add_parser(
+        "detect-learner-gpus",
+        help="Detect learner GPU IDs (nodeX:Y) from Ray engine logs",
+    )
+    p_det.add_argument("--log", type=Path, required=True)
+    p_det.add_argument("--node0-hosts", nargs="*", default=[])
+    p_det.add_argument("--node1-hosts", nargs="*", default=[])
+    p_det.add_argument("--ngpus-per-node", type=int, default=2)
+
+    p_sync = sub.add_parser(
+        "parse-sync-seconds",
+        help="Parse measured weight-sync duration (seconds) from engine logs",
+    )
+    p_sync.add_argument("--log", type=Path, required=True)
+
     p_sum = sub.add_parser("write-summary", help="Write Gate A spike summary JSON")
     p_sum.add_argument("--engine", required=True)
     p_sum.add_argument("--model", required=True)
@@ -372,7 +516,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sum.add_argument(
         "--learner-node", choices=["node0", "node1", "both"], default="node1"
     )
+    p_sum.add_argument(
+        "--learner-gpus",
+        default=None,
+        help="Comma-separated learner GPU IDs (e.g. node1:0,node1:1)",
+    )
     p_sum.add_argument("--vram-limit-gib", type=float, default=78.0)
+    p_sum.add_argument("--max-sync-seconds", type=float, default=15.0)
     p_sum.add_argument("--extra-json", type=Path, default=None)
     p_sum.add_argument("--out", type=Path, required=True)
     p_sum.add_argument("--wandb-project", default=None)
@@ -396,9 +546,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(parse_gpu_csv(args.csv_path)))
         return 0
 
+    if args.cmd == "detect-learner-gpus":
+        text = (
+            args.log.read_text(encoding="utf-8", errors="replace")
+            if args.log.is_file()
+            else ""
+        )
+        gpus = detect_learner_gpus(
+            text,
+            node0_hosts=args.node0_hosts,
+            node1_hosts=args.node1_hosts,
+            ngpus_per_node=args.ngpus_per_node,
+        )
+        if gpus:
+            print(",".join(gpus))
+        return 0
+
+    if args.cmd == "parse-sync-seconds":
+        text = (
+            args.log.read_text(encoding="utf-8", errors="replace")
+            if args.log.is_file()
+            else ""
+        )
+        sec = parse_sync_seconds(text)
+        if sec is not None:
+            print(sec)
+        return 0
+
     extra = (
         json.loads(args.extra_json.read_text(encoding="utf-8"))
         if args.extra_json and args.extra_json.is_file()
+        else None
+    )
+    learner_gpus = (
+        [g.strip() for g in args.learner_gpus.split(",") if g.strip()]
+        if args.learner_gpus
         else None
     )
     summary = build_spike_summary(
@@ -413,8 +595,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         node0_gpu_csv=args.node0_gpu_csv,
         node1_gpu_csv=args.node1_gpu_csv,
         learner_node=args.learner_node,
+        learner_gpus=learner_gpus,
         extra=extra,
         vram_limit_gib=args.vram_limit_gib,
+        max_sync_seconds=args.max_sync_seconds,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
