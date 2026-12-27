@@ -8,7 +8,10 @@
 #   MODEL        HF id or weights dir (default: the profile's model)
 #   MODEL_FILE   repo-relative file whose first line is the weights dir / HF id
 #                (e.g. runs/sft/qwen3-4b/FINAL_MODEL), read at start
-#   BENCHES      default "frames research_qa healthbench simpleqa"
+#   BENCHES      default "frames research_qa healthbench simpleqa"; a subset runs
+#                in parallel with other tasks of the same label (one task per
+#                bench): each task copies only its own benches + logs/<benches>
+#                to and from home, and DONE comes when all four have results
 #   CONC         generation concurrency (default 32); JUDGE_CONC (default 64)
 #   LIMIT        first N questions of each set (smoke runs; use their own label)
 #   GEN_SET      extra generate --set KEY=VALUE words (protocol stays logged)
@@ -46,7 +49,15 @@ case "$MODEL" in /*|runs/*) [[ "$MODEL" = /* ]] || MODEL=$REPO/$MODEL
   ls "$MODEL"/*.safetensors > /dev/null 2>&1 || { echo "eval_final: no weights in $MODEL"; exit 1; } ;;
 esac
 
-BENCHES=${BENCHES:-frames research_qa healthbench simpleqa}
+ALL_BENCHES="frames research_qa healthbench simpleqa"
+BENCHES=${BENCHES:-$ALL_BENCHES}
+for b in $BENCHES; do
+  case " $ALL_BENCHES " in *" $b "*) ;; *) echo "eval_final: unknown bench '$b'"; exit 2 ;; esac
+done
+# A subset of benches (parallel per-bench tasks) keeps its own log folder.
+BENCH_TAG=""
+[ "$(printf '%s\n' $BENCHES | sort -u | xargs)" = "$(printf '%s\n' $ALL_BENCHES | sort -u | xargs)" ] \
+  || BENCH_TAG=$(printf '%s+' $BENCHES); BENCH_TAG=${BENCH_TAG%+}
 CONC=${CONC:-32}
 JUDGE_CONC=${JUDGE_CONC:-64}
 GEN_MAX_TOKENS=${GEN_MAX_TOKENS:-$PROFILE_MAX_COMPLETION_LEN}
@@ -60,7 +71,7 @@ TP=${EVAL_TP:-$PROFILE_TP}
 
 HOME_ROOT=$REPO/runs/eval_final/$MODEL_LABEL
 OUT=$LOCAL/eval_final/$MODEL_LABEL
-LOGS=$OUT/logs
+LOGS=$OUT/logs${BENCH_TAG:+/$BENCH_TAG}
 SETS_DIR=$REPO/runs/data/eval_final
 mkdir -p "$OUT" "$LOGS" "$HOME_ROOT"
 export WANDB_DIR=$LOCAL/wandb WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden}
@@ -93,8 +104,16 @@ echo "$PROTO" > "$HOME_ROOT/PROTOCOL"
 echo "eval_final: label=$MODEL_LABEL profile=$PROFILE_NAME model=$MODEL tp=$TP gpus=${GPUS[*]}" \
   "benches=[$BENCHES] conc=$CONC limit=${LIMIT:-all} $PROTO code=${CODE_REV:-?}"
 
+# What this task owns on home: its benches, its logs, a smoke's own sets. Only
+# these are copied either way, so parallel tasks of one label never overwrite
+# each other's newer files with stale copies.
+OWN=($BENCHES "logs${BENCH_TAG:+/$BENCH_TAG}" ${LIMIT:+sets})
 # Resume: what earlier attempts finished (gen shards, grade caches, results).
-timeout -s KILL 900 rsync -a "$HOME_ROOT"/ "$OUT"/ 2>/dev/null || true
+for p in "${OWN[@]}"; do
+  [ -d "$HOME_ROOT/$p" ] || continue
+  mkdir -p "$OUT/$p"
+  timeout -s KILL 900 rsync -a "$HOME_ROOT/$p"/ "$OUT/$p"/ 2>/dev/null || true
+done
 
 . "${MAS_ENV_SH:-$SRC/jobs/sft/_mas_env.sh}"   # venv + mas-deepr clone + start_mcp
 PY=${PY:-$UV_PROJECT_ENVIRONMENT/bin/python}
@@ -103,8 +122,12 @@ ELOG=$LOGS EVAL_WORKER=final
 rm -f "$EVAL_STOP_FILE"
 
 mirror() {  # node-local -> Eden home (never fatal: a hung OST must not kill us)
-  timeout -s KILL 600 rsync -a --exclude DONE "$OUT"/ "$HOME_ROOT"/ \
-    || echo "eval_final: mirror warning (non-fatal)"
+  local p
+  for p in "${OWN[@]}"; do
+    [ -d "$OUT/$p" ] || continue
+    mkdir -p "$HOME_ROOT/$p" && timeout -s KILL 600 rsync -a --exclude DONE "$OUT/$p"/ "$HOME_ROOT/$p"/ \
+      || echo "eval_final: mirror warning $p (non-fatal)"
+  done
 }
 PIDS=()
 MIRROR_PID=""
@@ -261,6 +284,12 @@ for b in $BENCHES; do [ -s "$HOME_ROOT/$b/results.json" ] || missing+=("$b"); do
 (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final summary --root runs/eval_final) \
   > /dev/null 2>&1 || echo "eval_final: summary warning"
 if [ ${#missing[@]} -eq 0 ] && [ -z "${LIMIT:-}" ]; then
+  label_missing=()
+  for b in $ALL_BENCHES; do [ -s "$HOME_ROOT/$b/results.json" ] || label_missing+=("$b"); done
+  if [ ${#label_missing[@]} -gt 0 ]; then
+    elog "benches [$BENCHES] complete; $MODEL_LABEL still needs ${label_missing[*]} (other tasks)"
+    exit 0
+  fi
   touch "$HOME_ROOT/DONE"
   if [ -n "${HF_BACKUP_REPO:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
     timeout -s KILL 900 "$PY" -m mas_deepr_eden.sft.hf_backup --dir "$HOME_ROOT" \

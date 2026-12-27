@@ -236,6 +236,29 @@ check "10: no --wandb in smoke" bash -c "! grep -q -- '--wandb' $STUB_LOG/calls.
 run_task out11.log MODEL_LABEL=mcp-4b TASK_PROFILE=qwen3-4b-nothink STUB_MCP_FAIL=1; RC=$?
 check "11: rc 1, no generate" [ "$RC" -eq 1 -a "$(calls generate)" -eq 0 ]
 
+# 13. one label, one task per bench in parallel: each copies only its own files;
+#     DONE once all four benches have results
+mkdir -p "$R/par-4b/frames/gen"; echo v1 > "$R/par-4b/frames/gen/marker.txt"
+( export TASK_LOCAL=/tmp/$USER-fh-13 CUDA_VISIBLE_DEVICES=0 MODEL_LABEL=par-4b \
+    TASK_PROFILE=qwen3-4b-nothink BENCHES=simpleqa STUB_GEN_SLEEP_SET=simpleqa
+  exec bash "$SRC/jobs/sft/eval_final.sh" ) > "$T/out13a.log" 2>&1 &
+TP=$!
+for _ in $(seq 60); do grep -q "simpleqa: generating" "$T/out13a.log" && break; sleep 1; done
+run_task out13b.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=frames; RC=$?
+check "13: frames task rc 0 + results, no label DONE" bash -c "[ $RC -eq 0 ] && test -s $R/par-4b/frames/results.json -a ! -f $R/par-4b/DONE"
+check "13: frames task says what is left" grep -q "still needs research_qa healthbench simpleqa" "$T/out13b.log"
+echo v2-newer > "$R/par-4b/frames/gen/marker.txt"   # newer home data while simpleqa runs
+wait "$TP"; RC=$?
+check "13: simpleqa task rc 0 + results, no label DONE" bash -c "[ $RC -eq 0 ] && test -s $R/par-4b/simpleqa/results.json -a ! -f $R/par-4b/DONE"
+check "13: newer file of another bench not overwritten" grep -qx v2-newer "$R/par-4b/frames/gen/marker.txt"
+check "13: own log folders" test -s "$R/par-4b/logs/simpleqa/gen-simpleqa.log" -a -s "$R/par-4b/logs/frames/gen-frames.log"
+run_task out13c.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=research_qa; RC=$?
+check "13: 3 of 4 -> still no DONE" bash -c "[ $RC -eq 0 ] && test ! -f $R/par-4b/DONE"
+run_task out13d.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=healthbench; RC=$?
+check "13: 4th bench -> label DONE" bash -c "[ $RC -eq 0 ] && test -f $R/par-4b/DONE"
+run_task out13e.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=frames,x; RC=$?
+check "13: unknown bench refused (rc 2)" [ "$RC" -eq 2 ]
+
 # 12. no stray processes: every stub server of the runs is gone
 sleep 1
 LEFT=$(pgrep -f "$STUB/server.py" | tr '\n' ' ')
