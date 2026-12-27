@@ -18,7 +18,7 @@
 #SBATCH -J sft-generate
 #SBATCH -o /home2/faculty/mrazantsau/mas-deepr-eden/logs/%x-%j.out
 set -uo pipefail
-. "$HOME/mas-deepr-eden/jobs/sft/_common.sh"
+. "${CODE:-$HOME/mas-deepr-eden}/jobs/sft/_common.sh"
 VLLM_ARGS=${VLLM_ARGS:-}                    # extra vllm serve flags
 # Judge for the filter, never the teacher. Default: gpt-oss-120b served here on
 # one GPU after generation ($0). Hosted instead: JUDGE_URL + JUDGE_KEY_ENV (env
@@ -35,9 +35,9 @@ PROMPTS=${1:-${PROMPTS:-runs/data/prompts_v2.jsonl}}
 case "$PROMPTS" in /*) ;; *) PROMPTS=$REPO/$PROMPTS ;; esac   # jobs cd around
 OUT=${OUT:-$REPO/runs/gen/v2}
 EXCHANGES=${EXCHANGES:-$OUT/exchanges.jsonl}   # raw calls, for the trace checks
-# Code: CODE_REV=<branch|sha> clones this repo from GitHub to node-local disk
-# (no reads of code from the flaky Lustre home); default: the home copy.
-SRC=$REPO
+# Code: CODE_REV=<branch|sha> clones this repo from GitHub to node-local disk;
+# inside a board worker, $CODE already points to the immutable node-local snapshot.
+SRC=${SRC:-${CODE:-$REPO}}
 if [ -n "${CODE_REV:-}" ]; then
   SRC=$LOCAL/code
   git clone -q https://github.com/kapitan05/mas-deepr-eden.git "$SRC" && git -C "$SRC" checkout -q "$CODE_REV" \
@@ -183,7 +183,7 @@ for _ in $(seq 60); do
   echo "GPU busy (max used ${USED} MiB), waiting"; sleep 10
 done
 nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv
-if [ "$TP" = 2 ]; then GPU_SETS=("0,1"); else GPU_SETS=(0 1); fi
+if [ "$TP" = 2 ]; then GPU_SETS=("${CUDA_VISIBLE_DEVICES:-0,1}"); else GPU_SETS=(0 1); fi
 [ "$TEACHER_FAMILY" = gpt-oss ] && ATTN=$(attn gptoss) || ATTN=""
 EXTRA_SERVE=()
 [ -n "$REASONING_PARSER" ] && EXTRA_SERVE+=(--reasoning-parser "$REASONING_PARSER")

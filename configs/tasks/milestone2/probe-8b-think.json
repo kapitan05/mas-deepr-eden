@@ -1,0 +1,22 @@
+{
+  "id": "probe-8b-think",
+  "cmd": "bash jobs/sft/probe_8b_think.sh",
+  "shape": "W1",
+  "kind": "probe",
+  "priority": 90,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "N_FRAMES": "25",
+    "N_RESEARCH_QA": "25",
+    "CONC": "16"
+  },
+  "requires": [],
+  "done_marker": "runs/probes/8b-think/DONE",
+  "retries": 1,
+  "filler": false,
+  "timeout_min": 180,
+  "min_left_min": 90,
+  "min_tmp_gb": 60,
+  "cooldown_min": 10,
+  "note": "Milestone 2.1: Base Qwen3-8B thinking 50-Q probe (R1-Zero feasibility & context lengths)"
+}

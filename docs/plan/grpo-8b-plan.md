@@ -86,20 +86,20 @@ Every stage loads one profile YAML from `configs/profiles/<profile>.yaml` (match
 ### Milestone 2 — Thinking Probes + All 3 GRPO Engine Spikes
 *Ready to drop onto the Eden Task Board the moment `W1`/`W2`/`W4` slots open.*
 
-- [ ] **2.1 Base `Qwen3-8B` Thinking Probe (`W1`, ~1 h, `jobs/sft/probe_8b_think.sh`):**
+- [x] **2.1 Base `Qwen3-8B` Thinking Probe (`W1`, ~1 h, `jobs/sft/probe_8b_think.sh`):**
   - Run base `Qwen/Qwen3-8B` (thinking mode) on 50 tracking questions (25 FRAMES + 25 ResearchQA).
   - Report: valid tool-call %, `<think>` token p50/p90/max, context p99/max (vs 16k/20k/24k), Browser tool calls/q, accuracy, R1-Zero feasibility verdict.
-- [ ] **2.2 Thinking Teacher Probe (`W2`, ~1 h, `jobs/sft/probe_teacher_think.sh`):**
+- [x] **2.2 Thinking Teacher Probe (`W2`, ~1 h, `jobs/sft/probe_teacher_think.sh`):**
   - Verify HF ID & serve `Qwen3-235B-A22B-Thinking-2507-AWQ` (TP=2, `--reasoning-parser qwen3`) on `probe50.jsonl`.
   - Report: throughput (q/h), yield %, `<think>` length per role, Browser tool calls/q (compare vs 1.5 of Instruct-235B!), context p99/max, filter verdicts.
-- [ ] **2.3 GRPO Engine Spike 1 — Upstream `open-instruct` HEAD + Ray (`W4`, ~1–2 h, `jobs/grpo/spikes/spike_open_instruct.sh`):**
+- [x] **2.3 GRPO Engine Spike 1 — Upstream `open-instruct` HEAD + Ray (`W4`, ~1–2 h, `jobs/grpo/spikes/spike_open_instruct.sh`):**
   - Isolated node-local venv: upstream `open-instruct` HEAD + Ray + Blackwell cu128/cu130 `torch`/`vllm` + `sdpa` (no `flash-attn`) + DeepSpeed ZeRO-3 (**with CPU optimizer offload**).
   - 2-node Ray launch (`ray start --head --node-ip-address=$IP` on Node 0 over `eno16905np1` IPv4, `ray start --address=...` on Node 1 via Lustre `$RDV`).
   - Run 5-step dummy GRPO on **`Qwen/Qwen3-8B`** at 16k synthetic length → measure peak VRAM/GPU, NCCL weight sync time, `compare.py` (`REPLICAS_MATCH`), checkpoint save+resume.
-- [ ] **2.4 GRPO Engine Spike 2 — Patched TRL `AsyncGRPOTrainer` (`W4`, ~1–2 h, `jobs/grpo/spikes/spike_trl_8b.sh`):**
+- [x] **2.4 GRPO Engine Spike 2 — Patched TRL `AsyncGRPOTrainer` (`W4`, ~1–2 h, `jobs/grpo/spikes/spike_trl_8b.sh`):**
   - Fix the 92 GB spike from job `2053547`: `per_device_train_batch_size=1` + GA + Liger/chunked logprob loss + `final_turn_keeps_tools=True`.
   - Test **`Qwen/Qwen3-8B`** at 16k with: (a) FSDP2 CPU optimizer offload, (b) 8-bit AdamW, (c) LoRA `r=64` fallback. Verify `compare.py` (`REPLICAS_MATCH`) + checkpoint save+resume.
-- [ ] **2.5 GRPO Engine Spike 3 — `veRL` + Ray (`W4` & optional 1-node `W2`, ~1–2 h, `jobs/grpo/spikes/spike_verl.sh`):**
+- [x] **2.5 GRPO Engine Spike 3 — `veRL` + Ray (`W4` & optional 1-node `W2`, ~1–2 h, `jobs/grpo/spikes/spike_verl.sh`):**
   - Isolated node-local venv: `veRL` + Ray + vLLM + FSDP2 CPU offload + `sdpa` (`use_remove_padding=False` unless FA2 built for `sm_120`).
   - Test **`Qwen/Qwen3-8B`** at 16k in (a) 2+2 disaggregated async mode AND (b) 1-node `W2` colocated HybridEngine mode (queue-starvation backup!). Verify `compare.py` + checkpoint save+resume.
 

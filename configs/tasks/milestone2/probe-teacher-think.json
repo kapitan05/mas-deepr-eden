@@ -1,0 +1,23 @@
+{
+  "id": "probe-teacher-think",
+  "cmd": "bash jobs/sft/probe_teacher_think.sh",
+  "shape": "W2",
+  "kind": "probe",
+  "priority": 90,
+  "profile": "qwen3-235b-think",
+  "env": {
+    "FILTER": "1",
+    "CONC": "16",
+    "CUTOFF_LEN": "20480",
+    "STUDENT_TOKENIZER": "Qwen/Qwen3-8B"
+  },
+  "requires": [],
+  "done_marker": "runs/probes/teacher-think/DONE",
+  "retries": 1,
+  "filler": false,
+  "timeout_min": 240,
+  "min_left_min": 120,
+  "min_tmp_gb": 200,
+  "cooldown_min": 10,
+  "note": "Milestone 2.2: Qwen3-235B-A22B-Thinking-2507-AWQ 50-Q teacher probe + gpt-oss-120b filter (Gate B)"
+}
