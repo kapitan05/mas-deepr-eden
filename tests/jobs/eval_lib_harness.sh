@@ -201,5 +201,19 @@ run_eval "$R" 0
 ORDER=$(awk '{print $1}' "$STUB_LOG/served.txt" | sed 's:.*/::' | tr '\n' ' ')
 check "8: served newest first ($ORDER)" [ "$ORDER" = "step-150 step-50 Qwen3-4B-Instruct-2507 " ]
 
+# 9. sourced inside a function (train_lib project_env -> mid-eval / post-train
+#    evals): globals declared in eval_lib must survive (2026-12-27 crash:
+#    LOCK_HB local -> "syntax error: operand expected" on the step path)
+load_in_fn() { . "$SRC/jobs/sft/eval_lib.sh"; }
+unset JUDGE_MIN_FREE_GB   # undo scenario 7: judge weights on the node again
+mkdir -p "$JUDGE_HF_HOME/hub/models--openai--gpt-oss-120b/snapshots"
+R=$REPO/runs/sft/r9; S=$(step r9 step-80)
+( PIDS=(); trap 'cleanup_pids "${PIDS[@]}"' EXIT
+  load_in_fn; trap eval_stop USR1 TERM
+  cd "$REPO"; eval_all "$R" 0 ) > "$T/out9.log" 2>&1; RC=$?
+check "9: sourced in a function: rc 0, scored + graded" \
+  [ "$RC" -eq 0 -a -f "$S/metrics.json" -a -f "$S/graded.json" ]
+check "9: no bash syntax error" bash -c "! grep -q 'syntax error' $T/out9.log"
+
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; tail -40 "$T/out.log"; }
 exit "$FAILS"
