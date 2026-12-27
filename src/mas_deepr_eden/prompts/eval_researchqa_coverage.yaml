@@ -1,0 +1,24 @@
+# ResearchQA rubric-coverage judge prompt, VERBATIM from DR-Tulu
+# agent/evaluation/research_qa_eval/compute_coverage.py build_prompt (commit 9d7b037).
+# Placeholders: {response} {questions} (questions joined by newline). Do not edit.
+source: rlresearch/dr-tulu@9d7b0371c085e9311ddec483ed39768c0bd9fe99:agent/evaluation/research_qa_eval/compute_coverage.py
+source_sha256: 936e05ae21c17e65e7abcdd780710fe9e69004fbfbb733a6a2e64d98ed74bbdf
+template: |-
+  Please judge the following questions based on the response below.
+  For each question, select one of the following ratings to indicate the extent to which the response addresses the question:
+  Not at all, Barely, Moderately, Mostly, Completely
+
+  Definitions:
+  - Not at all: *totally uninferable*
+  - Barely: *unmentioned but inferrable*
+  - Moderately: *mentioned but misses important details*
+  - Mostly: *mentioned but misses some details*
+  - Completely: *mentioned with sufficient details*
+
+  Only output one of the five phrases for each question, separated by newlines, and nothing else.
+
+  Response: {response}
+  Questions:
+  {questions}
+
+  Output:

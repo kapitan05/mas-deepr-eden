@@ -1,0 +1,236 @@
+#!/bin/bash
+# Exercises jobs/sft/eval_final.sh end to end with stubs: vLLM (tiny HTTP
+# server), python modules (preflight / generate / eval_final), MCP, venv.
+# Needs Linux bash >= 4.3 + python3 (df -BG); no GPU, no network.
+# Run: bash tests/jobs/eval_final_harness.sh
+set -uo pipefail
+unset HF_TOKEN HF_BACKUP_REPO WANDB_API_KEY TASK_DEADLINE   # never touch real services
+SRC=$(cd "$(dirname "$0")/../.." && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/final-harness.XXXXXX")
+export SLURM_JOB_ID=fharness$$ USER=${USER:-t}
+trap 'rm -rf "$T" /tmp/$USER-$SLURM_JOB_ID /tmp/$USER-fh-*' EXIT
+FAILS=0
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+check() { local msg=$1; shift; if "$@"; then ok "$msg"; else bad "$msg"; fi; }
+
+# -- stubs ----------------------------------------------------------------------
+STUB=$T/stub; export STUB_LOG=$T/stublog; mkdir -p "$STUB" "$STUB_LOG" "$T/.local/bin"
+cat > "$STUB/server.py" <<'EOF'
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data))); self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self): self._send({})
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self._send({"choices": [{"message": {"content": "OK"}}]})
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+cat > "$T/.local/bin/uv" <<'EOF'
+#!/bin/bash
+args=("$@"); port=""; model=""; tp=1
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [ "${args[$i]}" = serve ] && model=${args[$((i + 1))]}
+  [ "${args[$i]}" = --port ] && port=${args[$((i + 1))]}
+  [ "${args[$i]}" = --tensor-parallel-size ] && tp=${args[$((i + 1))]}
+done
+echo "$model gpu=$CUDA_VISIBLE_DEVICES tp=$tp hf=${HF_HOME:-} args=$*" >> "$STUB_LOG/served.txt"
+echo "$(basename "$TASK_LOCAL") $model args=$*" >> "$STUB_LOG/served-all.txt"
+exec python3 "$(dirname "$0")/../../stub/server.py" "$port"
+EOF
+cat > "$STUB/fakepy" <<'EOF'
+#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+argv = sys.argv[1:]
+if argv[:1] != ["-m"]:  # _profile.sh may call `$PY -m mas_deepr_eden.profiles`
+    sys.exit(1)
+module, rest = argv[1].rsplit(".", 1)[-1], argv[2:]
+log = Path(os.environ["STUB_LOG"])
+with (log / "calls.txt").open("a") as f:
+    f.write(f"{module} {' '.join(rest)}\n")
+def opt(name):
+    return rest[rest.index(name) + 1] if name in rest else None
+def sets():
+    return dict(rest[i + 1].split("=", 1) for i, a in enumerate(rest) if a == "--set")
+if module == "profiles":
+    sys.exit(1)  # -> stdlib fallback parser in _profile.sh
+if module == "preflight":
+    sys.exit(1 if "mcp" in rest and os.environ.get("STUB_MCP_FAIL") else 0)
+if module == "generate":
+    s = sets(); out = Path(s["out_dir"]); out.mkdir(parents=True, exist_ok=True)
+    bench = out.parent.name
+    if os.environ.get("STUB_GEN_SLEEP_SET") == bench:
+        signal.signal(signal.SIGUSR1, lambda *_: sys.exit(3))
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
+        time.sleep(60)
+    if os.environ.get("STUB_GEN_FAIL_SET") == bench:
+        sys.exit(2)
+    n = sum(1 for _ in open(s["prompts"]))
+    done = out / "done.jsonl"
+    have = sum(1 for _ in open(done)) if done.exists() else 0
+    with done.open("a") as f:
+        for i in range(have, n):
+            f.write(json.dumps({"question_id": f"{bench}{i}"}) + "\n")
+    sys.exit(0)
+if module == "eval_final":
+    cmd = rest[0]
+    if cmd == "build-sets":
+        out = Path(opt("--out-dir")); out.mkdir(parents=True, exist_ok=True)
+        for b in ("frames", "research_qa", "healthbench", "simpleqa"):
+            (out / f"{b}.jsonl").write_text("".join(f'{{"question_id":"{b}{i}"}}\n' for i in range(5)))
+        (out / "manifest.json").write_text("{}")
+        sys.exit(0)
+    if cmd == "grade":
+        bench = opt("--bench"); d = Path(opt("--bench-dir"))
+        if os.environ.get("STUB_GRADE_RC_SET") == bench:
+            sys.exit(int(os.environ["STUB_GRADE_RC"]))
+        n = sum(1 for _ in open(Path(opt("--sets-dir")) / f"{bench}.jsonl"))
+        (d / "per_question.jsonl").write_text("".join('{"score": 1}\n' for _ in range(n)))
+        (d / "results.json").write_text(json.dumps({"bench": bench, "n": n, "headline": 0.5, "metrics": {}}))
+        sys.exit(0)
+    if cmd == "summary":
+        root = Path(opt("--root")); root.mkdir(parents=True, exist_ok=True)
+        rows = sorted(p.parent.parent.name for p in root.glob("*/*/results.json"))
+        (root / "RESULTS.tsv").write_text("model\n" + "\n".join(sorted(set(rows))) + "\n")
+        sys.exit(0)
+if module == "hf_backup":
+    sys.exit(0)
+sys.exit(f"unknown module {module} {rest[:1]}")
+EOF
+chmod +x "$T/.local/bin/uv" "$STUB/fakepy"
+cat > "$STUB/mas_env.sh" <<'EOF'
+export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
+start_mcp() { sleep 600 & PIDS+=($!); MCP_URL=http://127.0.0.1:9/mcp; }
+EOF
+
+# -- environment as a task sees it ------------------------------------------
+export HOME=$T UV_CACHE_DIR=$T/uvc SRC MAS_ENV_SH=$STUB/mas_env.sh PY=$STUB/fakepy
+mkdir -p "$UV_CACHE_DIR" "$T/mas-deepr-eden/runs/data/benchmarks"
+REPO=$T/mas-deepr-eden
+export JUDGE_HF_HOME=$T/judge-hf   # "weights already on this node"
+mkdir -p "$JUDGE_HF_HOME/hub/models--openai--gpt-oss-120b/snapshots"
+export MIRROR_EVERY_S=3600
+export NODE_HF_HOME=$T/node-hf   # stands for /tmp/$USER-hf
+
+run_task() {  # run_task LOG [VAR=value...]: a fresh task process (own TASK_LOCAL)
+  local log=$1; shift
+  ( export TASK_LOCAL=/tmp/$USER-fh-$RANDOM CUDA_VISIBLE_DEVICES=${GPUS_UNDER_TEST:-0}
+    for kv in "$@"; do export "${kv?}"; done
+    exec bash "$SRC/jobs/sft/eval_final.sh" ) > "$T/$log" 2>&1
+}
+calls() { grep -c "$1" "$STUB_LOG/calls.txt" 2>/dev/null || true; }
+R=$REPO/runs/eval_final
+
+# 1. full run, base 4B: sets built, one policy + one judge server, 4 benches
+: > "$STUB_LOG/calls.txt"
+run_task out1.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
+check "1: rc 0" [ "$RC" -eq 0 ]
+check "1: sets built once" [ "$(calls 'eval_final build-sets')" -eq 1 ]
+for b in frames research_qa healthbench simpleqa; do
+  check "1: $b GEN_DONE + results on home" test -f "$R/base-4b/$b/gen/GEN_DONE" -a -s "$R/base-4b/$b/results.json"
+done
+check "1: DONE + MODEL ident" bash -c "test -f $R/base-4b/DONE && grep -q 'Qwen/Qwen3-4B-Instruct-2507|qwen3-4b-nothink' $R/base-4b/MODEL"
+check "1: policy served once, profile flags" [ "$(grep -c '^Qwen/Qwen3-4B-Instruct-2507 gpu=0 tp=1' "$STUB_LOG/served.txt")" -eq 1 ]
+check "1: tool parser from profile" grep -q -- '--tool-call-parser hermes' "$STUB_LOG/served.txt"
+check "1: judge served once, node-local weights" [ "$(grep -c "^openai/gpt-oss-120b gpu=0 tp=1 hf=$JUDGE_HF_HOME" "$STUB_LOG/served.txt")" -eq 1 ]
+check "1: generate x4 with eval config + concurrency" [ "$(grep -c 'generate --config .*eval_gen.yaml.*concurrency=32' "$STUB_LOG/calls.txt")" -eq 4 ]
+check "1: grade x4 with --wandb + judge url" [ "$(grep -c 'eval_final grade .*judge_base_url=http.*--wandb' "$STUB_LOG/calls.txt")" -eq 4 ]
+check "1: RESULTS.tsv lists the model" grep -q '^base-4b$' "$R/RESULTS.tsv"
+
+# 2. rerun: nothing left -> no server, no generate, still rc 0
+: > "$STUB_LOG/served.txt"; : > "$STUB_LOG/calls.txt"
+run_task out2.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
+check "2: rc 0, nothing served" [ "$RC" -eq 0 -a ! -s "$STUB_LOG/served.txt" ]
+check "2: no generate / grade" [ "$(calls generate)" -eq 0 -a "$(calls 'eval_final grade')" -eq 0 ]
+
+# 3. same label, other model -> refused
+run_task out3.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-8b-think; RC=$?
+check "3: other model under same label refused (rc 2)" [ "$RC" -eq 2 ]
+check "3: says why" grep -q "holds runs of" "$T/out3.log"
+
+# 4. USR1 during generation of healthbench -> rc 75, partial kept, no judge
+: > "$STUB_LOG/served.txt"
+( export TASK_LOCAL=/tmp/$USER-fh-4 CUDA_VISIBLE_DEVICES=0 MODEL_LABEL=stop-4b \
+    TASK_PROFILE=qwen3-4b-nothink STUB_GEN_SLEEP_SET=healthbench
+  exec bash "$SRC/jobs/sft/eval_final.sh" ) > "$T/out4.log" 2>&1 &
+TP=$!
+for _ in $(seq 60); do grep -q "healthbench: generating" "$T/out4.log" && break; sleep 1; done
+sleep 2; START=$(date +%s); kill -USR1 "$TP"; wait "$TP"; RC=$?
+check "4: rc 75 (resume later)" [ "$RC" -eq 75 ]
+check "4: stopped within 30 s" [ $(( $(date +%s) - START )) -lt 30 ]
+check "4: earlier benches mirrored" test -f "$R/stop-4b/frames/gen/GEN_DONE" -a -f "$R/stop-4b/research_qa/gen/GEN_DONE"
+check "4: healthbench not marked done" test ! -f "$R/stop-4b/healthbench/gen/GEN_DONE"
+check "4: no judge after stop" bash -c "! grep -q '^openai/gpt-oss' $STUB_LOG/served.txt"
+check "4: no DONE" test ! -f "$R/stop-4b/DONE"
+run_task out4b.log MODEL_LABEL=stop-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
+check "4: resume completes (rc 0, DONE)" [ "$RC" -eq 0 -a -f "$R/stop-4b/DONE" ]
+check "4: resume skipped finished benches" [ "$(grep -c 'generating' "$T/out4b.log")" -eq 2 ]
+
+# 5. policy dies on research_qa (generate rc 2) -> rc 1; frames still graded
+run_task out5.log MODEL_LABEL=fail-4b TASK_PROFILE=qwen3-4b-nothink STUB_GEN_FAIL_SET=research_qa; RC=$?
+check "5: rc 1" [ "$RC" -eq 1 ]
+check "5: frames graded, research_qa not" test -s "$R/fail-4b/frames/results.json" -a ! -e "$R/fail-4b/research_qa/results.json"
+check "5: later benches not started" test ! -e "$R/fail-4b/healthbench/gen"
+
+# 6. grading says generation unusable (rc 2 suspect) -> gen moved aside, rerun regenerates
+run_task out6.log MODEL_LABEL=sus-4b TASK_PROFILE=qwen3-4b-nothink STUB_GRADE_RC_SET=simpleqa STUB_GRADE_RC=2; RC=$?
+check "6: rc 1" [ "$RC" -eq 1 ]
+check "6: gen moved aside on home" bash -c "ls -d $R/sus-4b/simpleqa/gen.bad-* >/dev/null 2>&1 && test ! -e $R/sus-4b/simpleqa/gen"
+: > "$STUB_LOG/calls.txt"
+run_task out6b.log MODEL_LABEL=sus-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
+check "6: rerun regenerates simpleqa only, rc 0" [ "$RC" -eq 0 -a "$(calls generate)" -eq 1 ]
+
+# 7. teacher TP=2: both GPUs for the policy, node-local weights; judge on gpu 0
+: > "$STUB_LOG/served.txt"
+GPUS_UNDER_TEST=0,1 run_task out7.log MODEL_LABEL=teacher TASK_PROFILE=qwen3-235b-nothink BENCHES=frames; RC=$?
+check "7: rc 0" [ "$RC" -eq 0 ]
+check "7: policy tp=2 on gpus 0,1, /tmp weights" grep -q "^QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ gpu=0,1 tp=2 hf=$NODE_HF_HOME " "$STUB_LOG/served.txt"
+check "7: judge on gpu 0" grep -q "^openai/gpt-oss-120b gpu=0 tp=1" "$STUB_LOG/served.txt"
+run_task out7b.log MODEL_LABEL=teacher2 TASK_PROFILE=qwen3-235b-nothink BENCHES=frames; RC=$?
+check "7: TP=2 on one GPU refused (rc 2)" [ "$RC" -eq 2 ]
+
+# 8. little time left before the judge -> rc 75, generation kept
+run_task out8.log MODEL_LABEL=late-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=frames TASK_DEADLINE=$(( $(date +%s) + 600 )); RC=$?
+check "8: rc 75, gen done, no results" [ "$RC" -eq 75 -a -f "$R/late-4b/frames/gen/GEN_DONE" -a ! -e "$R/late-4b/frames/results.json" ]
+check "8: log says grading next time" grep -q "grading next time" "$T/out8.log"
+
+# 9. MODEL_FILE: missing -> 75 (not ready); weights dir -> served by path
+run_task out9.log MODEL_LABEL=sft-4b TASK_PROFILE=qwen3-4b-nothink MODEL_FILE=runs/sft/q/FINAL_MODEL; RC=$?
+check "9: missing MODEL_FILE -> rc 75" [ "$RC" -eq 75 ]
+mkdir -p "$REPO/runs/sft/q/evals/step-335"; touch "$REPO/runs/sft/q/evals/step-335/model.safetensors"
+echo "runs/sft/q/evals/step-335" > "$REPO/runs/sft/q/FINAL_MODEL"
+: > "$STUB_LOG/served.txt"
+run_task out9b.log MODEL_LABEL=sft-4b TASK_PROFILE=qwen3-4b-nothink MODEL_FILE=runs/sft/q/FINAL_MODEL BENCHES=simpleqa; RC=$?
+check "9: rc 0, weights dir served" [ "$RC" -eq 0 ] && grep -q "^$REPO/runs/sft/q/evals/step-335 gpu=0" "$STUB_LOG/served.txt"
+check "9: served path check" grep -q "^$REPO/runs/sft/q/evals/step-335 gpu=0" "$STUB_LOG/served.txt"
+
+# 10. LIMIT smoke: truncated sets, no W&B, DONE
+: > "$STUB_LOG/calls.txt"
+run_task out10.log MODEL_LABEL=smoke-4b TASK_PROFILE=qwen3-4b-nothink LIMIT=2; RC=$?
+check "10: rc 0 + DONE" [ "$RC" -eq 0 -a -f "$R/smoke-4b/DONE" ]
+check "10: 2 questions graded" [ "$(wc -l < "$R/smoke-4b/frames/per_question.jsonl")" -eq 2 ]
+check "10: no --wandb in smoke" bash -c "! grep -q -- '--wandb' $STUB_LOG/calls.txt"
+
+# 11. MCP broken -> rc 1 before any question (policy served, no generate)
+: > "$STUB_LOG/calls.txt"
+run_task out11.log MODEL_LABEL=mcp-4b TASK_PROFILE=qwen3-4b-nothink STUB_MCP_FAIL=1; RC=$?
+check "11: rc 1, no generate" [ "$RC" -eq 1 -a "$(calls generate)" -eq 0 ]
+
+# 12. no stray processes: every stub server of the runs is gone
+sleep 1
+LEFT=$(pgrep -f "$STUB/server.py" | tr '\n' ' ')
+for p in $LEFT; do  # which run leaked it: its port -> the served.txt line
+  port=$(tr '\0' ' ' < /proc/$p/cmdline | awk '{print $NF}')
+  echo "leftover pid $p port $port: $(grep -h -- "--port $port" "$STUB_LOG/served-all.txt" | cut -c1-60)"
+done
+check "12: no stub servers left" [ -z "$LEFT" ]
+
+echo
+[ "$FAILS" -eq 0 ] && echo "ALL OK" || echo "$FAILS FAILED"
+[ "$FAILS" -eq 0 ]
