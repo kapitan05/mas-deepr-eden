@@ -16,9 +16,12 @@
     "GRPO_MAX_CONCURRENT_ROLLOUTS": "16",
     "GRPO_MEMORY_MODE": "lora",
     "GRPO_MIRROR_MODE": "off",
-    "GRPO_HEALTH_MIN_ROLLOUTS": "16"
+    "GRPO_HEALTH_MIN_ROLLOUTS": "16",
+    "GRPO_HF_PUSH": "0"
   },
-  "requires": ["runs/data/rl/rl_prompts_stage1.jsonl"],
+  "requires": [
+    "runs/data/rl/rl_prompts_stage1.jsonl"
+  ],
   "done_marker": "runs/grpo/grpo-smoke-8b-think-w2/DONE",
   "retries": 1,
   "timeout_min": 240,

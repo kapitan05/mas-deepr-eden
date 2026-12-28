@@ -36,7 +36,8 @@ cat > "$STUB/fakepy" <<'EOF'
 #!/bin/bash
 case "$*" in
   *run_mcp_server.py*) exec python3 -c "import time; time.sleep(3600)" "mcp-stub-$HOME" ;;
-  *mas_deepr_eden.sft.preflight*|*mas_deepr_eden.sft.hf_backup*) exit 0 ;;
+  *mas_deepr_eden.sft.preflight*) exit 0 ;;
+  *mas_deepr_eden.sft.hf_backup*) echo "hf $*" >> "$STUB_LOG/hf.txt"; exit 0 ;;
   *"import trl, vllm"*) echo "trl 1.20.0 vllm 0.34.0"; exit 0 ;;
   *fsdp2_accelerate_yaml*) printf 'fsdp_version: 2\nfsdp_offload_params: true\n'; exit 0 ;;
 esac
@@ -308,6 +309,18 @@ check "15b: resumed from step $STOPPED" grep -q "^start=$STOPPED " "$STUB_LOG/tr
 rm -rf "$H" "$T/nodeS"
 run_single t16 CUDA_VISIBLE_DEVICES=0; wait "$SPID"; RC=$?
 check "16: one GPU -> rc 1 (got $RC)" [ "$RC" = 1 ]
+
+# 18. HF backup: pushed by default when token + repo set; GRPO_HF_PUSH=0 (smokes) pushes nothing
+rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/hf.txt"
+run_single t18 HF_TOKEN=fake HF_BACKUP_REPO=own/runs; wait "$SPID"; RC=$?
+check "18: push on: rc 0 (got $RC)" [ "$RC" = 0 ]
+check "18: push on: weights -> own/grpo-h step-4" grep -q -- "--repo own/grpo-h --repo-type model --path-in-repo step-4" "$STUB_LOG/hf.txt"
+check "18: push on: ON_HF marker" test -f "$H/evals/step-4/ON_HF"
+rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/hf.txt"
+run_single t18b HF_TOKEN=fake HF_BACKUP_REPO=own/runs GRPO_HF_PUSH=0; wait "$SPID"; RC=$?
+check "18b: push off: rc 0 (got $RC)" [ "$RC" = 0 ]
+check "18b: push off: no hf_backup call" test ! -s "$STUB_LOG/hf.txt"
+check "18b: push off: no ON_HF, export still READY" test ! -e "$H/evals/step-4/ON_HF" -a -f "$H/evals/step-4/READY"
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL OK"; else echo "$FAILS FAILED"; fi

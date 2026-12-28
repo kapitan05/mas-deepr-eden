@@ -35,6 +35,9 @@ export GRPO_PROFILE=${GRPO_PROFILE:-qwen3-8b-think}
 # weights stay node-local (as the 8B eval/gen tasks): 16 GB per model, not home quota
 export HF_HOME=${GRPO_HF_HOME:-/tmp/$USER-hf}
 repo_path() { case "$1" in /*) echo "$1" ;; runs/*) echo "$REPO/$1" ;; *) echo "$1" ;; esac; }
+# GRPO_HF_PUSH=0 (smokes): no weight/run push to the HF backup repos (.env sets
+# HF_BACKUP_REPO; free plan = 100 GB private, one 8B snapshot = 16 GB)
+if [ "${GRPO_HF_PUSH:-1}" = 0 ]; then HF_BACKUP_REPO=; HF_MODEL_REPO=; fi
 RUN=$GRPO_RUN
 . "$SRC/jobs/grpo/grpo_lib.sh"   # HOME_OUT=runs/grpo/$RUN, NODE_OUT=/tmp/$USER-grpo/$RUN
 . "$SRC/jobs/sft/_profile.sh"
