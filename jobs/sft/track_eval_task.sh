@@ -20,7 +20,7 @@ PROFILE=${MODEL_PROFILE:-${TASK_PROFILE:-}}
 [ -n "$PROFILE" ] || { echo "track_eval: TASK_PROFILE required"; exit 2; }
 load_profile_vars "$PROFILE" || exit 2
 RUN=${RUN:-qwen3-8b-think}
-SFT_OUT=$REPO/runs/sft/$RUN
+SFT_OUT=$(abs "${RUN_DIR:-runs/sft/$RUN}")   # RUN_DIR: e.g. runs/grpo/<run> (GRPO exports)
 export EVAL_DATA_DIR=$(abs "${DATA_DIR:-runs/data/sft-8b-think}")   # validation records (probe)
 BASE_MODEL=${BASE_MODEL:-$PROFILE_MODEL_ID}
 [ -d "$SFT_OUT/evals" ] || { echo "track_eval: no $SFT_OUT/evals"; exit 2; }
