@@ -170,3 +170,54 @@ def test_cap_given_but_no_telemetry_refuses(tmp_path: Path) -> None:
     assert any("at_cap_pct missing" in r for r in summary["reasons"])
     # without a cap (old callers) the check is skipped
     assert run(d, cutoff=20480)[0] == 0
+
+
+def _timed_telemetry(d: Path, rows: list[dict[str, Any]]) -> None:
+    (d / "telemetry").mkdir()
+    (d / "telemetry" / "llm_calls.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows)
+    )
+
+
+def _call(minute: float, **over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "ts": f"2026-12-28T01:{int(minute):02d}:{int(minute % 1 * 60):02d}+00:00",
+        "latency_s": 30.0,
+        "phase": "sft_generate",
+        "model_key": "teacher",
+        "role": "browser",
+        "output_tokens": 900,
+    }
+    row.update(over)
+    return row
+
+
+def test_speed_comes_from_the_teacher_call_window(tmp_path: Path) -> None:
+    # job wall time (download, filter) made the report's q/h 20: below the floor
+    d = _probe_dir(tmp_path, _report(q_per_hour=20.0))
+    # first call starts 01:00:00 (ends 01:00:30), last ends 01:30:00 -> 0.5 h
+    _timed_telemetry(d, [_call(0.5), _call(15), _call(30)])
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 0, summary["reasons"]
+    assert summary["gen_window_h"] == 0.5
+    assert summary["q_per_hour"] == 98.0  # 49 done / 0.5 h
+    assert summary["q_per_hour_report"] == 20.0
+
+
+def test_judge_calls_do_not_count(tmp_path: Path) -> None:
+    d = _probe_dir(tmp_path, _report(q_per_hour=20.0))
+    judge = {"phase": "sft_filter", "model_key": "judge", "output_tokens": 8192}
+    rows = [_call(0.5), _call(30)] + [_call(55, **judge) for _ in range(5)]
+    _timed_telemetry(d, rows)
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 0, summary["reasons"]
+    assert summary["gen_window_h"] == 0.5 and summary["at_cap_pct"] == 0.0
+
+
+def test_slow_generation_window_still_refuses(tmp_path: Path) -> None:
+    d = _probe_dir(tmp_path, _report(q_per_hour=500.0))
+    # 49 questions over 01:00 -> 01:59:30 (~1 h): ~49 q/h < 60
+    _timed_telemetry(d, [_call(0.5), _call(59.5)])
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 3
+    assert any(r.startswith("q_per_hour=") for r in summary["reasons"])

@@ -11,7 +11,11 @@ Reads the teacher probe report (``<probe-dir>/probe_report.json``, written by
                      probe questions (the pool is v2-kept questions only)
     length           rows lost at the training cutoff <= ``max_over_cutoff_pct``
     speed            >= ``min_q_per_hour`` (below: generation of the whole pool
-                     takes too long for the schedule; a human decides)
+                     takes too long for the schedule; a human decides). Measured
+                     over the teacher-call window in telemetry/llm_calls.jsonl
+                     (first call start -> last call end), not the probe job's
+                     wall time, which also holds env setup, the teacher weight
+                     download (~40 min on a fresh node) and the judge filter.
 
 Pass -> ``APPROVED`` (JSON: decision, metrics, thresholds, projected generation
 hours) and exit 0. Fail -> ``GATE_FAILED.json`` (the reasons) and exit 3.
@@ -67,8 +71,10 @@ class GateMetrics(BaseModel):
     think_presence_pct: float | None = None
     question_yield: float | None = None
     over_cutoff_pct: float | None = None
-    q_per_hour: float | None = None
-    at_cap_pct: float | None = None  # % of LLM calls with output >= max_tokens
+    q_per_hour: float | None = None  # generation window (teacher calls)
+    q_per_hour_report: float | None = None  # probe_report: whole job wall time
+    gen_window_h: float | None = None
+    at_cap_pct: float | None = None  # % of teacher calls with output >= max_tokens
     llm_calls: int = 0
     source_yield: dict[str, float] = {}
     probe_blockers: list[str] = []  # probe_report's own verdict (informational)
@@ -107,6 +113,7 @@ def read_metrics(report: dict[str, Any], cutoff: int) -> GateMetrics:
         question_yield=_num(fs.get("question_yield")),
         over_cutoff_pct=_num(lost.get(str(cutoff))),
         q_per_hour=_num(report.get("q_per_hour")),
+        q_per_hour_report=_num(report.get("q_per_hour")),
         source_yield={
             str(k): float(v)
             for k, v in (fs.get("source_yield") or {}).items()
@@ -149,8 +156,15 @@ def check(m: GateMetrics, th: GateThresholds) -> list[str]:
     return r
 
 
+def _is_teacher(row: dict[str, Any]) -> bool:
+    # rows without these keys (older telemetry) count as teacher calls
+    return row.get("model_key", "teacher") == "teacher" and row.get(
+        "phase", "sft_generate"
+    ) in ("sft_generate", None)
+
+
 def at_cap_stats(telemetry: Path, max_tokens: int) -> tuple[float | None, int]:
-    """(% of answered LLM calls whose output reached ``max_tokens``, calls)."""
+    """(% of answered teacher calls whose output reached ``max_tokens``, calls)."""
     calls = at_cap = 0
     with telemetry.open(encoding="utf-8") as f:
         for line in f:
@@ -158,12 +172,37 @@ def at_cap_stats(telemetry: Path, max_tokens: int) -> tuple[float | None, int]:
                 row = json.loads(line)
             except ValueError:
                 continue
-            out = row.get("output_tokens") if isinstance(row, dict) else None
+            if not isinstance(row, dict) or not _is_teacher(row):
+                continue
+            out = row.get("output_tokens")
             if not isinstance(out, int) or out <= 0:
                 continue
             calls += 1
             at_cap += out >= max_tokens
     return (round(100.0 * at_cap / calls, 2) if calls else None), calls
+
+
+def gen_window_hours(telemetry: Path) -> float | None:
+    """Hours from the first teacher call's start to the last one's end."""
+    start = end = None
+    with telemetry.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or not _is_teacher(row):
+                continue
+            try:
+                ts = datetime.fromisoformat(str(row["ts"])).timestamp()
+            except (KeyError, ValueError):
+                continue
+            lat = _num(row.get("latency_s")) or 0.0
+            start = ts - lat if start is None else min(start, ts - lat)
+            end = ts if end is None else max(end, ts)
+    if start is None or end is None or end <= start:
+        return None
+    return (end - start) / 3600.0
 
 
 def count_lines(path: Path) -> int:
@@ -186,9 +225,18 @@ def decide(
         raise ValueError(f"{report_path}: not a JSON object")
     th = thresholds or GateThresholds()
     m = read_metrics(report, cutoff)
+    tel = report_path.parent / "telemetry" / "llm_calls.jsonl"
+    if tel.is_file():
+        hours = gen_window_hours(tel)
+        if hours and m.questions_done:
+            m = m.model_copy(
+                update={
+                    "q_per_hour": round(m.questions_done / hours, 1),
+                    "gen_window_h": round(hours, 3),
+                }
+            )
     reasons = check(m, th)
     if max_tokens is not None:
-        tel = report_path.parent / "telemetry" / "llm_calls.jsonl"
         if tel.is_file():
             pct, n = at_cap_stats(tel, max_tokens)
             m = m.model_copy(update={"at_cap_pct": pct, "llm_calls": n})
@@ -252,6 +300,8 @@ def run(
         "reasons": d.reasons,
         "projected_gen_hours": d.projected_gen_hours,
         "q_per_hour": d.metrics.q_per_hour,
+        "q_per_hour_report": d.metrics.q_per_hour_report,
+        "gen_window_h": d.metrics.gen_window_h,
         "question_yield": d.metrics.question_yield,
         "at_cap_pct": d.metrics.at_cap_pct,
     }
