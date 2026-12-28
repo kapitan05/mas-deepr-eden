@@ -59,6 +59,13 @@ cat > "$T/.local/bin/nvidia-smi" <<'EOF'
 #!/bin/bash
 echo 40000
 EOF
+cat > "$T/.local/bin/lfs" <<'EOF'
+#!/bin/bash
+# home usage in KB from $HOME/lfs_kb (default 10 GB), lfs quota -u layout
+kb=$(cat "$HOME/lfs_kb" 2>/dev/null || echo 10485760)
+printf 'Disk quotas for usr x (uid 1):\n      Filesystem  kbytes   quota   limit   grace   files   quota   limit   grace\n'
+printf '      /mnt/evafs %s       0       0       -  1000       0       0       -\n' "$kb"
+EOF
 cat > "$T/.local/bin/cp" <<EOF
 #!/bin/bash
 case "\$*" in *"/resume/"*".part"*) sleep "\${STUB_CP_SLEEP:-0}" ;; esac
@@ -413,6 +420,23 @@ sys.exit(0 if d['stress_rows']==2 and min(d['stress_tokens_est'])>=1000 and d['r
 check "T6: A/B data logged in events" grep -q 'A/B data: {.*"stress_rows": 2' "$H6/events.log"
 : > "$STUB_LOG/lf_calls.txt"; task train_task.sh t6b.log "${TR6[@]}"; RC=$?
 check "T6: rerun -> rc 0 at once, nothing run" bash -c "[ $RC -eq 0 ] && grep -q 'AB_DONE already' $T/t6b.log && [ ! -s $STUB_LOG/lf_calls.txt ]"
+# T7. home quota near the hard limit: exports first. Copy mode; once the first home
+# checkpoint copy exists, usage jumps to 215 GB: the next export deletes that copy
+# to make room, later copies are skipped, training + all exports still finish.
+H7=$R/runs/sft/quota; rm -f "$T/lfs_kb"
+( while [ ! -e "$T/stop-q" ]; do
+    compgen -G "$H7/resume/checkpoint-*/COMPLETE" > /dev/null && { echo 225443840 > "$T/lfs_kb"; break; }
+    sleep 0.1; done ) &
+QS=$!
+task train_task.sh t7.log TASK_PROFILE=qwen3-8b-think GLOBAL_BATCH=8 WATCH_S=1 CKPT_QUIET_S=1 AB=0 RESUME_TEST=0 \
+  RUN=quota MIRROR_MODE=copy MIRROR_EVERY_S=0 STUB_STEP_S=0.3 DATA_CHECK=0 DATA_DIR=runs/data/sft-8b-think \
+  NODE_OUT=$T/node/quota; RC=$?
+touch "$T/stop-q"; wait "$QS" 2>/dev/null; rm -f "$T/lfs_kb"
+check "T7: rc 0 + TRAIN_DONE under quota pressure" bash -c "[ $RC -eq 0 ] && [ -f $H7/TRAIN_DONE ]"
+check "T7: home copy deleted to make room for an export" grep -q "home quota: home checkpoint copy deleted to make room for the step-" "$H7/events.log"
+check "T7: later home copies skipped" grep -q "home quota: no home copy of checkpoint-" "$H7/events.log"
+check "T7: epochs 1, 3 + final exported" bash -c "[ -f $H7/evals/epoch-1 ] && [ -f $H7/evals/epoch-3 ] && [ -f $H7/evals/step-50/READY ]"
+check "T7: no export failed" bash -c "! grep -q 'export step-.* FAILED' $H7/events.log"
 
 # == track_eval_task ================================================================
 EV=(TASK_PROFILE=qwen3-8b-think MAS_ENV_SH=$STUB/mas_env.sh EVAL_LIB_SH=$STUB/eval_lib.sh)

@@ -48,6 +48,11 @@ WATCH_S=${WATCH_S:-60}; AB_TIMEOUT_S=${AB_TIMEOUT_S:-1500}; CKPT_QUIET_S=${CKPT_
 LOGGING_STEPS=${LOGGING_STEPS:-5}            # = config logging_steps
 LF_REV=${LF_REV:-885a4ca}                    # render + loss mask verified (ledger P1)
 HF_MODEL_REPO=${HF_MODEL_REPO:-${HF_BACKUP_REPO:+${HF_BACKUP_REPO%%/*}/sft-$RUN}}
+# Home quota (Eden project 1638: 200 GB soft with 1 week grace, 220 GB hard).
+# An 8B run holds one ~112 GB checkpoint copy + 16 GB epoch exports: exports
+# come first (a lost export = a lost candidate model); the checkpoint copy only
+# protects a node switch, the node keeps its own checkpoint.
+HOME_HARD_GB=${HOME_HARD_GB:-220}; HOME_MARGIN_GB=${HOME_MARGIN_GB:-8}
 NPROC=${NPROC:-$(awk -F, '{print NF}' <<< "${CUDA_VISIBLE_DEVICES:-0,1}")}
 JOB_T0=$(date +%s)
 PHASE=start; STOPPED=0; BG_PID=; TPID=; WATCH_PID=
@@ -150,9 +155,24 @@ restore_from_home() {  # newest home copy -> node, if the node has none or an ol
   return 0
 }
 
+home_used_gb() {  # home usage in whole GB (user quota on /mnt/evafs); empty if unknown
+  timeout 60 lfs quota -u "$USER" /mnt/evafs 2>/dev/null \
+    | awk '$1 == "/mnt/evafs" { gsub(/\*/, "", $2); if ($2 ~ /^[0-9]+$/) printf "%d\n", $2 / 1048576 + 1; exit }'
+}
+fits_home() {  # fits_home NEED_GB: used + NEED <= hard - margin (unknown usage: yes)
+  local u; u=$(home_used_gb)
+  [ -z "$u" ] && return 0
+  [ $((u + $1)) -le $((HOME_HARD_GB - HOME_MARGIN_GB)) ]
+}
+
 export_ckpt() {  # export_ckpt SRC STEP: bf16 weights + tokenizer -> evals/step-N
-  local d=$HOME_OUT/evals/step-$2
+  local d=$HOME_OUT/evals/step-$2 need
   [ -f "$d/READY" ] && return 0
+  need=$(du -sc --block-size=1G "$1"/*.safetensors 2>/dev/null | tail -1 | cut -f1)
+  if ! fits_home "${need:-0}" && compgen -G "$HOME_OUT/resume/checkpoint-*" > /dev/null; then
+    rm -rf "$HOME_OUT"/resume/checkpoint-*
+    event "home quota: home checkpoint copy deleted to make room for the step-$2 export (${need} GB; the node keeps its checkpoint)"
+  fi
   mkdir -p "$d"
   timeout -s KILL 1800 cp "$1"/*.safetensors "$d"/ || { event "export step-$2 FAILED"; return 1; }
   cp "$1"/*.json "$1"/*.txt "$1"/*.jinja "$d"/ 2>/dev/null
@@ -175,6 +195,11 @@ mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old;
   rm -rf "$HOME_OUT/resume/$n.part"
   if [ "${MIRROR_MODE:-copy}" = replace ]; then
     local x; for x in "$HOME_OUT"/resume/checkpoint-*; do [ -e "$x" ] && rm -rf "$x"; done
+  fi
+  local need; need=$(du -s --block-size=1G "$1" 2>/dev/null | cut -f1)
+  if ! fits_home "${need:-0}"; then
+    event "home quota: no home copy of $n (needs ${need} GB, home $(home_used_gb) of ${HOME_HARD_GB} GB hard; the node keeps its checkpoint)"
+    return 1
   fi
   if timeout -s KILL 3600 cp -r "$1" "$HOME_OUT/resume/$n.part" \
       && touch "$HOME_OUT/resume/$n.part/COMPLETE" && mv "$HOME_OUT/resume/$n.part" "$HOME_OUT/resume/$n"; then
