@@ -285,7 +285,7 @@ check "13: vLLM on gpu 0, DP=1" grep -q -- "^gpu=0 args=serve Qwen/Qwen3-8B .*--
 check "13: learner gpu 1, lora, 1 learner, local url" grep -q "url=http://127.0.0.1:[0-9]* .* gpus=1 mode=lora nl=1" "$STUB_LOG/train.txt"
 check "13: accelerate 1 process, no multi_gpu" grep -q -- "--num_processes 1 --main_process_port [0-9]* --mixed_precision bf16 -m" "$STUB_LOG/accelerate.txt"
 check "13: DONE + eval export" test -f "$H/DONE" -a -f "$H/evals/step-4/READY"
-check "13: servers stopped" bash -c "! pgrep -f '[s]tub/server.py' >/dev/null"
+check "13: servers stopped" bash -c "! pgrep -f '$STUB/[s]erver.py' >/dev/null"
 
 # 14. W2: vLLM dies mid-run -> learner stopped (saves) -> failure, not a silent 75
 rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/train.txt"

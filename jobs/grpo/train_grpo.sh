@@ -206,7 +206,8 @@ mirror_all() {  # serialized: the periodic loop and the final call never overlap
     done
     [ -s "$NODE_OUT/run_config.json" ] && cp "$NODE_OUT/run_config.json" "$HOME_OUT/run_config.json"
     if [ "$MIRROR_MODE" = full ]; then
-      grpo_mirror_state || true
+      # --quiet: a checkpoint must be CKPT_QUIET_S old (the final call sets 0)
+      grpo_mirror_state --quiet || true
     else  # telemetry/status/rubrics only: no checkpoint qualifies
       grpo_mirror_state "$NODE_OUT/.no-checkpoint" || true
     fi

@@ -294,6 +294,12 @@ grpo_start_mcp_with_watchdog() {  # grpo_start_mcp_with_watchdog PY_BIN MAS_DIR 
   return 0
 }
 
+_grpo_alive() {  # _grpo_alive PID: running (an exited, unreaped child is not)
+  local s
+  s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ') || return 1
+  case $s in ''|Z*) return 1 ;; esac
+}
+
 grpo_stop_mcp() {
   kill "${GRPO_WATCHDOG_PID:-}" 2>/dev/null || true
   wait "${GRPO_WATCHDOG_PID:-}" 2>/dev/null || true
@@ -302,9 +308,12 @@ grpo_stop_mcp() {
     cur_pid=$(cat "$GRPO_MCP_PID_FILE" 2>/dev/null || true)
     rm -f "$GRPO_MCP_PID_FILE"
   fi
+  local i
   for p in "$cur_pid" "${GRPO_MCP_PID:-}"; do
     [ -n "$p" ] || continue
     kill "$p" 2>/dev/null || true
+    for i in $(seq 20); do _grpo_alive "$p" || break; sleep 0.5; done
+    _grpo_alive "$p" && kill -9 "$p" 2>/dev/null   # hung server (10 s): never block the job end
     wait "$p" 2>/dev/null || true
   done
   GRPO_WATCHDOG_PID=""
