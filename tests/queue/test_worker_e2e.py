@@ -539,3 +539,29 @@ def test_w4_parked_task_grace_then_fix_merges_back(
     assert (o / "big.1").read_text().split() == ["1", "2"]
     ev = "\n".join(board.tail_events(80))
     assert "W4 task big ready: lanes stop 0 task(s), merge back" in ev
+
+
+def test_idle_hold_while_prerequisite_missing(board: Board) -> None:
+    """IDLE_HOLD_MIN: an idle lane stays while a regular task waits on a missing
+    prerequisite, runs it once the file appears, then exits (nothing pending)."""
+    write_config(board, IDLE_EXIT_MIN="0.05", IDLE_HOLD_MIN="2")
+    o = board.repo / "out"
+    add_task(board, id="later", requires=["out/export.done"], cmd=f"touch {o}/ran")
+    p = start(board, "401")
+    time.sleep(8)  # well past IDLE_EXIT_MIN (3 s): held for the blocked task
+    assert p.poll() is None
+    (o / "export.done").touch()
+    wait(p, board, timeout=60)
+    assert (o / "ran").exists() and status(board, "later") == "done"
+
+
+def test_idle_hold_ignores_other_shapes_and_fillers(board: Board) -> None:
+    """Only regular tasks this lane could run count: a blocked W4 task (W2 job)
+    or a blocked filler does not hold the lane."""
+    write_config(board, IDLE_EXIT_MIN="0.05", IDLE_HOLD_MIN="-1")
+    add_task(board, id="big", shape="W4", requires=["out/never"], cmd="true")
+    add_task(board, id="fill", filler=True, requires=["out/never"], cmd="true")
+    t0 = time.time()
+    p = start(board, "402")
+    wait(p, board, timeout=40)
+    assert time.time() - t0 < 30

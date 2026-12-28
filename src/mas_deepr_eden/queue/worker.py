@@ -15,10 +15,12 @@ jobs/worker/worker.sbatch starts). Roles:
   multi  one node's part of a W4 task (keeper: srun -N2 --ntasks-per-node=1).
 A lane never exits because a task failed or ended early: it takes the next
 ready task; with nothing ready it waits GRACE_MIN while a parked task may get a
-fix (else IDLE_EXIT_MIN), and while idle it re-execs itself on newer worker
-code. Filler tasks (backlog work, e.g. extra data generation) keep lanes busy
-when nothing regular is ready, and yield: a filler gets USR1 (reason "yield",
-no attempt used) as soon as a ready regular task needs its GPUs. Tasks get
+fix, IDLE_HOLD_MIN while a task for it waits on a prerequisite or cooldown
+(-1: until the job's end), else IDLE_EXIT_MIN, and while idle it re-execs
+itself on newer worker code. Filler tasks (backlog work, e.g. extra data
+generation) keep lanes busy when nothing regular is ready, and yield: a filler
+gets USR1 (reason "yield", no attempt used) as soon as a ready regular task
+needs its GPUs. Tasks get
 USR1 (leader only) STOP_MARGIN_S before the job ends, then SIGTERM / SIGKILL
 to their process group. GPUs are handed on only after every process of the ended
 task is gone (its group, and strays found by their TASK_LOCAL). Home I/O errors
@@ -516,6 +518,30 @@ class Worker:
         self.event(f"end {t.id} rc={rc} -> {outcome} after {ran / 60:.1f} min")
         return outcome
 
+    def idle_limit(self, tasks: dict[str, Task], ln: Lane) -> float:
+        """Minutes an idle lane waits before it exits (inf: until the job end)."""
+        kinds = [ln.kind, "W4"] if ln.w4 else [ln.kind]
+        limit = self.f("IDLE_EXIT_MIN")
+        if any(self.expected(tasks, k) for k in kinds):
+            limit = max(limit, self.f("GRACE_MIN"))
+        hold = self.f("IDLE_HOLD_MIN")
+        if hold != 0 and any(self.waiting(tasks, k) for k in kinds):
+            limit = float("inf") if hold < 0 else max(limit, hold)
+        return limit
+
+    def waiting(self, tasks: dict[str, Task], kind: str) -> bool:
+        """Is a regular task for this lane's kind waiting on a prerequisite or a
+        cooldown (it may become ready while the job still runs)?"""
+        st = self.b.statuses(tasks)
+        probe = LaneCtx(kind, 0, 2 if kind in ("W2", "W4") else 1, self.node, 1e9, 1e9)
+        return any(
+            fits(t, probe)
+            and not t.filler
+            and (t.node is None or t.node == self.node)
+            and st[t.id][0] in ("blocked", "cooldown")
+            for t in tasks.values()
+        )
+
     def expected(self, tasks: dict[str, Task], kind: str) -> bool:
         """Is a fix or retry pending for this lane's kind (-> long grace wait)?"""
         st = self.b.statuses(tasks)
@@ -631,10 +657,7 @@ class Worker:
             ln.idle_since = ln.idle_since or now
             if ln.peer is not None and self.peer_busy(ln.peer):
                 ln.idle_since = now  # keep the job alive while the other lane works
-            pending = self.expected(tasks, ln.kind) or (
-                ln.w4 and self.expected(tasks, "W4")
-            )
-            limit = self.f("GRACE_MIN") if pending else self.f("IDLE_EXIT_MIN")
+            limit = self.idle_limit(tasks, ln)
             if no_new or now - ln.idle_since >= limit * 60:
                 if not no_new:
                     self.event(f"idle {limit:g} min, nothing to run: lane exits")
