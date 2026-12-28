@@ -26,11 +26,16 @@ DATA_CHECK=${DATA_CHECK:-1}                  # 0: only need dataset_info.json (s
 GEN_FALLBACK=${GEN_FALLBACK:-1}
 PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
 GEN_DIR=${GEN_DIR:-$REPO/runs/gen/v2}
-# Question files that never train (space-separated): the in-domain eval set + the
-# training questions that near-duplicate an eval question (data_report leakage,
-# overlap >= 0.75; 9 ids on 2026-12-26).
-_NEARDUP=$REPO/runs/data/eval/train_exclude_neardup.jsonl
-EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl${_NEARDUP:+$([ -s "$_NEARDUP" ] && echo " $_NEARDUP")}}
+# Question files that never train (space-separated): the in-domain eval set +
+# every non-empty runs/data/eval/train_exclude_*.jsonl (neardup: training questions
+# near-duplicating an eval question, 9 ids 2026-12-26; sqav2: verbatim SQAv2 test
+# questions inside DR-Tulu's SFT/RL data, 2026-12-28). Name-sorted.
+_train_exclude() {
+  local f out=$REPO/runs/data/eval/indomain.jsonl
+  for f in "$REPO"/runs/data/eval/train_exclude_*.jsonl; do [ -s "$f" ] && out="$out $f"; done
+  echo "$out"
+}
+EXCLUDE=${EXCLUDE:-$(_train_exclude)}
 EXTRA_ARGS=${EXTRA_ARGS:-}                   # more key=value overrides for LF
 EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}          # + final; 0 = first checkpoint seen
 GLOBAL_BATCH=${GLOBAL_BATCH:-512}            # rows/update (config: 1 x 256 x 2 GPUs)

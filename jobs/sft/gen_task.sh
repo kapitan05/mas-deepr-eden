@@ -44,8 +44,12 @@ POOL_VERDICTS=$(abs "${POOL_VERDICTS:-runs/gen/v2/filtered.verdicts.jsonl}")
 POOL_ARGS=${POOL_ARGS:---all-kept}               # or e.g. "--quota musique=800 --hard-fraction 0.3"
 GATE=${GATE:-1}                                  # 0: no Gate B check (manual runs)
 GATE_DIR=$(abs "${GATE_DIR:-runs/probes/teacher-think}")
-_NEARDUP=$REPO/runs/data/eval/train_exclude_neardup.jsonl
-EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl$([ -s "$_NEARDUP" ] && echo " $_NEARDUP")}
+_train_exclude() {  # in-domain eval + every non-empty train_exclude_*.jsonl (as train_lib)
+  local f out=$REPO/runs/data/eval/indomain.jsonl
+  for f in "$REPO"/runs/data/eval/train_exclude_*.jsonl; do [ -s "$f" ] && out="$out $f"; done
+  echo "$out"
+}
+EXCLUDE=${EXCLUDE:-$(_train_exclude)}
 POOL_EXCLUDE=${POOL_EXCLUDE:-$EXCLUDE$([ -s "$REPO/runs/data/rl_prompts.jsonl" ] && echo " $REPO/runs/data/rl_prompts.jsonl")}
 GEN_LIMIT=${GEN_LIMIT:-}
 MIN_GEN_LEFT_S=${MIN_GEN_LEFT_S:-5400}           # teacher load ~20-40 min: not worth less
