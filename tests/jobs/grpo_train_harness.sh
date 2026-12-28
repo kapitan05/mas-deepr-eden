@@ -1,0 +1,252 @@
+#!/bin/bash
+# Exercises jobs/grpo/train_grpo.sh (production GRPO W4 task) end to end with
+# stubs: two "nodes" (rank 0/1, own NODE_OUT and TASK_LOCAL) on one machine.
+# Real code: train_grpo.sh, _common.sh, _profile.sh (stdlib path), _mas_env.sh,
+# grpo_lib.sh (lock, MCP watchdog, restore/mirror, eval export).
+# Stubs: uv (venv + pip), git, nvidia-smi, vLLM (tiny HTTP server),
+# accelerate -> fake trainer (checkpoints, STOP file, resume, TRAIN_DONE),
+# venv python (MCP server = sleep, preflight = ok).
+# Needs Linux bash >= 4.3, python3, curl, flock; no GPU, no network.
+# Run: bash tests/jobs/grpo_train_harness.sh
+set -uo pipefail
+unset HF_TOKEN HF_BACKUP_REPO WANDB_API_KEY CODE_REV TASK_PROFILE MODEL_PROFILE
+SRC=$(cd "$(dirname "$0")/../.." && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/grpo-harness.XXXXXX")
+export USER=${USER:-t} HOME=$T UV_CACHE_DIR=$T/uvc CODE=$SRC
+export STUB_LOG=$T/stublog GRPO_MCP_BOOT_S=1 GRPO_WATCHDOG_POLL_S=5 LOCK_BEAT_S=5
+trap 'pkill -f "$T/stub/" 2>/dev/null; rm -rf "$T"' EXIT
+FAILS=0
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+check() { local msg=$1; shift; if "$@"; then ok "$msg"; else bad "$msg"; fi; }
+
+# -- stubs ----------------------------------------------------------------------
+STUB=$T/stub
+mkdir -p "$STUB" "$STUB_LOG" "$T/.local/bin"
+cat > "$STUB/server.py" <<'EOF'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers()
+        self.wfile.write(b"{}")
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+cat > "$STUB/fakepy" <<'EOF'
+#!/bin/bash
+case "$*" in
+  *run_mcp_server.py*) exec python3 -c "import time; time.sleep(3600)" "mcp-stub-$HOME" ;;
+  *mas_deepr_eden.sft.preflight*|*mas_deepr_eden.sft.hf_backup*) exit 0 ;;
+  *"import trl, vllm"*) echo "trl 1.20.0 vllm 0.34.0"; exit 0 ;;
+  *fsdp2_accelerate_yaml*) printf 'fsdp_version: 2\nfsdp_offload_params: true\n'; exit 0 ;;
+esac
+exec python3 "$@"
+EOF
+cat > "$STUB/vllm" <<'EOF'
+#!/bin/bash
+if [ "$*" = "serve --help=all" ]; then
+  [ "${STUB_VLLM_NO_MASK:-0}" = 1 ] || echo "  --return-sampling-mask"
+  exit 0
+fi
+args=("$@"); port=""
+for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --port ] && port=${args[$((i + 1))]}; done
+echo "gpu=${CUDA_VISIBLE_DEVICES:-} args=$*" >> "$STUB_LOG/served.txt"
+exec python3 "$HOME/stub/server.py" "$port"
+EOF
+cat > "$STUB/accelerate" <<'EOF'
+#!/bin/bash
+echo "accelerate $*" >> "$STUB_LOG/accelerate.txt"
+exec python3 "$HOME/stub/trainer.py"
+EOF
+cat > "$STUB/trainer.py" <<'EOF'
+import json, os, shutil, sys, time
+from pathlib import Path
+out = Path(os.environ["GRPO_OUT_DIR"]); stop = Path(os.environ["GRPO_STOP_FILE"])
+max_steps = int(os.environ["GRPO_MAX_STEPS"])
+save_steps = int(os.environ.get("GRPO_SAVE_STEPS", "10"))
+fail_at = int(os.environ.get("STUB_TRAIN_FAIL_AT", "0"))
+step_s = float(os.environ.get("STUB_STEP_S", "0.2"))
+log = Path(os.environ["STUB_LOG"]) / "train.txt"
+def complete(c): return (c / "trainer_state.json").exists() and (c / "rollout_state.json").exists()
+steps = sorted(int(p.name[11:]) for p in out.glob("checkpoint-*") if p.name[11:].isdigit() and complete(p))
+start = steps[-1] if steps else 0
+def note(s):
+    with log.open("a") as f: f.write(s + "\n")
+note(f"start={start} out={out} url={os.environ.get('GRPO_VLLM_URL')} model={os.environ['GRPO_MODEL']} "
+     f"profile={os.environ.get('GRPO_PROFILE')} ctx={os.environ.get('MAS_CONTEXT_WINDOW_TOKENS')} "
+     f"mcp={os.environ.get('MAS_MCP_SERVER_URL', '')[:16]}")
+def save(step):
+    c = out / f"checkpoint-{step}"; c.mkdir(parents=True, exist_ok=True)
+    (c / "model.safetensors").write_text(f"w{step}"); (c / "config.json").write_text("{}")
+    (c / "rollout_state.json").write_text(json.dumps({"prompt_index": step * 4}))
+    (c / "trainer_state.json").write_text(json.dumps({"global_step": step}))
+    for old in sorted(out.glob("checkpoint-*"), key=lambda p: int(p.name[11:]))[:-2]:
+        shutil.rmtree(old)
+step = start
+while step < max_steps:
+    time.sleep(step_s); step += 1
+    if fail_at and step >= fail_at:
+        note(f"failed={step}"); sys.exit(1)
+    (out / "status.json").write_text(json.dumps({"step": step}))
+    with (out / "groups.jsonl").open("a") as g: g.write(json.dumps({"group": step}) + "\n")
+    if step % save_steps == 0: save(step)
+    if stop.exists():
+        if step % save_steps: save(step)
+        note(f"stopped={step}"); sys.exit(75)
+(out / "final_model").mkdir(exist_ok=True)
+(out / "final_model" / "model.safetensors").write_text("final")
+(out / "TRAIN_DONE").write_text(json.dumps({"step": step}))
+note(f"done={step}"); sys.exit(0)
+EOF
+cat > "$T/.local/bin/uv" <<'EOF'
+#!/bin/bash
+echo "uv $*" >> "$STUB_LOG/uv.txt"
+case "$1 ${2:-}" in
+  "sync --frozen") mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"; cp "$HOME/stub/fakepy" "$UV_PROJECT_ENVIRONMENT/bin/python"; exit 0 ;;
+  "pip install") prev=""; d=""
+    for a in "$@"; do [ "$prev" = --python ] && d=$(dirname "$a"); prev=$a; done
+    [ -n "$d" ] || exit 3
+    cp "$HOME/stub/vllm" "$HOME/stub/accelerate" "$d/"; exit 0 ;;
+esac
+exit 0
+EOF
+cat > "$T/.local/bin/git" <<'EOF'
+#!/bin/bash
+case "$*" in *clone*) mkdir -p "${@: -1}" ;; esac
+exit 0
+EOF
+printf '#!/bin/bash\nexit 0\n' > "$T/.local/bin/nvidia-smi"
+chmod +x "$STUB"/* "$T/.local/bin"/*
+
+# -- fixtures -------------------------------------------------------------------
+R=$T/mas-deepr-eden
+mkdir -p "$R/runs/data/rl"
+P=$R/runs/data/rl/rl_prompts_stage1.jsonl
+echo '{"question_id":"q1","source":"musique","prompt":"q?","kind":"short_form","answer":"a"}' > "$P"
+JOB=100
+run_pair() {  # run_pair TAG [ENV...]: both ranks; sets RC0 RC1
+  local tag=$1; shift
+  JOB=$((JOB + 1))
+  for r in 0 1; do
+    env SLURM_JOB_ID=$JOB TASK_NODE_RANK=$r TASK_NNODES=2 TASK_ATTEMPT=1 \
+      TASK_LOCAL="$T/local$r-$JOB" NODE_OUT="${NODE_DIR[$r]}" \
+      GRPO_RUN=grpo-h GRPO_MODEL=Qwen/Qwen3-8B GRPO_PROMPTS="$P" \
+      GRPO_MAX_STEPS="${MAXS:-4}" GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 "$@" \
+      bash "$SRC/jobs/grpo/train_grpo.sh" > "$T/$tag.$r.log" 2>&1 &
+    PID[$r]=$!
+  done
+}
+wait_pair() { wait "${PID[0]}"; RC0=$?; wait "${PID[1]}"; RC1=$?; }
+H=$R/runs/grpo/grpo-h
+NODE_DIR=("$T/nodeA" "$T/nodeB")
+
+# 1. fresh run: tie -> rank 1 learns; vLLM flags; DONE; eval export; home mirror
+run_pair t1; wait_pair
+check "1: both ranks rc 0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "1: rank 1 is learner" grep -q "role=learner" "$T/t1.1.log"
+check "1: rank 0 serves" grep -q "role=policy" "$T/t1.0.log"
+check "1: DONE written" grep -q "step=4" "$H/DONE"
+check "1: final eval snapshot" test -f "$H/evals/step-4/READY" -a -f "$H/evals/step-4/model.safetensors"
+check "1: vLLM DP=2 + replay flags" grep -q -- "--data-parallel-size 2 --enable-scale-out .*--return-sampling-mask" "$STUB_LOG/served.txt"
+check "1: vLLM processed logprobs + nccl sync" grep -q -- "--logprobs-mode processed_logprobs.*" "$STUB_LOG/served.txt"
+check "1: learner got vLLM url, MCP, ctx" grep -q "start=0 out=$T/nodeB url=http://.*:[0-9]* model=Qwen/Qwen3-8B profile=qwen3-8b-think ctx=[0-9]* mcp=http://127.0.0.1" "$STUB_LOG/train.txt"
+check "1: default memory mode -> multi_gpu bf16" grep -q -- "--multi_gpu --mixed_precision bf16 -m mas_deepr_eden.grpo.trl_train" "$STUB_LOG/accelerate.txt"
+check "1: checkpoint mirrored home (COMPLETE)" test -f "$H/resume/checkpoint-4/COMPLETE"
+check "1: groups.jsonl mirrored" test "$(wc -l < "$H/groups.jsonl")" = 4
+check "1: run lock released" test ! -e "$H/RUN_LOCK"
+# [m]: the pattern must not match this check's own bash -c command line
+check "1: MCP stopped" bash -c "! pgrep -f '[m]cp-stub-$T' >/dev/null"
+
+# 2. DONE: both ranks exit 0 without installing
+: > "$STUB_LOG/uv.txt"
+run_pair t2; wait_pair
+check "2: done -> rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "2: nothing installed" test ! -s "$STUB_LOG/uv.txt"
+
+# 3. stop (USR1) mid-run -> save + rc 75 both; resume on the node with the
+#    checkpoint even after ranks swap; then finish
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+MAXS=40 run_pair t3 STUB_STEP_S=0.5
+for _ in $(seq 120); do grep -q "^start=" "$STUB_LOG/train.txt" 2>/dev/null && break; sleep 0.5; done
+: > "$STUB_LOG/train.txt"
+for _ in $(seq 120); do [ -f "$T/nodeB/status.json" ] && break; sleep 0.5; done
+sleep 2
+kill -USR1 "${PID[0]}" "${PID[1]}"
+wait_pair
+check "3: stopped -> rc 75/75 (got $RC0/$RC1)" [ "$RC0" = 75 ] && [ "$RC1" = 75 ]
+STOPPED=$(sed -n 's/^stopped=//p' "$STUB_LOG/train.txt")
+check "3: trainer stopped at step $STOPPED and saved it" test -f "$T/nodeB/checkpoint-$STOPPED/trainer_state.json"
+check "3: stop checkpoint mirrored (no quiet wait)" test -f "$H/resume/checkpoint-$STOPPED/COMPLETE"
+check "3: no DONE" test ! -e "$H/DONE"
+NODE_DIR=("$T/nodeB" "$T/nodeA")   # ranks swap nodes: rank 0 now holds the checkpoint
+MAXS=40 run_pair t3b; wait_pair
+check "3b: resumed run finishes rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "3b: rank 0 learns (has the newer checkpoint)" grep -q "role=learner (local ckpt step $STOPPED" "$T/t3b.0.log"
+check "3b: resumed from step $STOPPED" grep -q "^start=$STOPPED out=$T/nodeB" "$STUB_LOG/train.txt"
+check "3b: STOP file from the last job removed" test ! -e "$T/nodeB/STOP"
+
+# 4. both nodes wiped -> learner restores the mirrored checkpoint from home
+rm -f "$H/DONE"; rm -rf "$T"/nodeA "$T"/nodeB "$H/evals"
+: > "$STUB_LOG/train.txt"
+HSTEP=$(basename "$(ls -d "$H"/resume/checkpoint-* | sort -V | tail -1)"); HSTEP=${HSTEP#checkpoint-}
+MAXS=$((HSTEP + 2)) run_pair t4; wait_pair
+check "4: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "4: resumed from home checkpoint-$HSTEP" grep -q "^start=$HSTEP " "$STUB_LOG/train.txt"
+check "4: groups.jsonl history kept (home longer than node)" test "$(wc -l < "$H/groups.jsonl")" -ge "$HSTEP"
+
+# 5. learner failure -> rc 1 both, event logged
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+run_pair t5 STUB_TRAIN_FAIL_AT=2; wait_pair
+check "5: learner fail -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
+check "5: failure in events.log" grep -q "learner rc=1" "$H/events.log"
+
+# 6. vLLM without --return-sampling-mask -> fail fast on both ranks
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/train.txt"
+run_pair t6 STUB_VLLM_NO_MASK=1; wait_pair
+check "6: no sampling mask -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
+check "6: reason logged" grep -q "lacks --return-sampling-mask" "$H/events.log"
+check "6: learner never launched" test ! -s "$STUB_LOG/train.txt"
+
+# 7. live run lock held by another job -> learner refuses
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+mkdir -p "$H/RUN_LOCK"; echo "job=999 node=x" > "$H/RUN_LOCK/owner"; touch "$H/RUN_LOCK/heartbeat"
+run_pair t7; wait_pair
+check "7: lock held -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
+check "7: other job's lock kept" grep -q "job=999" "$H/RUN_LOCK/owner"
+
+# 8. fsdp2_offload -> accelerate config file
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/accelerate.txt"
+run_pair t8 GRPO_MEMORY_MODE=fsdp2_offload; wait_pair
+check "8: offload rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "8: accelerate --config_file" grep -q -- "--config_file ${NODE_DIR[1]}/accelerate_fsdp2.yaml" "$STUB_LOG/accelerate.txt"
+check "8: yaml has offload" grep -q "fsdp_offload_params: true" "${NODE_DIR[1]}/accelerate_fsdp2.yaml"
+
+# 9. missing RL pool -> fail before any install
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/uv.txt"
+mv "$P" "$P.bak"; run_pair t9; wait_pair; mv "$P.bak" "$P"
+check "9: no pool -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
+check "9: nothing installed" test ! -s "$STUB_LOG/uv.txt"
+
+# 10. GRPO_MODEL_FILE (repo-relative, SFT FINAL_MODEL style) -> absolute weights dir
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/train.txt"; : > "$STUB_LOG/served.txt"
+mkdir -p "$R/runs/sft/q8/epoch-3"; echo w > "$R/runs/sft/q8/epoch-3/model.safetensors"
+echo "runs/sft/q8/epoch-3" > "$R/runs/sft/q8/FINAL_MODEL"
+run_pair t10 GRPO_MODEL= GRPO_MODEL_FILE=runs/sft/q8/FINAL_MODEL; wait_pair
+check "10: model file rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "10: learner starts from the SFT dir" grep -q "model=$R/runs/sft/q8/epoch-3 " "$STUB_LOG/train.txt"
+check "10: vLLM serves the SFT dir" grep -q "serve $R/runs/sft/q8/epoch-3 " "$STUB_LOG/served.txt"
+
+# 11. model file not written yet -> 75 on both ranks (not ready, no attempt used)
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+run_pair t11 GRPO_MODEL= GRPO_MODEL_FILE=runs/sft/none/FINAL_MODEL; wait_pair
+check "11: no model file -> rc 75/75 (got $RC0/$RC1)" [ "$RC0" = 75 ] && [ "$RC1" = 75 ]
+
+# 12. weights dir without safetensors -> fail
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; mkdir -p "$R/runs/sft/empty"
+run_pair t12 GRPO_MODEL=runs/sft/empty; wait_pair
+check "12: no weights -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
+check "12: reason logged" grep -q "no weights in $R/runs/sft/empty" "$H/events.log"
+
+echo
+if [ "$FAILS" = 0 ]; then echo "ALL OK"; else echo "$FAILS FAILED"; fi
+[ "$FAILS" = 0 ]
