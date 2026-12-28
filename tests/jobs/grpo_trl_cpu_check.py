@@ -284,6 +284,8 @@ def main() -> int:
                 "num_key_value_heads": 2,
                 "head_dim": 16,
                 "vocab_size": 1024,
+                "layer_types": ["full_attention", "full_attention"],
+                "max_window_layers": 2,
             }
         )
         torch.manual_seed(0)
