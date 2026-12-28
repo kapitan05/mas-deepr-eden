@@ -152,6 +152,9 @@ class FilterConfig(BaseModel):
     # Finished scores, appended as they come (resume after a cut run).
     # Default <out>.cache.jsonl; use_cache=false: always re-score.
     cache_out: Path | None = None
+    # Read-only caches loaded first (scores of an extra set's own filter run,
+    # an early run); entries of cache_path() win. Missing files are skipped.
+    cache_seed: list[Path] = Field(default_factory=list)
     use_cache: bool = True
     # More grading errors (judge down / unparseable) than this share of the
     # graded trajectories (and more than 5) -> no outputs, exit 1.
@@ -1580,12 +1583,15 @@ class FileScoreCache:
     and a newline is put before the next append.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, seeds: Sequence[Path] = ()) -> None:
         self.path = path
         self._entries: dict[str, dict[str, object]] = {}
         self._handle: IO[str] | None = None
-        if path.exists():
-            with path.open(encoding="utf-8") as handle:
+        self.seeded = 0
+        for source in [*seeds, path]:
+            if not source.exists():
+                continue
+            with source.open(encoding="utf-8") as handle:
                 for line in handle:
                     try:
                         row = json.loads(line)
@@ -1593,6 +1599,8 @@ class FileScoreCache:
                         continue
                     if isinstance(row, dict) and isinstance(row.get("key"), str):
                         self._entries[row["key"]] = row
+            if source != path:
+                self.seeded = len(self._entries)
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -1653,7 +1661,13 @@ async def run_filter(cfg: FilterConfig, judge: Judge | None = None) -> FilterSta
         if cfg.tokenizer
         else None
     )
-    cache = FileScoreCache(cfg.cache_path()) if cfg.use_cache else None
+    cache = FileScoreCache(cfg.cache_path(), cfg.cache_seed) if cfg.use_cache else None
+    if cache is not None and cfg.cache_seed:
+        logger.info(
+            "score cache: %d entries after %d seed file(s)",
+            cache.seeded,
+            len(cfg.cache_seed),
+        )
     logger.info(
         "filtering %d records, %d prompt items, %d cached scores",
         len(records),

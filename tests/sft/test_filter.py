@@ -1088,3 +1088,17 @@ async def test_step_drop_keeps_clean_rows(tmp_path: Path) -> None:
         cfg=_cfg(tmp_path, require_grounded_numbers=True),
     )
     assert old.records == [] and old.stats.filter_policy == "trajectory"
+
+
+def test_score_cache_seeds_are_read_only(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.cache.jsonl"
+    seed.write_text('{"key": "a", "v": 1}\n{"key": "b", "v": 1}\n{torn')
+    own = tmp_path / "own.cache.jsonl"
+    own.write_text('{"key": "b", "v": 2}\n')
+    cache = FileScoreCache(own, [seed, tmp_path / "missing.jsonl"])
+    assert cache.seeded == 2 and len(cache) == 2
+    assert cache.get("a") == {"key": "a", "v": 1}
+    assert cache.get("b") == {"key": "b", "v": 2}  # own file wins
+    cache.put("c", {"v": 3})
+    cache.close()
+    assert "c" not in seed.read_text() and '"c"' in own.read_text()

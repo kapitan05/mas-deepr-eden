@@ -1,0 +1,30 @@
+{
+  "id": "gen-8b-think-restlong",
+  "cmd": "bash jobs/sft/gen_task.sh",
+  "shape": "W2",
+  "kind": "gen",
+  "priority": 55,
+  "profile": "qwen3-235b-think",
+  "node": "stud-2",
+  "env": {
+    "RUN": "qwen3-8b-think-restlong",
+    "RUN_NAME": "gen-8b-think-restlong",
+    "OUT": "runs/gen/v3-think-restlong",
+    "PROMPTS": "runs/data/prompts_think_restlong.jsonl",
+    "SFT_OUT": "runs/data/sft-8b-think-restlong",
+    "CONC": "32",
+    "SERVE_TIMEOUT": "5400"
+  },
+  "requires": [
+    "runs/probes/teacher-think/APPROVED",
+    "runs/data/prompts_think_restlong.jsonl.report.json",
+    "runs/eval_final/teacher-qwen3-235b-think/healthbench/results.json"
+  ],
+  "done_marker": "runs/gen/v3-think-restlong/EXPORT_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "User decision 2026-12-28 #2: the 1,503 long_form questions of prompts_think_rest.jsonl (1,505 minus 2 SQAv2 overlaps; all exclusions kept), on stud-2 (teacher on disk) right after the teacher HealthBench eval, before the other teacher evals (they are prio-50 fillers). Generation + own filter (its score cache seeds the main filter) + export. Merged into the main SFT data via runs/gen/v3-think/extra_candidates.txt when its generation is complete by the main filter (train_lib.sh choose_extras); else SFT starts without it."
+}

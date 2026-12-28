@@ -384,6 +384,7 @@ H=$(O r14)
 check "14: data stage rc 0" [ "$RC" -eq 0 ]
 check "14: only the complete extra set pinned" bash -c "[ \"\$(cat $G14/extra_sets.txt)\" = '$R/runs/data/px14a.jsonl:$X1' ]"
 check "14: incomplete set logged as left out" grep -q "extra set $X2: not ready (data_ready rc=12)" "$T/job-14.log"
+check "14: no cache seed without extra caches" bash -c "! grep -q cache_seed $STUB_LOG/py.txt"
 check "14: filter got main + extra records, merged prompts" grep -q "sft.filter .*records=\[$G14,$X1\] .*prompts=$G14/prompts_filter.jsonl" "$STUB_LOG/py.txt"
 check "14: merged prompt map = 3 questions, newline-safe" bash -c "[ \$(wc -l < $G14/prompts_filter.jsonl) -eq 3 ] && grep -q x1 $G14/prompts_filter.jsonl"
 check "14: exported after the filter" grep -q "export_llamafactory .*sft14" "$STUB_LOG/py.txt"
@@ -391,13 +392,15 @@ echo '{"question_id":"y1"}' > "$X2/done.jsonl"; echo '{"question_id":"y1"}' > "$
 job 14b RUN=r14 DATA_CHECK=1 PROMPTS=$R/runs/data/p14.jsonl GEN_DIR=$G14 EXCLUDE=$R/runs/data/eval/ex7.jsonl \
   DATA_DIR=$R/runs/data/sft14 EXTRA_GEN="runs/data/px14a.jsonl:runs/gen/x14a" ENTRY=data14; RC=$?
 check "14: later job: pinned set kept, no re-filter / re-export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft.filter' $STUB_LOG/py.txt) -eq 1 ] && [ \$(grep -c 'sft14' $STUB_LOG/py.txt) -eq 1 ]"
-# a filter output of the old policy is filtered again
+# a filter output of the old policy is filtered again; the extra set's cache seeds it
+echo '{"key": "k"}' > "$X1/filtered.cache.jsonl"
 python3 - "$G14/filtered.stats.json" <<'PYEOF2'
 import json, sys; p = sys.argv[1]; s = json.load(open(p)); s["filter_policy"] = "trajectory"; json.dump(s, open(p, "w"))
 PYEOF2
 job 14c RUN=r14 DATA_CHECK=1 PROMPTS=$R/runs/data/p14.jsonl GEN_DIR=$G14 EXCLUDE=$R/runs/data/eval/ex7.jsonl \
   DATA_DIR=$R/runs/data/sft14 ENTRY=data14; RC=$?
 check "14: old-policy filter output -> filtered again (pinned set kept)" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft.filter .*records=\[$G14,$X1\]' $STUB_LOG/py.txt) -eq 2 ]"
+check "14: extra set's score cache seeds the filter" grep -q "cache_seed=\[$X1/filtered.cache.jsonl\]" "$STUB_LOG/py.txt"
 
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"

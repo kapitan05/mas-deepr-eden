@@ -260,30 +260,31 @@ run_unlock() {  # only our own lock
 
 # Extra (prompt pool : generation dir) sets filtered + exported with the main one:
 # EXTRA_GEN="P:G ..." and/or lines of $GEN_DIR/extra_candidates.txt (paths
-# relative to $REPO or absolute). Pinned at the first filter in
-# $GEN_DIR/extra_sets.txt: a set whose generation is complete then is in for good,
-# one that finishes later never changes the data of a started SFT run.
+# relative to $REPO or absolute). Each filter attempt takes the candidates whose
+# generation is complete by then; the sets of the attempt that finishes are
+# pinned in $GEN_DIR/extra_sets.txt, so a set finishing later never changes the
+# data of a started SFT run. Their score caches seed the filter (read-only).
 FILTER_POLICY=${FILTER_POLICY-step_drop}
 abs_path() { case $1 in /*) echo "$1" ;; *) echo "$REPO/$1" ;; esac; }
 pinned_extras() { [ -f "$GEN_DIR/extra_sets.txt" ] && grep -v '^[[:space:]]*$' "$GEN_DIR/extra_sets.txt"; return 0; }
-pin_extras() {
-  local f=$GEN_DIR/extra_sets.txt pair p g rc cands
-  [ -f "$f" ] && return 0
+choose_extras() {  # -> $1: the sets this filter attempt uses
+  local out=$1 pair p g rc cands
+  if [ -f "$GEN_DIR/extra_sets.txt" ]; then pinned_extras > "$out"; return 0; fi
   cands="${EXTRA_GEN:-} $(cat "$GEN_DIR/extra_candidates.txt" 2>/dev/null)"
-  : > "$f.tmp" || return 1
+  : > "$out" || return 1
   for pair in $cands; do
     case $pair in *:*) ;; *) event "extra set '$pair': not PROMPTS:GEN_DIR, ignored"; continue ;; esac
     p=$(abs_path "${pair%%:*}"); g=$(abs_path "${pair#*:}")
-    grep -qxF "$p:$g" "$f.tmp" && continue
+    grep -qxF "$p:$g" "$out" && continue
     python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$p" --gen-dir "$g" \
       --filtered "$g/.none.jsonl" --data-dir "$g/.none" > /dev/null; rc=$?
     if [ "$rc" -eq 11 ]; then
-      echo "$p:$g" >> "$f.tmp"; event "extra set $g: generation complete -> filtered + exported with $GEN_DIR"
+      echo "$p:$g" >> "$out"; event "extra set $g: generation complete -> filtered + exported with $GEN_DIR"
     else
-      event "extra set $g: not ready (data_ready rc=$rc) -> left out of this SFT data"
+      event "extra set $g: not ready (data_ready rc=$rc) -> not in this filter attempt"
     fi
   done
-  mv "$f.tmp" "$f"
+  return 0
 }
 data_ready() {
   local pair extra=()
@@ -316,9 +317,14 @@ export_data() {
 
 filter_data() {  # judge on GPU 0, resumable filter (score cache)
   project_env || return 1
-  local url pid rc extra=() pair recs=$GEN_DIR prompts=$PROMPTS pools=()
-  pin_extras || return 1
-  while read -r pair; do recs="$recs,${pair#*:}"; pools+=("${pair%%:*}"); done < <(pinned_extras)
+  local url pid rc extra=() pair recs=$GEN_DIR prompts=$PROMPTS pools=() seeds=() sets=$GEN_DIR/extra_sets.try
+  choose_extras "$sets" || return 1
+  while read -r pair; do
+    [ -n "$pair" ] || continue
+    recs="$recs,${pair#*:}"; pools+=("${pair%%:*}")
+    [ -s "${pair#*:}/filtered.cache.jsonl" ] && seeds+=("${pair#*:}/filtered.cache.jsonl")
+  done < "$sets"
+  [ -s "$GEN_DIR/filtered.early.cache.jsonl" ] && seeds+=("$GEN_DIR/filtered.early.cache.jsonl")
   if [ ${#pools[@]} -gt 0 ]; then  # one prompt map for all sets (awk 1: newline-safe)
     prompts=$GEN_DIR/prompts_filter.jsonl
     awk 1 "$PROMPTS" "${pools[@]}" > "$prompts.tmp" && mv "$prompts.tmp" "$prompts" || return 1
@@ -326,6 +332,7 @@ filter_data() {  # judge on GPU 0, resumable filter (score cache)
   fi
   extra=(--set max_tokens="${CUTOFF_LEN:-16384}" --set tokenizer="${TOKENIZER:-Qwen/Qwen3-4B-Instruct-2507}" --set thinking="${THINKING_BOOL:-false}")
   [ -n "${CHAT_TEMPLATE:-}" ] && extra+=(--set chat_template="$SRC/$CHAT_TEMPLATE")
+  [ ${#seeds[@]} -gt 0 ] && extra+=(--set "cache_seed=[$(IFS=,; echo "${seeds[*]}")]")
   event "filter: serving judge $JUDGE_MODEL"
   # shellcheck disable=SC2046
   HF_HOME=$JUDGE_HF_HOME serve judge "$JUDGE_MODEL" 0 3600 --max-model-len 65536 \
@@ -336,6 +343,9 @@ filter_data() {  # judge on GPU 0, resumable filter (score cache)
     "${extra[@]}" --set judge_model="$JUDGE_MODEL" --set judge_base_url="$url" \
     --set judge_self_hosted=true --set judge_concurrency=32
   rc=$?; stop_server "$pid"; event "filter rc=$rc"
+  if [ "$rc" -eq 0 ] && [ ! -f "$GEN_DIR/extra_sets.txt" ]; then
+    mv "$sets" "$GEN_DIR/extra_sets.txt" && event "extra sets pinned: $(wc -l < "$GEN_DIR/extra_sets.txt")"
+  fi
   return "$rc"
 }
 attn_flag() {
