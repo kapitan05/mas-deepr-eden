@@ -221,3 +221,27 @@ def test_slow_generation_window_still_refuses(tmp_path: Path) -> None:
     rc, summary = run(d, cutoff=20480, max_tokens=8192)
     assert rc == 3
     assert any(r.startswith("q_per_hour=") for r in summary["reasons"])
+
+
+def test_speed_and_cap_fall_back_to_run_stats_and_exchanges(tmp_path: Path) -> None:
+    # telemetry/ mirrored empty (old generate.sbatch rsync): use generate.py's
+    # own run_stats.json for speed and exchanges.jsonl for the cap check
+    d = _probe_dir(tmp_path, _report(q_per_hour=51.3))
+    (d / "telemetry").mkdir()
+    (d / "run_stats.json").write_text(json.dumps({"elapsed_s": 960.0, "ok": 49}))
+    rows = [{"completion_tokens": 900, "finish_reason": "stop"}] * 19
+    rows.append({"completion_tokens": 8192, "finish_reason": "length"})
+    (d / "exchanges.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    rc, summary = run(d, cutoff=20480, max_tokens=8192)
+    assert rc == 0, summary["reasons"]
+    assert summary["speed_source"] == "run_stats"
+    assert summary["q_per_hour"] == round(49 / (960 / 3600), 1)
+    assert summary["q_per_hour_report"] == 51.3
+    assert summary["at_cap_pct"] == 5.0
+
+
+def test_report_speed_used_only_without_any_timing(tmp_path: Path) -> None:
+    d = _probe_dir(tmp_path, _report(q_per_hour=51.3))
+    rc, summary = run(d, cutoff=20480)
+    assert rc == 3 and summary["speed_source"] == "report"
+    assert any(r.startswith("q_per_hour=51.3") for r in summary["reasons"])
