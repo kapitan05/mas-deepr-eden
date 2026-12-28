@@ -1,0 +1,25 @@
+{
+  "id": "track-eval-grpo-stage1-8b-think",
+  "cmd": "bash jobs/sft/track_eval_task.sh",
+  "shape": "W2",
+  "kind": "eval",
+  "priority": 73,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "RUN": "grpo-stage1-8b-think",
+    "RUN_DIR": "runs/grpo/grpo-stage1-8b-think",
+    "DATA_DIR": "runs/data/sft-8b-think",
+    "EVAL_BASE": "0",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+  },
+  "requires": [
+    "runs/grpo/grpo-stage1-8b-think/DONE"
+  ],
+  "done_marker": "runs/grpo/grpo-stage1-8b-think/evals/EVALS_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "User decision 2026-12-28 #9: tracking evals (FRAMES 100, RQA 100, in-domain 200, probe) of every grpo-stage1-8b-think export (evals/step-N + final), same sets as the SFT tracking eval (SFT final = the start point)."
+}

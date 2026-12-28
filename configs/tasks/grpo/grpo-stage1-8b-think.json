@@ -9,12 +9,15 @@
     "GRPO_RUN": "grpo-stage1-8b-think",
     "GRPO_MODEL_FILE": "runs/sft/qwen3-8b-think/FINAL_MODEL",
     "GRPO_PROMPTS": "runs/data/rl/rl_prompts_stage1.jsonl",
-    "GRPO_MAX_STEPS": "300",
+    "GRPO_MAX_STEPS": "100",
     "GRPO_SAVE_STEPS": "10",
     "GRPO_NUM_GENERATIONS": "8",
     "GRPO_MEMORY_MODE": "fsdp2",
     "GRPO_MIRROR_MODE": "full",
-    "GRPO_EVAL_EVERY": "50"
+    "GRPO_EVAL_EVERY": "50",
+    "GRPO_TEMPERATURE": "1.0",
+    "GRPO_TOP_P": "1.0",
+    "GRPO_REPORT_TO": "wandb"
   },
   "requires": [
     "runs/sft/qwen3-8b-think/FINAL_MODEL",
@@ -28,5 +31,5 @@
   "min_tmp_gb": 250,
   "code_rev": "night/grpo-runner",
   "cooldown_min": 10,
-  "note": "M3.4 Stage 1 GRPO from the selected 8B-think SFT checkpoint (verifiable short-form rewards, no judge). Resumes across W4 jobs (roles follow the newest local checkpoint; home mirror full ~80 GB). MAX_STEPS / MEMORY_MODE / SAVE_STEPS are placeholders until the smoke's step_metrics.jsonl and Gate A give step time + peak memory. Evals: evals/step-{50,100,...} + final."
+  "note": "User decisions 2026-12-28 #6/#8: Stage 1 = 100 steps from the selected 8B-think SFT checkpoint (verifiable short-form rewards, no judge), T 1.0, top_p 1.0 (profile top_k/min_p kept), W&B on; evals/step-50 + final; writes runs/grpo/grpo-stage1-8b-think/FINAL_MODEL (stage 2 start). Queue ONLY after PR #13 is merged. Resumes across W4 jobs."
 }

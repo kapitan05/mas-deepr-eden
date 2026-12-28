@@ -76,6 +76,8 @@ MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gemini-2.5-flash-lite": (0.10, 0.01, 0.40),
+    # user 2026-12-28: stage-2 judge; no cache discount assumed (cost cap side)
+    "gemini-3.1-flash-lite": (0.25, 0.25, 1.50),
     "gemini-2.5-flash": (0.30, 0.03, 2.50),
 }
 

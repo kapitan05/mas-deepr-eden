@@ -1,0 +1,40 @@
+{
+  "id": "grpo-stage2-8b-think",
+  "cmd": "bash jobs/grpo/train_grpo.sh",
+  "shape": "W4",
+  "kind": "grpo",
+  "priority": 74,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "GRPO_RUN": "grpo-stage2-8b-think",
+    "GRPO_MODEL_FILE": "runs/grpo/grpo-stage1-8b-think/FINAL_MODEL",
+    "GRPO_PROMPTS": "runs/data/rl/rl_prompts_stage2.jsonl",
+    "GRPO_MAX_STEPS": "600",
+    "GRPO_SAVE_STEPS": "10",
+    "GRPO_NUM_GENERATIONS": "8",
+    "GRPO_MEMORY_MODE": "fsdp2",
+    "GRPO_MIRROR_MODE": "full",
+    "GRPO_EVAL_EVERY": "100",
+    "GRPO_TEMPERATURE": "1.0",
+    "GRPO_TOP_P": "1.0",
+    "GRPO_REPORT_TO": "wandb",
+    "GRPO_STAGE": "stage2",
+    "GRPO_JUDGE_MODEL": "gemini-3.1-flash-lite",
+    "GRPO_JUDGE_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "GRPO_JUDGE_API_KEY_ENV": "GEMINI_API_KEY",
+    "GRPO_MAX_JUDGE_COST_USD": "50"
+  },
+  "requires": [
+    "runs/grpo/grpo-stage1-8b-think/FINAL_MODEL",
+    "runs/grpo/grpo-stage1-8b-think/DONE",
+    "runs/data/rl/rl_prompts_stage2.jsonl"
+  ],
+  "done_marker": "runs/grpo/grpo-stage2-8b-think/DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 180,
+  "min_tmp_gb": 250,
+  "code_rev": "night/grpo-runner",
+  "cooldown_min": 10,
+  "note": "User decisions 2026-12-28 #6/#7: Stage 2 (DR-Tulu RLER: evolving rubrics) from the stage-1 final model, the rest of the time (600 steps set; lower with qctl edit GRPO_MAX_STEPS if the deadline needs), T 1.0, top_p 1.0, W&B on. Judge gemini-3.1-flash-lite (OpenAI-compatible Gemini endpoint, key GEMINI_API_KEY from .env; $0.25/$1.50 per 1M in rewards.py); judge spend ledger runs/grpo/grpo-stage2-8b-think/judge_cost.json; past $50 the run stops at the next step end and finishes there (final export, DONE reason judge_cost_cap). Rubric writing verified with a real call 2026-12-28 (tools/grpo/judge_probe.py). evals/step-100,... + final; writes FINAL_MODEL (final GRPO evals)."
+}

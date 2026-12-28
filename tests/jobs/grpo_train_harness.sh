@@ -166,6 +166,7 @@ check "1: both ranks rc 0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
 check "1: rank 1 is learner" grep -q "role=learner" "$T/t1.1.log"
 check "1: rank 0 serves" grep -q "role=policy" "$T/t1.0.log"
 check "1: DONE written" grep -q "step=4" "$H/DONE"
+check "1: FINAL_MODEL = final export dir (next stage / final evals)" bash -c "[ \"\$(cat $H/FINAL_MODEL)\" = $H/evals/step-4 ]"
 check "1: final eval snapshot" test -f "$H/evals/step-4/READY" -a -f "$H/evals/step-4/model.safetensors"
 check "1: vLLM DP=2 + replay flags" grep -q -- "--data-parallel-size 2 --enable-scale-out .*--return-sampling-mask" "$STUB_LOG/served.txt"
 check "1: vLLM processed logprobs + nccl sync" grep -q -- "--logprobs-mode processed_logprobs.*" "$STUB_LOG/served.txt"

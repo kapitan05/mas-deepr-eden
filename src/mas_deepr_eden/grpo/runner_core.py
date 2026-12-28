@@ -107,6 +107,11 @@ class RunnerConfig(BaseModel):
     # out_dir/eval-export/step-N (the wrapper copies it home); 0 = final only
     eval_every: int = Field(default=0, ge=0)
     stop_file: Path | None = None  # created by the wrapper on USR1
+    # judge spend cap over the whole run (all jobs): past it the run stops at
+    # the next step end and finishes there (final export + done). Ledger: a
+    # home file (the wrapper sets GRPO_COST_LEDGER), so node switches keep it.
+    max_judge_cost_usd: float | None = Field(default=None, gt=0.0)
+    cost_ledger: Path | None = None
     # health (sliding window over finished rollouts)
     health_window: int = Field(default=64, ge=4)
     health_min_rollouts: int = Field(default=32, ge=1)
@@ -325,6 +330,64 @@ def completion_message(info: RolloutInfo, verdict: RolloutVerdict) -> dict[str, 
 
 class GrpoUnhealthy(RuntimeError):
     """Rollouts are broken for good; the run stops (worker retries / parks)."""
+
+
+class JudgeCostCap:
+    """Judge spend of a run across jobs. ``prior`` = the ledger's total at
+    start (earlier jobs); this process adds its judge telemetry cost."""
+
+    MARKER = "COST_CAP.json"
+
+    def __init__(self, ledger: Path | None, cap: float | None) -> None:
+        self.ledger = ledger
+        self.cap = cap
+        self.prior = 0.0
+        self.total = 0.0
+        self._last_write = 0.0
+        if ledger is not None and ledger.exists():
+            try:
+                self.prior = float(json.loads(ledger.read_text())["total_usd"])
+            except (ValueError, KeyError, TypeError):
+                self.prior = 0.0
+        self.total = self.prior
+
+    @property
+    def exceeded(self) -> bool:
+        return self.cap is not None and self.total > self.cap
+
+    def update(self, process_cost: float, *, force: bool = False) -> bool:
+        """New total (prior + this process); True once past the cap."""
+        self.total = self.prior + max(0.0, process_cost)
+        now = time.time()
+        if self.ledger is not None and (
+            force or self.exceeded or now - self._last_write > 30
+        ):
+            write_json_atomic(
+                self.ledger,
+                {
+                    "total_usd": round(self.total, 6),
+                    "cap_usd": self.cap,
+                    "t": round(now, 1),
+                },
+            )
+            self._last_write = now
+        return self.exceeded
+
+    def trip(self, out_dir: Path) -> None:
+        """Marker in out_dir and next to the ledger: the run ends at this step."""
+        payload = {
+            "total_usd": round(self.total, 4),
+            "cap_usd": self.cap,
+            "t": round(time.time(), 1),
+        }
+        write_json_atomic(out_dir / self.MARKER, payload)
+        if self.ledger is not None:
+            write_json_atomic(self.ledger.parent / self.MARKER, payload)
+
+
+def cost_capped(out_dir: Path, ledger: Path | None) -> bool:
+    places = [out_dir] + ([ledger.parent] if ledger is not None else [])
+    return any((d / JudgeCostCap.MARKER).exists() for d in places)
 
 
 class RolloutHealth:

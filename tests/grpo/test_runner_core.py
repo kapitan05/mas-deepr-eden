@@ -364,3 +364,40 @@ def test_config_rejects_bad_combinations(tmp_path: Path) -> None:
         )
     )
     assert ok.eval_every == 20
+
+
+def test_judge_cost_cap_ledger_across_jobs(tmp_path: Path) -> None:
+    """User 2026-12-28 #7: stop the run once judge spend passes the cap; the
+    ledger (home file) carries the spend of earlier jobs."""
+    from mas_deepr_eden.grpo.runner_core import JudgeCostCap, cost_capped
+
+    ledger = tmp_path / "home" / "judge_cost.json"
+    ledger.parent.mkdir()
+    first = JudgeCostCap(ledger, 50.0)
+    assert not first.update(30.0, force=True)
+    assert json.loads(ledger.read_text())["total_usd"] == 30.0
+    second = JudgeCostCap(ledger, 50.0)  # next job: prior 30
+    assert second.prior == 30.0 and not second.exceeded
+    assert not second.update(19.0)
+    assert second.update(21.0)  # 51 > 50, ledger written at once
+    assert json.loads(ledger.read_text())["total_usd"] == 51.0
+    out = tmp_path / "node"
+    out.mkdir()
+    assert not cost_capped(out, ledger)
+    second.trip(out)
+    assert cost_capped(out, ledger)
+    assert cost_capped(tmp_path / "other-node", ledger)  # home marker
+    assert JudgeCostCap(ledger, 50.0).exceeded
+    assert not JudgeCostCap(ledger, None).exceeded  # no cap: ledger only
+    assert JudgeCostCap(tmp_path / "missing.json", 1.0).prior == 0.0
+
+
+def test_runner_config_cost_env(tmp_path: Path) -> None:
+    cfg = RunnerConfig.from_env(
+        _env(
+            tmp_path,
+            GRPO_MAX_JUDGE_COST_USD="50",
+            GRPO_COST_LEDGER="/home/x/judge_cost.json",
+        )
+    )
+    assert cfg.max_judge_cost_usd == 50.0 and str(cfg.cost_ledger).endswith(".json")

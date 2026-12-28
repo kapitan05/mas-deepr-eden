@@ -45,11 +45,13 @@ from mas_deepr_eden.grpo.rollout_adapter import MasRolloutAdapter
 from mas_deepr_eden.grpo.runner_core import (
     EXIT_STOPPED,
     GrpoUnhealthy,
+    JudgeCostCap,
     MasReward,
     RolloutHealth,
     RunnerConfig,
     async_grpo_kwargs,
     completion_message,
+    cost_capped,
     judge_rollout,
     load_rows,
     masked_turn,
@@ -93,6 +95,28 @@ class MasRolloutLoop(AsyncRolloutLoop):
             http_timeout_s=self.cfg.http_timeout_s,
         )
         self.health_log = self.cfg.out_dir / "health.jsonl"
+        self.reward_engine = reward.engine()
+        self.cost_cap = JudgeCostCap(self.cfg.cost_ledger, self.cfg.max_judge_cost_usd)
+        self.cost_tripped = False
+
+    def _check_cost(self) -> None:
+        """Past the judge cost cap: marker + STOP file (the trainer saves and
+        stops at the next step end; main() then finishes the run there)."""
+        if self.cfg.max_judge_cost_usd is None and self.cfg.cost_ledger is None:
+            return
+        if (
+            self.cost_cap.update(_judge_cost(self.reward_engine))
+            and not self.cost_tripped
+        ):
+            self.cost_tripped = True
+            self.cost_cap.trip(self.cfg.out_dir)
+            if self.cfg.stop_file is not None:
+                self.cfg.stop_file.touch()
+            print(
+                f"GRPO judge cost ${self.cost_cap.total:.2f} > cap "
+                f"${self.cost_cap.cap}: stopping",
+                flush=True,
+            )
 
     async def generate_one(
         self,
@@ -127,6 +151,7 @@ class MasRolloutLoop(AsyncRolloutLoop):
             self._rates[key][1] += 1
         self._rates["mas/turns_mean"][0] += verdict.turns
         self._rates["mas/turns_mean"][1] += 1
+        self._check_cost()
         reason = self.health.add(verdict)
         if reason:
             with self.health_log.open("a", encoding="utf-8") as fh:
@@ -139,6 +164,12 @@ class MasRolloutLoop(AsyncRolloutLoop):
             tool_call_count=info.browser_tool_calls,
             tool_failure_count=info.invalid_tool_calls,
         )
+
+
+def _judge_cost(engine: Any) -> float:
+    judge = getattr(engine, "judge", None)
+    telemetry = getattr(judge, "telemetry", None)
+    return float(getattr(telemetry, "cost_usd", 0.0) or 0.0)
 
 
 class MasGRPOTrainer(AsyncGRPOTrainer):
@@ -341,6 +372,14 @@ def main() -> int:
             write_json_atomic(done_file, {"step": trained_steps(cfg.out_dir)})
         print(f"GRPO already at max_steps={cfg.max_steps}", flush=True)
         return 0
+    capped_before = (
+        cost_capped(cfg.out_dir, cfg.cost_ledger)
+        or JudgeCostCap(cfg.cost_ledger, cfg.max_judge_cost_usd).exceeded
+    )
+    if capped_before and cfg.stop_file is not None:
+        # restarted past the cap (job died before finishing): one step, then end
+        print("GRPO judge cost cap reached earlier: resume, stop, finish", flush=True)
+        cfg.stop_file.touch()
 
     rows = load_rows(cfg.prompts, limit=cfg.prompt_limit)
     kwargs = async_grpo_kwargs(
@@ -410,12 +449,16 @@ def main() -> int:
         )
     trainer.train(resume_from_checkpoint=resume)
     step = int(trainer.state.global_step)
-    if stop_cb.stopped and step < cfg.max_steps:
+    capped = cost_capped(cfg.out_dir, cfg.cost_ledger)
+    if stop_cb.stopped and step < cfg.max_steps and not capped:
         print(f"GRPO stopped on request at step {step}", flush=True)
         return EXIT_STOPPED
     save_eval_snapshot(trainer, cfg.out_dir / "final_model", cfg.memory_mode == "lora")
     if is_main:
-        write_json_atomic(done_file, {"step": step, "t": round(time.time(), 1)})
+        done: dict[str, Any] = {"step": step, "t": round(time.time(), 1)}
+        if capped:
+            done["reason"] = "judge_cost_cap"
+        write_json_atomic(done_file, done)
         print(f"GRPO done at step {step}", flush=True)
     return 0
 

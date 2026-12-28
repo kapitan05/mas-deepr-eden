@@ -223,6 +223,7 @@ wait_rdv "$RDV/url" 2400 || fail "no vLLM url from the policy node"
 
 export GRPO_VLLM_URL; GRPO_VLLM_URL=$(cat "$RDV/url")
 export GRPO_OUT_DIR=$NODE_OUT GRPO_STOP_FILE=$NODE_OUT/STOP GRPO_PROFILE
+export GRPO_COST_LEDGER=${GRPO_COST_LEDGER:-$HOME_OUT/judge_cost.json}  # judge spend across jobs (cap: GRPO_MAX_JUDGE_COST_USD)
 export MAS_CONTEXT_WINDOW_TOKENS=$MAX_MODEL_LEN
 MODE=${GRPO_MEMORY_MODE:-fsdp2}
 ACC=(--num_processes "$NPROC" --main_process_port "$(free_port)")
@@ -270,6 +271,7 @@ case "$rc" in
     [ -f "$NODE_OUT/TRAIN_DONE" ] || fail "learner rc 0 without TRAIN_DONE"
     STEP=$("$PY" -c "import json,sys; print(json.load(open(sys.argv[1]))['step'])" "$NODE_OUT/TRAIN_DONE")
     [ -d "$NODE_OUT/final_model" ] && { grpo_export_eval_ckpt "$NODE_OUT/final_model" "$STEP" "$PY" || fail "final export"; }
+    [ -d "$HOME_OUT/evals/step-$STEP" ] && echo "$HOME_OUT/evals/step-$STEP" > "$HOME_OUT/FINAL_MODEL"  # next stage / final evals (MODEL_FILE)
     echo "step=$STEP model=$HOME_OUT/evals/step-$STEP" > "$HOME_OUT/DONE"
     grpo_event "DONE at step $STEP"
     echo done > "$RDV/done"

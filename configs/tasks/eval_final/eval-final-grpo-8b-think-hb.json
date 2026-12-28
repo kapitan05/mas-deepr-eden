@@ -1,0 +1,25 @@
+{
+  "id": "eval-final-grpo-8b-think-hb",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 66,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "MODEL_LABEL": "grpo-qwen3-8b-think",
+    "MODEL_FILE": "runs/grpo/grpo-stage2-8b-think/FINAL_MODEL",
+    "BENCHES": "healthbench"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/eval_final/smoke-base-8b-think/DONE",
+    "runs/grpo/grpo-stage2-8b-think/FINAL_MODEL"
+  ],
+  "done_marker": "runs/eval_final/grpo-qwen3-8b-think/healthbench/results.json",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "User decision 2026-12-28 #9: final benchmarks of the GRPO model (stage-2 final, FINAL_MODEL written by train_grpo.sh at DONE); one task per benchmark."
+}
