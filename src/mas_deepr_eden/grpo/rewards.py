@@ -37,12 +37,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import statistics
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -375,6 +376,96 @@ def build_chat_completion_kwargs(
     return kwargs
 
 
+def _parse_single_score(raw: str) -> float | None:
+    """Parse ``{"score": 0..2}`` -> normalized ``[0.0, 1.0]``, or ``None``."""
+    obj = extract_json_object(raw)
+    if obj is None or "score" not in obj:
+        return None
+    val = obj["score"]
+    if isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(num) or math.isinf(num):
+        return None
+    return max(0.0, min(1.0, num / 2.0))
+
+
+def _parse_batch_scores(raw: str, expected_count: int) -> list[float] | None:
+    """Parse ``{"scores": [{"index": i, "score": x}, ...]}`` for all criteria."""
+    obj = extract_json_object(raw)
+    items = obj.get("scores") if isinstance(obj, dict) else None
+    if not isinstance(items, list):
+        return None
+    by_idx: dict[int, float] = {}
+    for entry in items:
+        if not (isinstance(entry, dict) and "index" in entry and "score" in entry):
+            continue
+        raw_idx, raw_score = entry["index"], entry["score"]
+        if isinstance(raw_idx, bool) or isinstance(raw_score, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+            num = float(raw_score)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(num) or math.isinf(num):
+            continue
+        if 0 <= idx < expected_count:
+            by_idx[idx] = max(0.0, min(1.0, num / 2.0))
+    if len(by_idx) != expected_count:
+        return None
+    return [by_idx[i] for i in range(expected_count)]
+
+
+def _parse_semantic_equiv(raw: str) -> bool | None:
+    """Parse ``{"equivalent": true|false}`` -> ``bool``, or ``None``."""
+    obj = extract_json_object(raw)
+    if obj is None or not isinstance(obj.get("equivalent"), bool):
+        return None
+    return bool(obj["equivalent"])
+
+
+def _parse_evolving_rubrics(
+    raw: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Parse evolving-rubric generation JSON object, or ``None``."""
+    obj = extract_json_object(raw)
+    if not isinstance(obj, dict):
+        return None
+    pos = obj.get("positive_rubrics")
+    neg = obj.get("negative_rubrics")
+    if pos is not None and not isinstance(pos, list):
+        return None
+    if neg is not None and not isinstance(neg, list):
+        return None
+    if pos is None and neg is None:
+        return None
+    return (
+        [r for r in (pos or []) if isinstance(r, dict)],
+        [r for r in (neg or []) if isinstance(r, dict)],
+    )
+
+
+def _default_cache_validator(system_prompt: str, raw: str) -> bool:
+    """Only cache responses that match the prompt's expected parsed schema."""
+    if system_prompt == RUBRIC_SCORING_PROMPT:
+        return _parse_single_score(raw) is not None
+    if system_prompt == SHORT_SEMANTIC_JUDGE_PROMPT:
+        return _parse_semantic_equiv(raw) is not None
+    if system_prompt == INSTANCE_WISE_RUBRIC_GENERATION_PROMPT:
+        return _parse_evolving_rubrics(raw) is not None
+    if system_prompt == BATCH_RUBRIC_SCORING_PROMPT:
+        obj = extract_json_object(raw)
+        items = obj.get("scores") if isinstance(obj, dict) else None
+        if not isinstance(items, list) or not items:
+            return False
+        return _parse_batch_scores(raw, len(items)) is not None
+    return _parse_single_score(raw) is not None
+
+
 class OpenAIJudgeClient:
     """Async OpenAI-compatible judge with caching, pacing, retries & cost tracking."""
 
@@ -403,7 +494,11 @@ class OpenAIJudgeClient:
         system_prompt: str,
         user_prompt: str,
         reasoning_effort: ReasoningEffort | None = None,
+        cache_validator: Callable[[str], bool] | None = None,
     ) -> str:
+        validator = cache_validator or (
+            lambda raw: _default_cache_validator(system_prompt, raw)
+        )
         eff = (
             (reasoning_effort or self.config.reasoning_effort)
             if is_reasoning_model(self.config.model)
@@ -416,7 +511,7 @@ class OpenAIJudgeClient:
         )
         if self._cache and cache_key:
             cached = self._cache.get(cache_key)
-            if cached is not None:
+            if cached is not None and validator(cached):
                 self.telemetry.cache_hits += 1
                 return cached
 
@@ -466,13 +561,8 @@ class OpenAIJudgeClient:
         content = ""
         if resp.choices:
             content = str(resp.choices[0].message.content or "")
-        # Never poison JudgeCache with empty or non-JSON responses.
-        if (
-            self._cache
-            and cache_key
-            and content
-            and extract_json_object(content) is not None
-        ):
+        # Only cache responses that actually parse into valid judge outputs.
+        if self._cache and cache_key and content and validator(content):
             self._cache.put(cache_key, content)
         return content
 
@@ -907,6 +997,28 @@ class PhasedRewardEngine:
         if target is not None:
             self.buffer.save(target)
 
+    async def _call_judge(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        reasoning_effort: ReasoningEffort | None = None,
+        cache_validator: Callable[[str], bool] | None = None,
+    ) -> str:
+        assert self.judge is not None
+        if isinstance(self.judge, OpenAIJudgeClient):
+            return await self.judge.complete(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                reasoning_effort=reasoning_effort,
+                cache_validator=cache_validator,
+            )
+        return await self.judge.complete(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            reasoning_effort=reasoning_effort,
+        )
+
     async def _score_one_criterion(
         self, question: str, response: str, spec: RubricSpec
     ) -> float | None:
@@ -917,21 +1029,18 @@ class PhasedRewardEngine:
             f"<criterion>{spec.description}</criterion>"
         )
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=RUBRIC_SCORING_PROMPT,
                 user_prompt=user_prompt,
+                cache_validator=lambda s: _parse_single_score(s) is not None,
             )
         except Exception:
             return None
-        obj = extract_json_object(raw)
-        if obj is None or "score" not in obj:
+        parsed = _parse_single_score(raw)
+        if parsed is None:
             self.judge.telemetry.parse_failures += 1
             return None
-        try:
-            return max(0.0, min(1.0, float(obj["score"]) / 2.0))
-        except (TypeError, ValueError):
-            self.judge.telemetry.parse_failures += 1
-            return None
+        return parsed
 
     async def _score_rubric_list(
         self, question: str, response: str, rubrics: Sequence[RubricSpec]
@@ -957,30 +1066,20 @@ class PhasedRewardEngine:
             f"<response>{response}</response>\n"
             f"<criteria>\n{criteria_lines}\n</criteria>"
         )
+        n_rubrics = len(rubrics)
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=BATCH_RUBRIC_SCORING_PROMPT,
                 user_prompt=user_prompt,
+                cache_validator=lambda s: _parse_batch_scores(s, n_rubrics) is not None,
             )
         except Exception:
             # Outage / network failure: do not score as 0 and do not fan out N calls.
             return None
 
-        obj = extract_json_object(raw)
-        items = obj.get("scores") if isinstance(obj, dict) else None
-        if isinstance(items, list):
-            by_idx: dict[int, float] = {}
-            for entry in items:
-                if isinstance(entry, dict) and "index" in entry and "score" in entry:
-                    try:
-                        idx = int(entry["index"])
-                        val = max(0.0, min(1.0, float(entry["score"]) / 2.0))
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 <= idx < len(rubrics):
-                        by_idx[idx] = val
-            if len(by_idx) == len(rubrics):
-                return [by_idx[i] for i in range(len(rubrics))]
+        parsed_batch = _parse_batch_scores(raw, n_rubrics)
+        if parsed_batch is not None:
+            return parsed_batch
         self.judge.telemetry.parse_failures += 1
         # Malformed batch JSON: score individually; fail rollout if any fails.
         indiv = list(
@@ -1015,23 +1114,19 @@ class PhasedRewardEngine:
         if isinstance(self.judge, OpenAIJudgeClient):
             gen_effort = self.judge.config.generation_reasoning_effort
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=INSTANCE_WISE_RUBRIC_GENERATION_PROMPT,
                 user_prompt=user_prompt,
                 reasoning_effort=gen_effort,
+                cache_validator=lambda s: _parse_evolving_rubrics(s) is not None,
             )
         except Exception:
             return [], []
-        obj = extract_json_object(raw)
-        if not isinstance(obj, dict):
+        parsed = _parse_evolving_rubrics(raw)
+        if parsed is None:
             self.judge.telemetry.parse_failures += 1
             return [], []
-        pos = obj.get("positive_rubrics")
-        neg = obj.get("negative_rubrics")
-        return (
-            [r for r in pos if isinstance(r, dict)] if isinstance(pos, list) else [],
-            [r for r in neg if isinstance(r, dict)] if isinstance(neg, list) else [],
-        )
+        return parsed
 
     async def _semantic_short_match(
         self, question: str, pred: str, gold: str
@@ -1046,17 +1141,18 @@ class PhasedRewardEngine:
             f"<candidate_answer>{pred}</candidate_answer>"
         )
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=SHORT_SEMANTIC_JUDGE_PROMPT,
                 user_prompt=user_prompt,
+                cache_validator=lambda s: _parse_semantic_equiv(s) is not None,
             )
         except Exception:
             return None
-        obj = extract_json_object(raw)
-        if obj is None or "equivalent" not in obj:
+        parsed = _parse_semantic_equiv(raw)
+        if parsed is None:
             self.judge.telemetry.parse_failures += 1
             return None
-        return obj.get("equivalent") is True
+        return parsed
 
     async def _score_short_group(
         self, item: PromptItem, rollouts: Sequence[RolloutInfo]

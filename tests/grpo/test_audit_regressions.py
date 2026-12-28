@@ -1396,3 +1396,390 @@ async def test_bro1_judge_semaphore_released_during_retry_backoff(
         assert events == ["req1_fail", "req2_ok", "req1_retry_ok"]
     finally:
         await client.close()
+
+
+# ---------------------------------------------------------------------------
+# PR #13 Re-test Regressions (Items 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_retest_01_grpo_lib_default_60s_quiet_restore_resume_and_final_mirror(
+    tmp_path: Path,
+) -> None:
+    """PR #13 re-test #1: default CKPT_QUIET_S=60 applies ONLY to --quiet
+    background mirror; restore, resume, and final mirror use marker only and
+    never delete a newer node checkpoint."""
+    lib = ROOT / "jobs/grpo/grpo_lib.sh"
+    home_out = tmp_path / "home_out"
+    n_fresh = tmp_path / "node_fresh"
+    n_ahead = tmp_path / "node_ahead"
+
+    # Seed home with complete checkpoint-40.
+    ckpt40 = home_out / "resume" / "checkpoint-40"
+    ckpt40.mkdir(parents=True)
+    (ckpt40 / "trainer_state.json").write_text('{"global_step": 40}\n')
+    (ckpt40 / "COMPLETE").write_text("")
+
+    script = f"""
+set -euo pipefail
+export REPO="{tmp_path}"
+export HOME_OUT="{home_out}"
+export NODE_OUT="{n_fresh}"
+export GRPO_PY="{sys.executable}"
+unset CKPT_QUIET_S
+. "{lib}"
+[ "$CKPT_QUIET_S" = "60" ]
+
+# 1. Fresh node restores checkpoint-40 and IMMEDIATELY finds it (no 60s wait!).
+grpo_restore_state
+got=$(grpo_latest_ckpt "$NODE_OUT")
+[ "$(basename "$got")" = "checkpoint-40" ]
+
+# 2. Node has fresh checkpoint-50 (age 0s < 60s), home has older checkpoint-40:
+#    grpo_restore_state MUST keep checkpoint-50 (never rm -rf it!).
+export NODE_OUT="{n_ahead}"
+mkdir -p "$NODE_OUT/checkpoint-50"
+echo '{{"global_step": 50}}' > "$NODE_OUT/checkpoint-50/trainer_state.json"
+grpo_restore_state
+[ -f "$NODE_OUT/checkpoint-50/trainer_state.json" ]
+[ "$(basename "$(grpo_latest_ckpt "$NODE_OUT")")" = "checkpoint-50" ]
+
+# 3. Background --quiet mirror skips fresh checkpoint-50 (< 60s old).
+grpo_mirror_state --quiet
+[ ! -e "$HOME_OUT/resume/checkpoint-50" ]
+[ -f "$HOME_OUT/resume/checkpoint-40/COMPLETE" ]
+
+# 4. Final mirror (without --quiet) at job stop mirrors fresh checkpoint-50 immediately!
+grpo_mirror_state
+[ -f "$HOME_OUT/resume/checkpoint-50/COMPLETE" ]
+
+# 5. Background --quiet mirror DOES mirror checkpoint-60 once older than 60s.
+mkdir -p "$NODE_OUT/checkpoint-60"
+echo '{{"global_step": 60}}' > "$NODE_OUT/checkpoint-60/trainer_state.json"
+grpo_mirror_state --quiet
+[ ! -e "$HOME_OUT/resume/checkpoint-60" ]
+"{sys.executable}" - "$NODE_OUT/checkpoint-60/trainer_state.json" <<'PY'
+import os, sys, time
+t = time.time() - 90
+os.utime(sys.argv[1], (t, t))
+PY
+grpo_mirror_state --quiet
+[ -f "$HOME_OUT/resume/checkpoint-60/COMPLETE" ]
+"""
+    res = _run_bash(script)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+
+def test_retest_02_grpo_lib_rubric_step_without_any_checkpoint(tmp_path: Path) -> None:
+    """PR #13 re-test #2: _grpo_file_step reads/writes rubric_buffer.json.step
+    consistently so old rubrics never overwrite new ones even with ZERO checkpoints."""
+    lib = ROOT / "jobs/grpo/grpo_lib.sh"
+    home_out = tmp_path / "home_out"
+    n1 = tmp_path / "node1"
+    n2 = tmp_path / "node2"
+
+    script = f"""
+set -euo pipefail
+export REPO="{tmp_path}"
+export HOME_OUT="{home_out}"
+export NODE_OUT="{n1}"
+export GRPO_PY="{sys.executable}"
+. "{lib}"
+
+# Node 1 at step 5 with NO checkpoint anywhere.
+mkdir -p "$NODE_OUT"
+echo '{{"step": 5}}' > "$NODE_OUT/status.json"
+echo '{{"rubrics": "step-5"}}' > "$NODE_OUT/rubric_buffer.json"
+grpo_mirror_state
+[ "$(_grpo_file_step "$HOME_OUT/resume/rubric_buffer.json")" = "5" ]
+[ "$(_grpo_file_step "$NODE_OUT/rubric_buffer.json")" = "5" ]
+
+# Fresh Node 2 restores step-5 rubrics, advances to step 25 (still NO checkpoint).
+export NODE_OUT="{n2}"
+grpo_restore_state
+grep -q '"step-5"' "$NODE_OUT/rubric_buffer.json"
+echo '{{"step": 25}}' > "$NODE_OUT/status.json"
+echo '{{"rubrics": "step-25"}}' > "$NODE_OUT/rubric_buffer.json"
+grpo_mirror_state
+[ "$(_grpo_file_step "$HOME_OUT/resume/rubric_buffer.json")" = "25" ]
+grep -q '"step-25"' "$HOME_OUT/resume/rubric_buffer.json"
+
+# Stale Node 1 (still step 5, NO checkpoint) attempts mirror -> MUST NOT overwrite 25!
+export NODE_OUT="{n1}"
+grpo_mirror_state
+grep -q '"step-25"' "$HOME_OUT/resume/rubric_buffer.json"
+[ "$(_grpo_file_step "$HOME_OUT/resume/rubric_buffer.json")" = "25" ]
+
+# Restore on stale Node 1 -> MUST upgrade rubric_buffer.json from step 5 to step 25!
+grpo_restore_state
+grep -q '"step-25"' "$NODE_OUT/rubric_buffer.json"
+[ "$(_grpo_file_step "$NODE_OUT/rubric_buffer.json")" = "25" ]
+"""
+    res = _run_bash(script)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+
+def test_retest_03_mcp_watchdog_separate_stack_log_and_probe_before_restart(
+    tmp_path: Path,
+) -> None:
+    """PR #13 re-test #3: SIGUSR2 dumps to a separate stack log (never resetting
+    watched log mtime); watchdog probes before restart so hung servers restart
+    while healthy idle servers are kept alive."""
+    lib = ROOT / "jobs/grpo/grpo_lib.sh"
+    fake_mas = tmp_path / "mas"
+    (fake_mas / "scripts").mkdir(parents=True)
+    (fake_mas / "scripts" / "run_mcp_server.py").write_text(
+        "import os, time\n"
+        "print(f'FAKE_MCP_UP pid={os.getpid()}', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    # --- Case A: Hung server (startup preflight OK, watchdog probe FAILS) ---
+    stub_hung = tmp_path / "stub_hung"
+    pkg_h = stub_hung / "src" / "mas_deepr_eden" / "sft"
+    pkg_h.mkdir(parents=True)
+    (stub_hung / "src" / "mas_deepr_eden" / "__init__.py").write_text("")
+    (pkg_h / "__init__.py").write_text("")
+    probe_flag = tmp_path / "probe_hung_flag"
+    # First call (startup preflight) creates flag and returns 0; later probes fail!
+    (pkg_h / "preflight.py").write_text(
+        "from pathlib import Path\n"
+        f"p = Path({str(probe_flag)!r})\n"
+        "if not p.exists():\n"
+        "    p.write_text('started')\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+
+    script_hung = f"""
+set -euo pipefail
+export REPO="{tmp_path}/hung_repo"
+export SRC="{stub_hung}"
+export HOME_OUT="{tmp_path}/hung_home"
+export NODE_OUT="{tmp_path}/hung_node"
+export GRPO_MCP_BOOT_S=1
+export GRPO_WATCHDOG_POLL_S=1
+export GRPO_MCP_STALL_DUMP_S=1
+export GRPO_MCP_STALL_RESTART_S=2
+free_port() {{ echo 18766; }}
+. "{lib}"
+trap 'grpo_stop_mcp' EXIT
+grpo_start_mcp_with_watchdog "{sys.executable}" "{fake_mas}" "{tmp_path}/hung_logs"
+pid1=$(cat "$NODE_OUT/mcp.pid")
+# Wait long enough for dump (>1s), restart (>2s), probe failure, and relaunch.
+sleep 6
+pid2=$(cat "$NODE_OUT/mcp.pid")
+# Stack dump must have landed in separate mcp-stacks-*.log (NOT mcp-*.log).
+test -s "{tmp_path}/hung_logs/mcp-stacks-manual.log"
+! grep -q "Current thread" "{tmp_path}/hung_logs/mcp-manual.log"
+# Hung server MUST have been restarted with a new live PID.
+[ "$pid1" != "$pid2" ]
+kill -0 "$pid2"
+"""
+    res_hung = _run_bash(script_hung)
+    assert res_hung.returncode == 0, (
+        f"hung stdout:\n{res_hung.stdout}\nstderr:\n{res_hung.stderr}"
+    )
+
+    # --- Case B: Healthy idle server (silent log, probe SUCCEEDS -> NOT killed) ---
+    stub_ok = tmp_path / "stub_ok"
+    pkg_o = stub_ok / "src" / "mas_deepr_eden" / "sft"
+    pkg_o.mkdir(parents=True)
+    (stub_ok / "src" / "mas_deepr_eden" / "__init__.py").write_text("")
+    (pkg_o / "__init__.py").write_text("")
+    (pkg_o / "preflight.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+
+    script_idle = f"""
+set -euo pipefail
+export REPO="{tmp_path}/idle_repo"
+export SRC="{stub_ok}"
+export HOME_OUT="{tmp_path}/idle_home"
+export NODE_OUT="{tmp_path}/idle_node"
+export GRPO_MCP_BOOT_S=1
+export GRPO_WATCHDOG_POLL_S=1
+export GRPO_MCP_STALL_DUMP_S=1
+export GRPO_MCP_STALL_RESTART_S=2
+free_port() {{ echo 18767; }}
+. "{lib}"
+trap 'grpo_stop_mcp' EXIT
+grpo_start_mcp_with_watchdog "{sys.executable}" "{fake_mas}" "{tmp_path}/idle_logs"
+pid1=$(cat "$NODE_OUT/mcp.pid")
+sleep 5
+pid2=$(cat "$NODE_OUT/mcp.pid")
+[ "$pid1" = "$pid2" ]
+kill -0 "$pid1"
+grep -q "probe OK (healthy idle)" "{tmp_path}/idle_logs/mcp-stall-manual.log"
+"""
+    res_idle = _run_bash(script_idle)
+    assert res_idle.returncode == 0, (
+        f"idle stdout:\n{res_idle.stdout}\nstderr:\n{res_idle.stderr}"
+    )
+
+
+def test_retest_04_prep_rl_pool_fails_on_missing_or_empty_exclude(
+    tmp_path: Path,
+) -> None:
+    """PR #13 re-test #4: prep_rl_pool.sh must fail loudly if ANY required
+    exclude file is missing or empty (never drop it silently)."""
+    fake_home = tmp_path / "home"
+    fake_repo = fake_home / "mas-deepr-eden"
+    (fake_repo / "runs" / "data" / "eval").mkdir(parents=True)
+    required = [
+        fake_repo / "runs/data/prompts.jsonl",
+        fake_repo / "runs/data/prompts_v2.jsonl",
+        fake_repo / "runs/data/prompts_think.jsonl",
+        fake_repo / "runs/data/eval/indomain.jsonl",
+        fake_repo / "runs/data/eval/train_exclude_neardup.jsonl",
+        fake_repo / "runs/data/eval/train_exclude_sqav2.jsonl",
+    ]
+    for p in required:
+        p.write_text('{"question_id":"q1","prompt":"p"}\n', encoding="utf-8")
+
+    # 1. Missing prompts_v2.jsonl -> must exit non-zero and NOT touch DONE.
+    (fake_repo / "runs/data/prompts_v2.jsonl").unlink()
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "HOME": str(fake_home),
+        "SRC": str(ROOT),
+        "TASK_LOCAL": str(tmp_path / "local"),
+        "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+    }
+    res_missing = subprocess.run(
+        ["bash", str(ROOT / "jobs/grpo/prep_rl_pool.sh")],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert res_missing.returncode != 0
+    assert "prompts_v2.jsonl" in res_missing.stderr
+    assert not (fake_repo / "runs/data/rl/DONE").exists()
+
+    # 2. All present, but train_exclude_sqav2.jsonl is 0 bytes -> must fail too!
+    (fake_repo / "runs/data/prompts_v2.jsonl").write_text(
+        '{"question_id":"q1","prompt":"p"}\n', encoding="utf-8"
+    )
+    (fake_repo / "runs/data/eval/train_exclude_sqav2.jsonl").write_text(
+        "", encoding="utf-8"
+    )
+    res_empty = subprocess.run(
+        ["bash", str(ROOT / "jobs/grpo/prep_rl_pool.sh")],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert res_empty.returncode != 0
+    assert "train_exclude_sqav2.jsonl" in res_empty.stderr
+    assert not (fake_repo / "runs/data/rl/DONE").exists()
+
+
+async def test_retest_05_judge_cache_only_caches_parsed_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #13 re-test #5: valid JSON lacking a parseable score (e.g.
+    {"reasoning": "..."} or {"score": true} or incomplete batch) must NEVER be
+    cached; a later valid score succeeds and caches cleanly."""
+    from mas_deepr_eden.grpo.rewards import (
+        RUBRIC_SCORING_PROMPT,
+        JudgeCache,
+        RubricSpec,
+    )
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    db = tmp_path / "judge_retest5.sqlite"
+    client = OpenAIJudgeClient(
+        JudgeConfig(model="gpt-6-luna", cache_path=db, max_retries=1)
+    )
+    engine = PhasedRewardEngine(
+        RewardConfig(stage="stage2", evolving_rubrics=False, batch_rubrics=True),
+        judge=client,
+    )
+
+    # Sequence of judge replies for the SAME single criterion:
+    #   1) valid JSON WITHOUT "score" -> must NOT cache, returns None
+    #   2) valid JSON with bool "score": true -> must NOT cache, returns None
+    #   3) valid parsed score {"score": 2} -> returns 1.0 AND caches it
+    #   4) subsequent call hits cache (no backend call!)
+    replies = [
+        '{"reasoning": "looks thorough but forgot score field"}',
+        '{"score": true}',
+        '{"score": 2}',
+    ]
+    backend_calls = {"n": 0}
+
+    async def fake_create(**_: Any) -> Any:
+        backend_calls["n"] += 1
+        txt = replies.pop(0)
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content=txt))], usage=None
+        )
+
+    monkeypatch.setattr(client._client.chat.completions, "create", fake_create)
+    try:
+        spec = RubricSpec(description="Explains mechanism clearly.", weight=1.0)
+        assert await engine._score_one_criterion("Q?", "Ans", spec) is None
+        assert await engine._score_one_criterion("Q?", "Ans", spec) is None
+        conn = sqlite3.connect(str(db))
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM judge_cache").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+        # Third attempt gets valid score -> NOT stuck on cached failure!
+        score = await engine._score_one_criterion("Q?", "Ans", spec)
+        assert score == 1.0
+        assert backend_calls["n"] == 3
+        conn = sqlite3.connect(str(db))
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM judge_cache").fetchone()[0] == 1
+        finally:
+            conn.close()
+
+        # Fourth attempt hits cache (no extra backend call).
+        score_cached = await engine._score_one_criterion("Q?", "Ans", spec)
+        assert score_cached == 1.0
+        assert backend_calls["n"] == 3
+        assert client.telemetry.cache_hits == 1
+
+        # Incomplete batch response (1 of 2 indices) must NOT be cached either!
+        specs2 = [
+            RubricSpec(description="Crit A", weight=1.0),
+            RubricSpec(description="Crit B", weight=1.0),
+        ]
+        # Batch returns only index 0 (missing index 1) -> fallback scores A=2, B=0.
+        replies.extend(
+            [
+                '{"scores": [{"index": 0, "score": 2}]}',
+                '{"score": 2}',
+                '{"score": 0}',
+            ]
+        )
+        batch_res = await engine._score_rubric_list("Q2?", "Ans2", specs2)
+        assert batch_res == [1.0, 0.0]
+        conn = sqlite3.connect(str(db))
+        try:
+            cached_rows = [
+                r[0]
+                for r in conn.execute("SELECT response FROM judge_cache").fetchall()
+            ]
+        finally:
+            conn.close()
+        assert not any('"scores"' in r for r in cached_rows)
+
+        # Pre-existing poisoned entry in SQLite must be bypassed and replaced!
+        poisoned_key = JudgeCache.make_key(
+            "gpt-6-luna", "low", RUBRIC_SCORING_PROMPT, "poisoned-prompt"
+        )
+        assert client._cache is not None
+        client._cache.put(poisoned_key, '{"note": "missing score"}')
+        replies.append('{"score": 1}')
+        healed = await client.complete(
+            system_prompt=RUBRIC_SCORING_PROMPT, user_prompt="poisoned-prompt"
+        )
+        assert healed == '{"score": 1}'
+        assert client._cache.get(poisoned_key) == '{"score": 1}'
+    finally:
+        await client.close()
