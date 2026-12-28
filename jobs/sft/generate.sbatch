@@ -110,10 +110,11 @@ if [ "${LOCAL_OUT:-1}" = 1 ]; then
   # jsonl files are append-only -> --append copies only the new tail. done.jsonl
   # is handled last and only up to the lines counted BEFORE the records were
   # copied: a question is done at home only once its records are there.
+  # jsonl (append-only, incl. telemetry/*.jsonl: '*/' lets rsync enter subdirs), then the rest
   mirror() {  # mirror [TIMEOUT_S]
     local t=${1:-900} L H
     L=$(wc -l < "$OUT/done.jsonl" 2>/dev/null || echo 0)
-    if timeout -s KILL "$t" rsync -a --append --exclude done.jsonl --include '*.jsonl' --exclude '*' "$OUT"/ "$HOME_OUT"/ \
+    if timeout -s KILL "$t" rsync -a --append --exclude done.jsonl --include '*/' --include '*.jsonl' --exclude '*' "$OUT"/ "$HOME_OUT"/ \
         && timeout -s KILL "$t" rsync -a --exclude '*.jsonl' "$OUT"/ "$HOME_OUT"/ \
         && H=$(timeout 60 bash -c "wc -l < '$HOME_OUT/done.jsonl' 2>/dev/null || echo 0") \
         && { [ "$L" -le "$H" ] || timeout -s KILL 120 bash -c \

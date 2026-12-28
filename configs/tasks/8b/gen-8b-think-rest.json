@@ -13,7 +13,8 @@
     "PROMPTS": "runs/data/prompts_think_rest.jsonl",
     "SFT_OUT": "runs/data/sft-8b-think-rest",
     "POOL_ARGS": "--all-hard",
-    "CONC": "24"
+    "CONC": "32",
+    "SERVE_TIMEOUT": "5400"
   },
   "requires": [
     "runs/probes/teacher-think/APPROVED",

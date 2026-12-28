@@ -8,7 +8,8 @@
   "profile": "qwen3-235b-think",
   "env": {
     "MODEL_LABEL": "teacher-qwen3-235b-think",
-    "BENCHES": "frames"
+    "BENCHES": "frames",
+    "SERVE_TIMEOUT": "5400"
   },
   "requires": [
     "runs/data/eval_final/manifest.json",

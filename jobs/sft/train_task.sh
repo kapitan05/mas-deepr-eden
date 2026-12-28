@@ -43,6 +43,7 @@ echo "$(date +%F' '%T) [train-task] run=$RUN profile=${TASK_PROFILE:-${MODEL_PRO
   "gpus=${CUDA_VISIBLE_DEVICES:-?} code=${CODE_SHA:-?}"
 [ -n "${TASK_PROFILE:-${MODEL_PROFILE:-}}" ] || { echo "no TASK_PROFILE: refusing (the 4B defaults would train)"; exit 2; }
 [ -f "$HOME_OUT/TRAIN_DONE" ] && { echo "TRAIN_DONE already"; exit 0; }
+[ "${AB_ONLY:-0}" = 1 ] && [ -f "$HOME_OUT/AB_DONE" ] && { echo "AB_DONE already"; exit 0; }
 if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then
   echo "TRAIN_FAILED: $(cat "$HOME_OUT/TRAIN_FAILED") -- fix, remove the file, qctl release"; exit 1
 fi
@@ -56,6 +57,7 @@ trap ':' TERM   # the worker TERMs the whole group: the child gets it directly
 while true; do wait "$CHILD"; RC=$?; kill -0 "$CHILD" 2>/dev/null || break; done
 echo "$(date +%F' '%T) [train-task] train_main rc=$RC"
 if [ -f "$HOME_OUT/TRAIN_DONE" ]; then exit 0; fi
+[ "${AB_ONLY:-0}" = 1 ] && [ -f "$HOME_OUT/AB_DONE" ] && { cat "$HOME_OUT/zero_ab.json" 2>/dev/null; exit 0; }
 if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then echo "TRAIN_FAILED: $(cat "$HOME_OUT/TRAIN_FAILED")"; exit 1; fi
 [ "$RC" -eq 0 ] && exit 75   # stopped (resumes next attempt) or the run lock is held
 exit "$RC"

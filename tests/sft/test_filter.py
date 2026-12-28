@@ -1024,3 +1024,81 @@ async def test_stats_carry_the_records_fingerprint(tmp_path: Path) -> None:
     assert stats.records_fingerprint == on_disk["records_fingerprint"] == want
     assert on_disk["out_bytes"] == cfg.out.stat().st_size
     assert on_disk["out_sha256"] == file_sha256(cfg.out)
+
+
+async def test_step_drop_keeps_clean_rows(tmp_path: Path) -> None:
+    """step_drop: a Browser row stating a number its evidence lacks is dropped
+    alone; a Synthesizer / Manager repeating that number goes too; a question
+    keeps its rows while >= 1 clean Browser row is left."""
+    evidence = '[{"title": "t", "url": "u", "snippet": "born 1899"}]'
+    flagged = _rec(
+        "q1", "browser", "born 1889", middle=[_call(), _tool(evidence)], index=0
+    )
+    clean = _rec(
+        "q1", "browser", "born 1899", middle=[_call(), _tool(evidence)], index=1
+    )
+    manager = _rec("q1", "manager", "1. when born?")
+    repeat = _rec("q1", "synthesizer", "Born 1889.\nFINAL ANSWER: Paris")
+    q2 = [
+        r.model_copy(
+            update={"question_id": "q2", "record_id": r.record_id.replace("q1", "q2")}
+        )
+        for r in (manager, flagged, clean)
+    ]
+    q2.append(_rec("q2", "synthesizer", "Born 1899.\nFINAL ANSWER: Paris"))
+    q3 = [
+        _rec("q3", "manager", "1. born 1889?"),
+        _rec("q3", "browser", "born 1889", middle=[_call(), _tool(evidence)]),
+        _rec("q3", "synthesizer", "FINAL ANSWER: Paris"),
+    ]
+    items = {q: _item(q) for q in ("q1", "q2", "q3")}
+    cfg = _cfg(tmp_path, require_grounded_numbers=True, step_drop=True)
+    res = await filter_records(
+        [manager, flagged, clean, repeat, *q2, *q3], items, cfg=cfg
+    )
+    kept = {
+        (r.question_id, r.role, r.record_id.rsplit(":", 1)[-1]) for r in res.records
+    }
+    assert kept == {
+        ("q1", "manager", "0"),
+        ("q1", "browser", "1"),
+        ("q2", "manager", "0"),
+        ("q2", "browser", "1"),
+        ("q2", "synthesizer", "0"),
+    }
+    s = res.stats
+    assert s.filter_policy == "step_drop"
+    assert s.kept_questions == 2 and s.kept_with_answer == 1
+    assert s.kept_by_kind == {"short_form": 2}
+    assert s.kept_with_answer_by_kind == {"short_form": 1}
+    assert s.input_by_kind == {"short_form": 3}
+    assert s.trajectory_rejects == {"no_clean_browser": 1}
+    assert s.step_drops == {
+        "browser:own": 3,
+        "synthesizer:repeats_flagged": 1,
+        "manager:repeats_flagged": 1,
+    }
+    verdicts = {v.question_id: v for v in res.verdicts}
+    assert verdicts["q1"].kept and verdicts["q1"].reason is None
+    assert verdicts["q3"].reason == "no_clean_browser"
+    # The old policy rejects all three questions.
+    old = await filter_records(
+        [manager, flagged, clean, repeat, *q2, *q3],
+        items,
+        cfg=_cfg(tmp_path, require_grounded_numbers=True),
+    )
+    assert old.records == [] and old.stats.filter_policy == "trajectory"
+
+
+def test_score_cache_seeds_are_read_only(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.cache.jsonl"
+    seed.write_text('{"key": "a", "v": 1}\n{"key": "b", "v": 1}\n{torn')
+    own = tmp_path / "own.cache.jsonl"
+    own.write_text('{"key": "b", "v": 2}\n')
+    cache = FileScoreCache(own, [seed, tmp_path / "missing.jsonl"])
+    assert cache.seeded == 2 and len(cache) == 2
+    assert cache.get("a") == {"key": "a", "v": 1}
+    assert cache.get("b") == {"key": "b", "v": 2}  # own file wins
+    cache.put("c", {"v": 3})
+    cache.close()
+    assert "c" not in seed.read_text() and '"c"' in own.read_text()

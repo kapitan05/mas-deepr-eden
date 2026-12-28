@@ -59,6 +59,13 @@ def shown_urls(record: SFTRecord) -> set[str]:
     return shown
 
 
+def unseen_urls(record: SFTRecord) -> set[str]:
+    """URLs a Browser or Synthesizer answer cites that its input never showed."""
+    if record.role not in ("browser", "synthesizer") or not record.messages:
+        return set()
+    return urls_in(record.messages[-1].content or "") - shown_urls(record)
+
+
 def citation_problems(record: SFTRecord) -> list[str]:
     """``uncited_finding``: a Browser answer naming no source it was shown.
     ``unseen_url``: a Browser or Synthesizer citing a URL it was never shown.
@@ -100,6 +107,24 @@ def numbers_in(text: str, *, in_urls: bool = False) -> set[str]:
     return {n for n in found if sum(c.isdigit() for c in n) >= 2}
 
 
+_DIGIT_RUN = re.compile(r"\d{2,}")
+_YEAR = re.compile(r"(?:1[6-9]|20)\d{2}")
+_DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>()\[\],;]+")
+
+
+def evidence_numbers(text: str) -> set[str]:
+    """Numbers the evidence shows: ``numbers_in(in_urls=True)``, plus digit runs
+    glued to letters by page-text cleanup or inside ids (``aged55``,
+    ``2018GL079548``), plus the year opening a longer run of an id
+    (``beq201222220`` -> 2012, ``jbee20141113`` -> 2014)."""
+    found = numbers_in(text, in_urls=True)
+    for run in _DIGIT_RUN.findall(plain_text(text)):
+        found.add(run)
+        if len(run) > 4 and _YEAR.fullmatch(run[:4]):
+            found.add(run[:4])
+    return found
+
+
 def normalize(text: str) -> str:
     """Lower-case ASCII words: accents folded, punctuation and articles dropped."""
     text = unicodedata.normalize("NFKD", plain_text(text))
@@ -121,8 +146,15 @@ def unsupported_numbers(record: SFTRecord) -> set[str]:
     count from the model's memory (Newfield "born 1889"; the page said 1899)."""
     if record.role != "browser" or not record.messages:
         return set()
-    shown = numbers_in(evidence_text(record), in_urls=True)
-    return numbers_in(record.messages[-1].content or "") - shown
+    evidence = evidence_text(record)
+    seen = plain_text(evidence).casefold()
+    finding = record.messages[-1].content or ""
+    # a DOI the evidence shows is a citation, not a fact: its digits are fine
+    finding = _DOI_RE.sub(
+        lambda m: " " if m.group(0).rstrip(".").casefold() in seen else m.group(0),
+        finding,
+    )
+    return numbers_in(finding) - evidence_numbers(evidence)
 
 
 Match = Literal["exact", "words"]

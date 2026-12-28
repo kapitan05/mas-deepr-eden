@@ -45,6 +45,12 @@ PY=$PY SRC=$SRC timeout -s KILL 900 bash "$SRC/jobs/sft/backup_artifacts.sh" > "
   || echo "artifacts backup incomplete (see $LOCAL/backup.log)"
 if [ "$RC" -eq 0 ]; then
   { date +%F' '%T; cat "$SFT_OUT/evals/SUMMARY.tsv" 2>/dev/null; } > "$SFT_OUT/evals/EVALS_DONE"
+  if [ "${SELECT_FINAL:-0}" = 1 ]; then  # user decision 2026-12-28 #5: better of epoch 3 / final
+    python3 "$SRC/src/mas_deepr_eden/sft/select_final.py" --run-dir "$SFT_OUT" --repo "$REPO" \
+      --epoch "${SELECT_EPOCH:-3}" > "$LOCAL/select_final.json"; S=$?
+    echo "$(date +%F' '%T) [track-eval] select_final rc=$S $(head -c 600 "$LOCAL/select_final.json")"
+    [ "$S" -eq 0 ] || echo "$(date +%F' '%T) [track-eval] FINAL_MODEL not written: needs a human (final evals wait on it)"
+  fi
   exit 0
 fi
 exit "$RC"

@@ -643,5 +643,5 @@ def test_summary_table(tmp_path: Path) -> None:
     lines = text.strip().split("\n")
     assert lines[0].startswith("model\tframes_acc")
     assert lines[2].split("\t")[0] == "sft-4b" and "50.0" in lines[2]
-    assert lines[1].endswith("frames,research_qa,healthbench")
+    assert lines[1].endswith("frames,research_qa,healthbench,sqav2")
     assert data["base-4b"]["simpleqa"]["headline"] == 0.25

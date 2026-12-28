@@ -1,0 +1,27 @@
+{
+  "id": "memcheck-8b-think",
+  "cmd": "bash jobs/sft/train_task.sh",
+  "shape": "W2",
+  "kind": "train",
+  "priority": 60,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "RUN": "memcheck-8b-think",
+    "DATA_DIR": "runs/probes/teacher-think/export-filtered",
+    "DATA_CHECK": "0",
+    "AB_ONLY": "1",
+    "AB_STAGES": "z3 z2",
+    "AB_STRESS_TOKENS": "21000",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+  },
+  "requires": [
+    "runs/probes/teacher-think/export-filtered/dataset_info.json"
+  ],
+  "done_marker": "runs/sft/memcheck-8b-think/AB_DONE",
+  "retries": 1,
+  "timeout_min": 240,
+  "min_left_min": 150,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "Early 8B SFT check while generation runs (~1.5 days before sft-8b-think): LLaMA-Factory env + Qwen3-8B + qwen3 thinking template on the teacher probe's 109 real rows + 2 stress rows LF cuts to cutoff_len 20480 (worst-case memory); ZeRO-3 vs ZeRO-2 A/B with a real ~112 GB save. Result: runs/sft/memcheck-8b-think/zero_ab.json (peak GB, s/step, losses). No training, nothing to home but logs. TRAIN_FAILED = nothing fits -> rethink before sft-8b-think starts."
+}

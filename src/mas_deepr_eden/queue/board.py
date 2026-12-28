@@ -49,6 +49,9 @@ DEFAULT_CONFIG: dict[str, str] = {
     "CODE_URL": "https://github.com/kapitan05/mas-deepr-eden.git",
     "GRACE_MIN": "60",  # idle wait while a parked task may get fixed
     "IDLE_EXIT_MIN": "5",  # idle wait when nothing is expected
+    # idle wait while a regular task for the lane waits on a prerequisite or a
+    # cooldown (0: off -> IDLE_EXIT_MIN; -1: until the job's end)
+    "IDLE_HOLD_MIN": "0",
     "POLL_S": "30",
     "STOP_MARGIN_S": "1200",  # USR1 to tasks this long before the job ends
     "TERM_BEFORE_END_S": "300",  # then SIGTERM to the task's process group

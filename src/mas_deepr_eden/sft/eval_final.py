@@ -1,5 +1,5 @@
 """Final benchmarks for the thesis tables: FRAMES, ResearchQA, HealthBench,
-SimpleQA. One model = one directory ``<root>/<model>/``::
+SimpleQA, SQAv2. One model = one directory ``<root>/<model>/``::
 
     <bench>/gen/                 agentic runs (``sft.generate``, eval spec)
     <bench>/grades.cache.jsonl   finished per-question grades (resume)
@@ -25,6 +25,11 @@ healthbench  oss_eval (5000), ``random.seed(42)`` shuffle, first 1000; prompt
 simpleqa     simple_qa_test_set.csv (4326), ``random.seed(42)`` shuffle, first
              1000; simple-evals A/B/C grader on the FINAL ANSWER line (DR-Tulu
              grades its extracted ``\\boxed{}`` answer). ``correct`` = score.
+sqav2        AstaBench ScholarQA-CS2 test (100, gated rubric file, pinned);
+             AstaBench's own scorer (``tools/eval/sqav2_score.py``,
+             astabench 0.3.1 as DR-Tulu); ``global_avg`` = mean of ingredient
+             recall, answer precision, citation precision and recall.
+             Conversion of our answers: ``sft/sqav2.py``.
 
 Deviations (in every results.json): judge = self-hosted gpt-oss-120b at
 temperature 0 (DR-Tulu: gpt-4.1, ResearchQA gpt-4.1-mini); single run, no
@@ -33,7 +38,8 @@ NOT_ATTEMPTED) without a judge call; a judge reply that stays unparseable
 after the retries is read leniently (counted in ``nonstrict/*``), else the
 question is a grading error (counted 0; more than max(3, 2%) -> no results).
 
-Subcommands: ``build-sets`` (CPU; pinned checksums), ``grade`` (one model x
+Subcommands: ``build-sets`` (CPU; pinned checksums), ``build-sqav2`` (CPU;
+adds sqav2.jsonl to the sets + manifest), ``grade`` (one model x
 bench, judge endpoint), ``summary`` (RESULTS.tsv over all models). Only ids,
 counts and scores go to the console; answers stay in the files.
 """
@@ -49,8 +55,10 @@ import logging
 import os
 import random
 import re
+import shutil
 import signal
 import statistics
+import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
@@ -65,6 +73,7 @@ from mas_deepr.evals.graders import (  # type: ignore[import-untyped, unused-ign
     extract_final_answer,
 )
 
+from mas_deepr_eden.sft import sqav2
 from mas_deepr_eden.sft.eval_ckpt import (
     EvalConfig,
     _transport_failure,
@@ -94,8 +103,14 @@ from mas_deepr_eden.thinking import split_thinking
 logger = logging.getLogger(__name__)
 
 Row = dict[str, Any]
-Bench = Literal["frames", "research_qa", "healthbench", "simpleqa"]
-BENCHES: tuple[Bench, ...] = ("frames", "research_qa", "healthbench", "simpleqa")
+Bench = Literal["frames", "research_qa", "healthbench", "simpleqa", "sqav2"]
+BENCHES: tuple[Bench, ...] = (
+    "frames",
+    "research_qa",
+    "healthbench",
+    "simpleqa",
+    "sqav2",
+)
 PROTOCOL_VERSION = "final-v1"
 FINAL_RUN_N = 1000
 FINAL_RUN_SEED = 42
@@ -168,7 +183,33 @@ PROTOCOLS: dict[str, Row] = {
         },
         "headline": "correct",
     },
+    "sqav2": {
+        "set": f"AstaBench ScholarQA-CS2 test: {sqav2.SQAV2_FILE} @"
+        f"{sqav2.SQAV2_REVISION[:7]}, all {sqav2.SQAV2_N} (DR-Tulu load_sqav2_data); "
+        "question + DR-Tulu's SQAv2 instruction sentence",
+        "metrics": {
+            "global_avg": "astabench 0.3.1 score_all (simplified_eval, "
+            "assess_jointly, all_at_once citations, T 0.5, top_p 0.95): mean of "
+            "the four below",
+            "ingredient_recall": "rubric ingredients, joint 0/1/2 judge, weighted",
+            "answer_precision": "1 - irrelevant paragraphs / paragraphs",
+            "citation_precision": "per claim (supporting - 0.5 title-only) / cited",
+            "citation_recall": "supported claims (title-only = half) / claims",
+        },
+        "headline": "global_avg",
+    },
 }
+SQAV2_DEVIATIONS = [
+    "judge: self-hosted openai/gpt-oss-120b through AstaBench's own scorer "
+    "(DR-Tulu: google/gemini-2.5-flash); scorer settings unchanged",
+    "answers converted from the agent's URL citations: snippets = the tool "
+    "results the agent saw for each cited URL (sft/sqav2.py); the FINAL ANSWER "
+    "line and bare source lists are left out",
+    "single run, no confidence intervals",
+    "failed run / no answer / no sections = 0 on all four metrics without a judge call",
+    "agent = mas-deepr multi-agent system (Manager/Browser/Synthesizer), "
+    "wiki+paper tools, no web search, no publication-date cutoff on search",
+]
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -427,6 +468,42 @@ def build_sets(
         manifest["benches"][bench] = entry
     atomic_write_text(out_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
     return manifest
+
+
+def build_sqav2(rubrics: Path, out_dir: Path, *, verify: bool = True) -> Row:
+    """sqav2.jsonl from the gated AstaBench rubric file + its manifest entry."""
+    data = rubrics.read_bytes()
+    source_sha = sqav2.sha256_bytes(data)
+    if verify:
+        _check(source_sha == sqav2.SQAV2_RUBRICS_SHA256, rubrics.name)
+    items = sqav2.sqav2_items(sqav2.read_rubrics(rubrics))
+    ids = [i.question_id for i in items]
+    _check(len(ids) == len(set(ids)), "sqav2: duplicate question ids")
+    if verify:
+        _check(len(items) == sqav2.SQAV2_N, f"sqav2: {len(items)} questions")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "sqav2.jsonl"
+    atomic_write_text(path, "".join(i.model_dump_json() + "\n" for i in items))
+    path.chmod(0o600)  # gated dataset: no redistribution
+    entry: Row = {
+        "n": len(items),
+        "path": path.name,
+        "sha256": sha256_file(path),
+        "ids_sha256": ids_sha256(ids),
+        "source": rubrics.name,
+        "source_sha256": source_sha,
+        "source_revision": sqav2.SQAV2_REVISION,
+        "protocol": PROTOCOLS["sqav2"]["set"],
+    }
+    manifest_path = out_dir / "manifest.json"
+    manifest: Row = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.exists()
+        else {"benches": {}}
+    )
+    manifest.setdefault("benches", {})["sqav2"] = entry
+    atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+    return entry
 
 
 # -- answers ----------------------------------------------------------------
@@ -916,6 +993,22 @@ def aggregate(
         out["rubric_score"] = _mean([float(r.get("rubric_score", 0.0)) for r in rows])
         for name, value in _by(rows, items, _domain, "score").items():
             out[f"by_domain/{_slug(name)}"] = value
+    elif bench == "sqav2":
+        out["global_avg"] = out["score"] = _mean([float(r["score"]) for r in rows])
+        for key in (*sqav2.METRICS, "f1"):
+            name = "citation_f1" if key == "f1" else key
+            out[name] = _mean([float(r.get(key, 0.0)) for r in rows])
+        answered = [r for r in rows if r["status"] == "answered"]
+        for key in ("n_sections", "n_citations", "n_cited_urls"):
+            out[f"answers/{key}_mean"] = _mean([float(r.get(key, 0)) for r in answered])
+        urls = sum(int(r.get("n_cited_urls", 0)) for r in answered)
+        seen = sum(int(r.get("n_cited_urls_seen", 0)) for r in answered)
+        out["answers/cited_urls_seen_frac"] = seen / urls if urls else 0.0
+        out["answers/no_citation_frac"] = (
+            sum(1 for r in answered if not r.get("n_citations")) / len(answered)
+            if answered
+            else 0.0
+        )
     elif bench == "healthbench":
         overall = [float(r["score"]) for r in rows]
         out["score"] = clipped_mean(overall)
@@ -1078,6 +1171,8 @@ class GradeArgs:
 
 def grade(args: GradeArgs) -> int:
     """results.json + per_question.jsonl for one model x bench; an EXIT_* code."""
+    if args.bench == "sqav2":
+        return grade_sqav2(args)
     items = read_prompt_map(args.sets_dir / f"{args.bench}.jsonl")
     gen_dir = args.bench_dir / "gen"
     records = read_records([gen_dir]) if gen_dir.exists() else []
@@ -1170,6 +1265,216 @@ def grade(args: GradeArgs) -> int:
     return EXIT_OK
 
 
+SQAV2_SCORER = Path(__file__).resolve().parents[3] / "tools" / "eval" / "sqav2_score.py"
+
+
+def sqav2_answer_lines(
+    items: Mapping[str, PromptItem], answers: Mapping[str, Answer]
+) -> tuple[list[Row], dict[str, Row]]:
+    """(lines for the scorer, conversion stats by question) for answered ones."""
+    lines: list[Row] = []
+    stats: dict[str, Row] = {}
+    for qid, answer in answers.items():
+        if answer.status != "answered" or answer.trajectory is None:
+            continue
+        evidence = sqav2.evidence_index(answer.trajectory.records)
+        conv = sqav2.convert_answer(answer.text, evidence)
+        stats[qid] = conv.stats()
+        if not conv.sections:
+            continue
+        response = {"sections": conv.sections}
+        meta = items[qid].metadata
+        lines.append(
+            {
+                "question_id": qid,
+                "case_id": meta["case_id"],
+                "question": meta["question"],
+                "rubric": meta["rubric"],
+                "answer_sha": hashlib.sha256(
+                    json.dumps(response, sort_keys=True).encode()
+                ).hexdigest()[:16],
+                "response": response,
+            }
+        )
+    return lines, stats
+
+
+def run_sqav2_scorer(
+    answers_path: Path, out: Path, judge: Row, concurrency: int, stop_grace_s: float
+) -> int:
+    """AstaBench's scorer in its own uv environment; USR1/TERM are passed on."""
+    uv = os.environ.get("UV_BIN") or shutil.which("uv")
+    if uv is None:
+        candidate = Path.home() / ".local" / "bin" / "uv"
+        uv = str(candidate) if candidate.exists() else None
+    if uv is None:
+        logger.error("sqav2: uv not found (needed for the AstaBench scorer)")
+        return EXIT_FAILED
+    user = os.environ.get("USER", "user")
+    drop = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTHONPATH")  # own env
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.setdefault("UV_CACHE_DIR", f"/tmp/{user}-uv-cache")  # home inode quota
+    env.setdefault("UV_PYTHON_INSTALL_DIR", f"/tmp/{user}-uv-python")
+    env.setdefault("NLTK_DATA", f"/tmp/{user}-nltk")  # punkt_tab, fetched once
+    Path(env["NLTK_DATA"]).mkdir(parents=True, exist_ok=True)  # else ~/nltk_data
+    cmd = [
+        uv,
+        "run",
+        "--no-project",
+        "--script",
+        str(SQAV2_SCORER),
+        "--answers",
+        str(answers_path),
+        "--out",
+        str(out),
+        "--logs",
+        str(out.with_name("sqav2_judge_logs.jsonl")),
+        "--base-url",
+        str(judge["judge_base_url"]),
+        "--model",
+        str(judge.get("judge_model") or "openai/gpt-oss-120b"),
+        "--concurrency",
+        str(min(16, max(1, concurrency))),
+        "--max-connections",
+        str(max(1, concurrency)),
+    ]
+    if judge.get("sqav2_schema"):
+        cmd += ["--schema", str(judge["sqav2_schema"])]
+    proc = subprocess.Popen(cmd, env=env)
+
+    def _forward(signum: int, _frame: object) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGTERM)
+
+    old = {s: signal.signal(s, _forward) for s in (signal.SIGUSR1, signal.SIGTERM)}
+    try:
+        rc = proc.wait()
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+    _ = stop_grace_s  # the scorer finishes its running answers itself
+    return rc
+
+
+def grade_sqav2(args: GradeArgs) -> int:
+    """SQAv2: convert answers, run AstaBench's scorer, write the usual files."""
+    items = read_prompt_map(args.sets_dir / "sqav2.jsonl")
+    gen_dir = args.bench_dir / "gen"
+    records = read_records([gen_dir]) if gen_dir.exists() else []
+    answers = collect_answers(items, records, gen_dir)
+    status = Counter(a.status for a in answers.values())
+    logger.info("sqav2: %d questions %s", len(items), dict(status))
+    if status["not_run"] and not args.allow_incomplete:
+        logger.error(
+            "sqav2: %d questions never ran -> generate first", status["not_run"]
+        )
+        return EXIT_INCOMPLETE
+    health = record_health(records)
+    if health.get("tools/transport_failed", 0.0) > args.max_transport_failed:
+        logger.error(
+            "sqav2: %.0f%% of tool calls failed in transport -> rerun generation",
+            100 * health["tools/transport_failed"],
+        )
+        return EXIT_SUSPECT
+    if "judge_base_url" not in args.judge:
+        logger.error("sqav2: --judge judge_base_url=... required")
+        return EXIT_FAILED
+    lines, stats = sqav2_answer_lines(items, answers)
+    answers_path = args.bench_dir / "sqav2_answers.jsonl"
+    scores_path = args.bench_dir / "sqav2_scores.jsonl"
+    atomic_write_text(
+        answers_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines)
+    )
+    answers_path.chmod(0o600)  # holds the gated rubrics
+    t0 = time.monotonic()
+    if lines:
+        rc = run_sqav2_scorer(
+            answers_path, scores_path, args.judge, args.concurrency, args.stop_grace_s
+        )
+        if rc == EXIT_STOPPED:
+            return EXIT_STOPPED
+        if rc != 0:
+            logger.error("sqav2: scorer rc=%d", rc)
+            return EXIT_FAILED
+    judge_model = str(args.judge.get("judge_model") or "openai/gpt-oss-120b")
+    shas = {r["question_id"]: r["answer_sha"] for r in lines}
+    scored = {
+        qid: row
+        for qid, row in sqav2.read_scores(scores_path).items()
+        if row.get("answer_sha") == shas.get(qid)
+        and row.get("judge_model") == judge_model
+    }
+    rows: list[Row] = []
+    for qid, answer in answers.items():
+        row: Row = {
+            "question_id": qid,
+            "case_id": items[qid].metadata.get("case_id"),
+            "n_records": answer.n_records,
+            "n_tool_calls": answer.n_tool_calls,
+            "answer_chars": len(answer.text),
+            **stats.get(qid, {}),
+        }
+        if qid in shas:
+            row_status, scores = sqav2.score_row(scored.get(qid))
+            if row_status == "grading_error":
+                row["error"] = (scored.get(qid) or {}).get("error") or "not scored"
+        else:
+            row_status = answer.status if answer.status != "answered" else "no_answer"
+            scores = sqav2.zero_scores()
+        row["status"] = row_status
+        row.update(scores)
+        row["score"] = scores["global_avg"]
+        rows.append(row)
+    errors = sum(1 for r in rows if r["status"] == "grading_error")
+    if errors > max(3, int(args.max_grading_errors * len(rows))):
+        logger.error(
+            "sqav2: %d grading errors in %d questions -> no results", errors, len(rows)
+        )
+        return EXIT_FAILED
+    metrics = aggregate("sqav2", rows, items)
+    metrics.update(health)
+    metrics["grade/elapsed_s"] = time.monotonic() - t0
+    for key, value in read_run_stats(gen_dir).items():
+        metrics[f"run/{key}"] = value
+    meta_path = Path(f"{scores_path}.meta.json")
+    scorer_meta = (
+        json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    )
+    results: Row = {
+        "bench": "sqav2",
+        "model_label": args.model_label or args.bench_dir.parent.name,
+        "model_id": args.model_id,
+        "profile": args.profile,
+        "protocol_version": PROTOCOL_VERSION,
+        "protocol": PROTOCOLS["sqav2"],
+        "deviations": SQAV2_DEVIATIONS,
+        "judge_model": judge_model,
+        "scorer": scorer_meta,
+        "set_sha256": sha256_file(args.sets_dir / "sqav2.jsonl"),
+        "code_rev": os.environ.get("CODE_REV", ""),
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "headline": metrics.get("global_avg"),
+        "metrics": metrics,
+    }
+    atomic_write_text(
+        args.bench_dir / "per_question.jsonl",
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+    )
+    atomic_write_text(
+        args.bench_dir / "results.json", json.dumps(results, indent=2) + "\n"
+    )
+    logger.info(
+        "sqav2: global_avg = %.4f (n=%d, scored=%d, errors=%d)",
+        results["headline"] or 0.0,
+        len(rows),
+        len(scored),
+        errors,
+    )
+    if args.wandb:
+        log_wandb(results, rows)
+    return EXIT_OK
+
+
 def log_wandb(results: Row, rows: Sequence[Row]) -> bool:
     """Summary metrics + a per-question score table; never fails the job."""
     if not os.environ.get("WANDB_API_KEY") or os.environ.get("OBS_WANDB") == "0":
@@ -1217,6 +1522,11 @@ SUMMARY_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("sqa_correct", "simpleqa", "correct"),
     ("sqa_acc_attempted", "simpleqa", "accuracy_given_attempted"),
     ("sqa_f1", "simpleqa", "f1"),
+    ("sqav2_score", "sqav2", "global_avg"),
+    ("sqav2_ingredient", "sqav2", "ingredient_recall"),
+    ("sqav2_precision", "sqav2", "answer_precision"),
+    ("sqav2_cit_prec", "sqav2", "citation_precision"),
+    ("sqav2_cit_rec", "sqav2", "citation_recall"),
 )
 
 
@@ -1274,6 +1584,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--tracking-dir", type=Path, default=Path("runs/data/eval"))
     b.add_argument("--no-verify", action="store_true", help="skip pinned checksums")
 
+    q = sub.add_parser("build-sqav2", help="sqav2.jsonl from the gated rubrics")
+    q.add_argument(
+        "--rubrics",
+        type=Path,
+        default=Path("runs/data/benchmarks/sqav2/rubrics_v2_recomputed.json"),
+    )
+    q.add_argument("--out-dir", type=Path, default=Path("runs/data/eval_final"))
+    q.add_argument("--no-verify", action="store_true", help="skip the checksum")
+
     g = sub.add_parser("grade", help="one model x bench: per_question + results")
     g.add_argument("--bench", choices=BENCHES, required=True)
     g.add_argument(
@@ -1321,6 +1640,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.info(
                 "%s: %d questions (ids %s)", bench, entry["n"], entry["ids_sha256"][:12]
             )
+        return EXIT_OK
+    if args.cmd == "build-sqav2":
+        try:
+            entry = build_sqav2(args.rubrics, args.out_dir, verify=not args.no_verify)
+        except SetCheckError as exc:
+            logger.error("set check failed: %s", exc)
+            return EXIT_FAILED
+        logger.info(
+            "sqav2: %d questions (ids %s)", entry["n"], entry["ids_sha256"][:12]
+        )
         return EXIT_OK
     if args.cmd == "grade":
         return grade(

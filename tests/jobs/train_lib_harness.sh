@@ -72,6 +72,18 @@ if a[:2] == ["-m", "mas_deepr_eden.sft.export_llamafactory"]:
         "mas_deepr_sft": {"export": {"kept": 100}}}))
     (out / "mas_deepr_sft.records.jsonl").write_text('{"question_id": "q1"}\n')
     sys.exit(0)
+if a[:2] == ["-m", "mas_deepr_eden.sft.filter"]:
+    kv = dict(x.split("=", 1) for x in a[a.index("--set") :] if "=" in x)
+    dirs = [Path(d) for d in kv["records"].strip("[]").split(",")]
+    out = Path(kv["out"])
+    out.write_text("".join((d / "records-00000.jsonl").read_text() for d in dirs))
+    shards = [s for d in dirs for s in sorted(d.glob("records-*.jsonl"))]
+    lines = sorted(f"{s.name}\t{s.stat().st_size}\n" for s in shards)
+    out.with_suffix(".stats.json").write_text(json.dumps({
+        "records_fingerprint": hashlib.sha256("".join(lines).encode()).hexdigest(),
+        "filter_policy": "step_drop", "out_bytes": out.stat().st_size,
+        "out_sha256": hashlib.sha256(out.read_bytes()).hexdigest()}))
+    sys.exit(0)
 sys.exit(f"fakepy: unexpected {a}")
 EOF
 cat > "$T/stub/llamafactory-cli" <<'EOF'
@@ -253,7 +265,7 @@ from pathlib import Path
 from mas_deepr_eden.sft.data_ready import file_sha256, records_fingerprint, shard_files
 g = Path(sys.argv[1]); f = g / "filtered.jsonl"; f.write_text('{"question_id": "b"}\n')
 (g / "filtered.stats.json").write_text(json.dumps({
-    "records_fingerprint": records_fingerprint(shard_files(g)),
+    "records_fingerprint": records_fingerprint(shard_files(g)), "filter_policy": "step_drop",
     "out_bytes": f.stat().st_size, "out_sha256": file_sha256(f)}))
 EOF
 H=$(O r8)
@@ -299,15 +311,17 @@ check "10: training untouched (checkpoint kept, no TRAIN_DONE)" [ ! -f "$H/TRAIN
 # export gets both files; a later job accepts that export (no re-export)
 echo '{"question_id":"a"}' > "$R/runs/data/eval/indomain.jsonl"
 echo '{"question_id":"z"}' > "$R/runs/data/eval/train_exclude_neardup.jsonl"
+echo '{"question_id":"y"}' > "$R/runs/data/eval/train_exclude_sqav2.jsonl"
+: > "$R/runs/data/eval/train_exclude_empty.jsonl"   # empty -> not passed
 H=$(O r11)
 job 11 RUN=r11 DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
   DATA_DIR=$R/runs/data/sft11 AB=0 RESUME_TEST=0; RC=$?
-check "11: export excluded in-domain + near-duplicates" grep -q "export_llamafactory .*sft11 .*--exclude-questions $R/runs/data/eval/indomain.jsonl $R/runs/data/eval/train_exclude_neardup.jsonl" "$STUB_LOG/py.txt"
+check "11: export excluded in-domain + every train_exclude_* (name order)" grep -q "export_llamafactory .*sft11 .*--exclude-questions $R/runs/data/eval/indomain.jsonl $R/runs/data/eval/train_exclude_neardup.jsonl $R/runs/data/eval/train_exclude_sqav2.jsonl\$" "$STUB_LOG/py.txt"
 check "11: rc 0 + TRAIN_DONE" [ "$RC" -eq 0 -a -f "$H/TRAIN_DONE" ]
 job 11b RUN=r11b DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
   DATA_DIR=$R/runs/data/sft11 AB=0 RESUME_TEST=0; RC=$?
-check "11: next job: data ready with both exclusions, no second export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft11 ' $STUB_LOG/py.txt) -eq 1 ]"
-rm -f "$R/runs/data/eval/train_exclude_neardup.jsonl"
+check "11: next job: data ready with all exclusions, no second export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft11 ' $STUB_LOG/py.txt) -eq 1 ]"
+rm -f "$R/runs/data/eval/train_exclude_"*.jsonl
 
 # 12. run lock: copies on two nodes never run at once. Live holder -> exit 0, no
 # training; stale holder (hard-killed) -> taken over; lock released at exit,
@@ -350,6 +364,43 @@ echo '{"current_steps": 20, "loss": 1.0}' > "$H/trainer_log.jsonl"; echo '{"curr
 job 13 RUN=r13 NODE_OUT=$N13 AB=0 RESUME_TEST=0 ZERO=z3; RC=$?
 check "13: home's newer checkpoint restored over the node's" bash -c "grep -q 'node has checkpoint-10, home has newer checkpoint-20' $H/events.log && grep -q 'restoring checkpoint-20 from home' $H/events.log"
 check "13: resumed from checkpoint-20, finished" bash -c "grep -q 'resume_from_checkpoint=$N13/checkpoint-20' $STUB_LOG/lf_calls.txt && [ $RC -eq 0 ] && [ -f $H/TRAIN_DONE ]"
+
+# 14. extra sets (user decision 2026-12-28): at the first filter a complete
+# extra set is pinned and filtered with the main one (records + one merged
+# prompt map); one not generated yet is left out for good (a later job does not
+# re-filter when it completes)
+G14=$R/runs/gen/t14; X1=$R/runs/gen/x14a; X2=$R/runs/gen/x14b; mkdir -p "$G14" "$X1" "$X2"
+printf '{"question_id":"a","source":"s"}\n{"question_id":"b","source":"s"}\n' > "$R/runs/data/p14.jsonl"
+printf '{"question_id":"a"}\n{"question_id":"b"}\n' > "$G14/done.jsonl"; echo '{"question_id":"a"}' > "$G14/records-00000.jsonl"
+printf '{"question_id":"x1","source":"s"}' > "$R/runs/data/px14a.jsonl"   # no final newline
+echo '{"question_id":"x1"}' > "$X1/done.jsonl"; echo '{"question_id":"x1"}' > "$X1/records-00000.jsonl"
+echo '{"question_id":"y1","source":"s"}' > "$R/runs/data/px14b.jsonl"     # x14b: nothing generated
+echo "runs/data/px14b.jsonl:runs/gen/x14b" > "$G14/extra_candidates.txt"
+data14() { project_env || return 1; serve() { SERVE_URL=http://stub; SERVE_PID=; }; stop_server() { :; }; data_stage; }
+: > "$STUB_LOG/py.txt"
+job 14 RUN=r14 DATA_CHECK=1 PROMPTS=$R/runs/data/p14.jsonl GEN_DIR=$G14 EXCLUDE=$R/runs/data/eval/ex7.jsonl \
+  DATA_DIR=$R/runs/data/sft14 EXTRA_GEN="runs/data/px14a.jsonl:runs/gen/x14a" ENTRY=data14; RC=$?
+H=$(O r14)
+check "14: data stage rc 0" [ "$RC" -eq 0 ]
+check "14: only the complete extra set pinned" bash -c "[ \"\$(cat $G14/extra_sets.txt)\" = '$R/runs/data/px14a.jsonl:$X1' ]"
+check "14: incomplete set logged as left out" grep -q "extra set $X2: not ready (data_ready rc=12)" "$T/job-14.log"
+check "14: no cache seed without extra caches" bash -c "! grep -q cache_seed $STUB_LOG/py.txt"
+check "14: filter got main + extra records, merged prompts" grep -q "sft.filter .*records=\[$G14,$X1\] .*prompts=$G14/prompts_filter.jsonl" "$STUB_LOG/py.txt"
+check "14: merged prompt map = 3 questions, newline-safe" bash -c "[ \$(wc -l < $G14/prompts_filter.jsonl) -eq 3 ] && grep -q x1 $G14/prompts_filter.jsonl"
+check "14: exported after the filter" grep -q "export_llamafactory .*sft14" "$STUB_LOG/py.txt"
+echo '{"question_id":"y1"}' > "$X2/done.jsonl"; echo '{"question_id":"y1"}' > "$X2/records-00000.jsonl"
+job 14b RUN=r14 DATA_CHECK=1 PROMPTS=$R/runs/data/p14.jsonl GEN_DIR=$G14 EXCLUDE=$R/runs/data/eval/ex7.jsonl \
+  DATA_DIR=$R/runs/data/sft14 EXTRA_GEN="runs/data/px14a.jsonl:runs/gen/x14a" ENTRY=data14; RC=$?
+check "14: later job: pinned set kept, no re-filter / re-export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft.filter' $STUB_LOG/py.txt) -eq 1 ] && [ \$(grep -c 'sft14' $STUB_LOG/py.txt) -eq 1 ]"
+# a filter output of the old policy is filtered again; the extra set's cache seeds it
+echo '{"key": "k"}' > "$X1/filtered.cache.jsonl"
+python3 - "$G14/filtered.stats.json" <<'PYEOF2'
+import json, sys; p = sys.argv[1]; s = json.load(open(p)); s["filter_policy"] = "trajectory"; json.dump(s, open(p, "w"))
+PYEOF2
+job 14c RUN=r14 DATA_CHECK=1 PROMPTS=$R/runs/data/p14.jsonl GEN_DIR=$G14 EXCLUDE=$R/runs/data/eval/ex7.jsonl \
+  DATA_DIR=$R/runs/data/sft14 ENTRY=data14; RC=$?
+check "14: old-policy filter output -> filtered again (pinned set kept)" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft.filter .*records=\[$G14,$X1\]' $STUB_LOG/py.txt) -eq 2 ]"
+check "14: extra set's score cache seeds the filter" grep -q "cache_seed=\[$X1/filtered.cache.jsonl\]" "$STUB_LOG/py.txt"
 
 echo "---"; [ "$FAILS" -eq 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; for f in "$T"/job-*.log; do echo "== $f"; tail -15 "$f"; done; }
 exit "$FAILS"

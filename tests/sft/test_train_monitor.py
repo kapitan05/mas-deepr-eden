@@ -246,3 +246,65 @@ def test_ab_dataset_takes_longest_rows(tmp_path: Path) -> None:
     assert info["max_tokens"] == 490
     meta = json.loads((tmp_path / "ab" / "dataset_info.json").read_text())
     assert meta == {"mas_deepr_sft_ab": {"file_name": "mas_deepr_sft_ab.jsonl", "x": 1}}
+
+
+def _conv(tag: str, turns: int) -> list[dict[str, str]]:
+    msgs = [{"from": "system", "value": "sys"}, {"from": "human", "value": f"q{tag}"}]
+    for k in range(turns):
+        msgs += [
+            {"from": "function_call", "value": f"c{tag}{k}"},
+            {"from": "observation", "value": f"o{tag}{k}"},
+        ]
+    return [*msgs, {"from": "gpt", "value": f"a{tag}"}]
+
+
+def test_ab_dataset_stress_rows_join_tool_conversations(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    rows = [{"conversations": _conv(str(i), 1 + i % 3), "tools": "T"} for i in range(8)]
+    rows.append({"conversations": _conv("m", 0), "tools": ""})  # manager: no tools
+    rows.append({"conversations": _conv("x", 1), "tools": "OTHER"})  # other tool set
+    toks = [5000 + 100 * i for i in range(8)] + [9000, 9500]
+    (data / "mas_deepr_sft.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows)
+    )
+    (data / "mas_deepr_sft.records.jsonl").write_text(
+        "".join(json.dumps({"n_tokens": n}) + "\n" for n in toks)
+    )
+    (data / "dataset_info.json").write_text(
+        json.dumps({"mas_deepr_sft": {"file_name": "mas_deepr_sft.jsonl"}})
+    )
+    info = ab_dataset(
+        data, tmp_path / "ab", n_long=2, n_random=2, stress_tokens=20480, n_stress=2
+    )
+    out = [
+        json.loads(x)
+        for x in (tmp_path / "ab" / "mas_deepr_sft_ab.jsonl").read_text().splitlines()
+    ]
+    # 8 "T" rows of 5.0-5.7k: rows 7-4 (22.2k) and 3-0 (20.6k); OTHER/no-tools skipped
+    assert info["stress_rows"] == 2
+    assert info["rows"] == 6 and len(out) == 6
+    assert info["stress_tokens_est"] == [22200, 20600]
+    conv = out[0]["conversations"]
+    assert out[0]["tools"] == "T"
+    roles = [m["from"] for m in conv]
+    assert roles[0] == "system" and roles.count("system") == 1
+    body = roles[1:]  # LF: human/observation at even, gpt/function_call at odd
+    assert all(r in ("human", "observation") for r in body[0::2])
+    assert all(r in ("gpt", "function_call") for r in body[1::2])
+    assert body[-1] == "gpt" and roles.count("human") == 4
+
+
+def test_ab_dataset_no_stress_by_default(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    rows = [{"conversations": _conv(str(i), 1), "tools": "T"} for i in range(4)]
+    (data / "mas_deepr_sft.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows)
+    )
+    (data / "mas_deepr_sft.records.jsonl").write_text(
+        "".join(json.dumps({"n_tokens": 6000}) + "\n" for _ in rows)
+    )
+    (data / "dataset_info.json").write_text(json.dumps({"mas_deepr_sft": {}}))
+    info = ab_dataset(data, tmp_path / "ab", n_long=2, n_random=2)
+    assert info["stress_rows"] == 0 and info["rows"] == 4

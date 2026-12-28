@@ -32,7 +32,8 @@ for candidate in \
   "$REPO/runs/data/prompts_v2.jsonl" \
   "$REPO/runs/data/prompts_think.jsonl" \
   "$REPO/runs/data/eval/indomain.jsonl" \
-  "$REPO/runs/data/eval/train_exclude_neardup.jsonl"; do
+  "$REPO/runs/data/eval/train_exclude_neardup.jsonl" \
+  "$REPO/runs/data/eval/train_exclude_sqav2.jsonl"; do
   [ -s "$candidate" ] && EXCLUDES+=("$candidate")
 done
 

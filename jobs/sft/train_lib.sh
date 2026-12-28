@@ -26,16 +26,23 @@ DATA_CHECK=${DATA_CHECK:-1}                  # 0: only need dataset_info.json (s
 GEN_FALLBACK=${GEN_FALLBACK:-1}
 PROMPTS=${PROMPTS:-$REPO/runs/data/prompts_v2.jsonl}
 GEN_DIR=${GEN_DIR:-$REPO/runs/gen/v2}
-# Question files that never train (space-separated): the in-domain eval set + the
-# training questions that near-duplicate an eval question (data_report leakage,
-# overlap >= 0.75; 9 ids on 2026-12-26).
-_NEARDUP=$REPO/runs/data/eval/train_exclude_neardup.jsonl
-EXCLUDE=${EXCLUDE:-$REPO/runs/data/eval/indomain.jsonl${_NEARDUP:+$([ -s "$_NEARDUP" ] && echo " $_NEARDUP")}}
+# Question files that never train (space-separated): the in-domain eval set +
+# every non-empty runs/data/eval/train_exclude_*.jsonl (neardup: training questions
+# near-duplicating an eval question, 9 ids 2026-12-26; sqav2: verbatim SQAv2 test
+# questions inside DR-Tulu's SFT/RL data, 2026-12-28). Name-sorted.
+_train_exclude() {
+  local f out=$REPO/runs/data/eval/indomain.jsonl
+  for f in "$REPO"/runs/data/eval/train_exclude_*.jsonl; do [ -s "$f" ] && out="$out $f"; done
+  echo "$out"
+}
+EXCLUDE=${EXCLUDE:-$(_train_exclude)}
 EXTRA_ARGS=${EXTRA_ARGS:-}                   # more key=value overrides for LF
 EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}          # + final; 0 = first checkpoint seen
 GLOBAL_BATCH=${GLOBAL_BATCH:-512}            # rows/update (config: 1 x 256 x 2 GPUs)
 EPOCHS=${EPOCHS:-5}
 AB=${AB:-1}; AB_STAGES=${AB_STAGES:-z3 z2 z1}; AB_STEPS=${AB_STEPS:-4}; AB_GA=${AB_GA:-8}
+AB_STRESS_TOKENS=${AB_STRESS_TOKENS:-0}  # >0: + joined rows LF cuts to cutoff_len (worst case)
+AB_ONLY=${AB_ONLY:-0}                    # 1: data + env + ZeRO A/B, then AB_DONE (memory check)
 RESUME_TEST=${RESUME_TEST:-1}
 EVAL_AFTER=${EVAL_AFTER:-1}; EVAL_MIN_LEFT_S=${EVAL_MIN_LEFT_S:-7200}
 MIRROR_EVERY_S=${MIRROR_EVERY_S:-3000}   # ~every checkpoint (copy ~5 min): a node switch loses <= 1 interval
@@ -46,6 +53,11 @@ WATCH_S=${WATCH_S:-60}; AB_TIMEOUT_S=${AB_TIMEOUT_S:-1500}; CKPT_QUIET_S=${CKPT_
 LOGGING_STEPS=${LOGGING_STEPS:-5}            # = config logging_steps
 LF_REV=${LF_REV:-885a4ca}                    # render + loss mask verified (ledger P1)
 HF_MODEL_REPO=${HF_MODEL_REPO:-${HF_BACKUP_REPO:+${HF_BACKUP_REPO%%/*}/sft-$RUN}}
+# Home quota (Eden project 1638: 200 GB soft with 1 week grace, 220 GB hard).
+# An 8B run holds one ~112 GB checkpoint copy + 16 GB epoch exports: exports
+# come first (a lost export = a lost candidate model); the checkpoint copy only
+# protects a node switch, the node keeps its own checkpoint.
+HOME_HARD_GB=${HOME_HARD_GB:-220}; HOME_MARGIN_GB=${HOME_MARGIN_GB:-8}
 NPROC=${NPROC:-$(awk -F, '{print NF}' <<< "${CUDA_VISIBLE_DEVICES:-0,1}")}
 JOB_T0=$(date +%s)
 PHASE=start; STOPPED=0; BG_PID=; TPID=; WATCH_PID=
@@ -148,9 +160,24 @@ restore_from_home() {  # newest home copy -> node, if the node has none or an ol
   return 0
 }
 
+home_used_gb() {  # home usage in whole GB (user quota on /mnt/evafs); empty if unknown
+  timeout 60 lfs quota -u "$USER" /mnt/evafs 2>/dev/null \
+    | awk '$1 == "/mnt/evafs" { gsub(/\*/, "", $2); if ($2 ~ /^[0-9]+$/) printf "%d\n", $2 / 1048576 + 1; exit }'
+}
+fits_home() {  # fits_home NEED_GB: used + NEED <= hard - margin (unknown usage: yes)
+  local u; u=$(home_used_gb)
+  [ -z "$u" ] && return 0
+  [ $((u + $1)) -le $((HOME_HARD_GB - HOME_MARGIN_GB)) ]
+}
+
 export_ckpt() {  # export_ckpt SRC STEP: bf16 weights + tokenizer -> evals/step-N
-  local d=$HOME_OUT/evals/step-$2
+  local d=$HOME_OUT/evals/step-$2 need
   [ -f "$d/READY" ] && return 0
+  need=$(du -sc --block-size=1G "$1"/*.safetensors 2>/dev/null | tail -1 | cut -f1)
+  if ! fits_home "${need:-0}" && compgen -G "$HOME_OUT/resume/checkpoint-*" > /dev/null; then
+    rm -rf "$HOME_OUT"/resume/checkpoint-*
+    event "home quota: home checkpoint copy deleted to make room for the step-$2 export (${need} GB; the node keeps its checkpoint)"
+  fi
   mkdir -p "$d"
   timeout -s KILL 1800 cp "$1"/*.safetensors "$d"/ || { event "export step-$2 FAILED"; return 1; }
   cp "$1"/*.json "$1"/*.txt "$1"/*.jinja "$d"/ 2>/dev/null
@@ -173,6 +200,11 @@ mirror_ckpt() {  # newest full checkpoint -> home/resume (copy, then delete old;
   rm -rf "$HOME_OUT/resume/$n.part"
   if [ "${MIRROR_MODE:-copy}" = replace ]; then
     local x; for x in "$HOME_OUT"/resume/checkpoint-*; do [ -e "$x" ] && rm -rf "$x"; done
+  fi
+  local need; need=$(du -s --block-size=1G "$1" 2>/dev/null | cut -f1)
+  if ! fits_home "${need:-0}"; then
+    event "home quota: no home copy of $n (needs ${need} GB, home $(home_used_gb) of ${HOME_HARD_GB} GB hard; the node keeps its checkpoint)"
+    return 1
   fi
   if timeout -s KILL 3600 cp -r "$1" "$HOME_OUT/resume/$n.part" \
       && touch "$HOME_OUT/resume/$n.part/COMPLETE" && mv "$HOME_OUT/resume/$n.part" "$HOME_OUT/resume/$n"; then
@@ -226,10 +258,41 @@ run_unlock() {  # only our own lock
 
 # -- 1. data ------------------------------------------------------------------
 
+# Extra (prompt pool : generation dir) sets filtered + exported with the main one:
+# EXTRA_GEN="P:G ..." and/or lines of $GEN_DIR/extra_candidates.txt (paths
+# relative to $REPO or absolute). Each filter attempt takes the candidates whose
+# generation is complete by then; the sets of the attempt that finishes are
+# pinned in $GEN_DIR/extra_sets.txt, so a set finishing later never changes the
+# data of a started SFT run. Their score caches seed the filter (read-only).
+FILTER_POLICY=${FILTER_POLICY-step_drop}
+abs_path() { case $1 in /*) echo "$1" ;; *) echo "$REPO/$1" ;; esac; }
+pinned_extras() { [ -f "$GEN_DIR/extra_sets.txt" ] && grep -v '^[[:space:]]*$' "$GEN_DIR/extra_sets.txt"; return 0; }
+choose_extras() {  # -> $1: the sets this filter attempt uses
+  local out=$1 pair p g rc cands
+  if [ -f "$GEN_DIR/extra_sets.txt" ]; then pinned_extras > "$out"; return 0; fi
+  cands="${EXTRA_GEN:-} $(cat "$GEN_DIR/extra_candidates.txt" 2>/dev/null)"
+  : > "$out" || return 1
+  for pair in $cands; do
+    case $pair in *:*) ;; *) event "extra set '$pair': not PROMPTS:GEN_DIR, ignored"; continue ;; esac
+    p=$(abs_path "${pair%%:*}"); g=$(abs_path "${pair#*:}")
+    grep -qxF "$p:$g" "$out" && continue
+    python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$p" --gen-dir "$g" \
+      --filtered "$g/.none.jsonl" --data-dir "$g/.none" > /dev/null; rc=$?
+    if [ "$rc" -eq 11 ]; then
+      echo "$p:$g" >> "$out"; event "extra set $g: generation complete -> filtered + exported with $GEN_DIR"
+    else
+      event "extra set $g: not ready (data_ready rc=$rc) -> not in this filter attempt"
+    fi
+  done
+  return 0
+}
 data_ready() {
+  local pair extra=()
+  while read -r pair; do extra+=(--extra "$pair"); done < <(pinned_extras)
+  # shellcheck disable=SC2086
   python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$PROMPTS" \
     --gen-dir "$GEN_DIR" --filtered "$GEN_DIR/filtered.jsonl" --data-dir "$DATA_DIR" \
-    --exclude $EXCLUDE  # word-split: one or more files
+    --exclude $EXCLUDE "${extra[@]}" ${FILTER_POLICY:+--filter-policy "$FILTER_POLICY"}
 }
 
 project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
@@ -254,19 +317,35 @@ export_data() {
 
 filter_data() {  # judge on GPU 0, resumable filter (score cache)
   project_env || return 1
-  local url pid rc extra=()
+  local url pid rc extra=() pair recs=$GEN_DIR prompts=$PROMPTS pools=() seeds=() sets=$GEN_DIR/extra_sets.try
+  choose_extras "$sets" || return 1
+  while read -r pair; do
+    [ -n "$pair" ] || continue
+    recs="$recs,${pair#*:}"; pools+=("${pair%%:*}")
+    [ -s "${pair#*:}/filtered.cache.jsonl" ] && seeds+=("${pair#*:}/filtered.cache.jsonl")
+  done < "$sets"
+  [ -s "$GEN_DIR/filtered.early.cache.jsonl" ] && seeds+=("$GEN_DIR/filtered.early.cache.jsonl")
+  if [ ${#pools[@]} -gt 0 ]; then  # one prompt map for all sets (awk 1: newline-safe)
+    prompts=$GEN_DIR/prompts_filter.jsonl
+    awk 1 "$PROMPTS" "${pools[@]}" > "$prompts.tmp" && mv "$prompts.tmp" "$prompts" || return 1
+    event "filter: main + ${#pools[@]} extra set(s): $(wc -l < "$prompts") questions"
+  fi
   extra=(--set max_tokens="${CUTOFF_LEN:-16384}" --set tokenizer="${TOKENIZER:-Qwen/Qwen3-4B-Instruct-2507}" --set thinking="${THINKING_BOOL:-false}")
   [ -n "${CHAT_TEMPLATE:-}" ] && extra+=(--set chat_template="$SRC/$CHAT_TEMPLATE")
+  [ ${#seeds[@]} -gt 0 ] && extra+=(--set "cache_seed=[$(IFS=,; echo "${seeds[*]}")]")
   event "filter: serving judge $JUDGE_MODEL"
   # shellcheck disable=SC2046
   HF_HOME=$JUDGE_HF_HOME serve judge "$JUDGE_MODEL" 0 3600 --max-model-len 65536 \
     --gpu-memory-utilization 0.92 $(attn_flag) || return 1
   url=$SERVE_URL; pid=$SERVE_PID
   run_bg "$PYP" -m mas_deepr_eden.sft.filter --config "$SRC/sft/configs/filter.yaml" \
-    --set records="[$GEN_DIR]" --set prompts="$PROMPTS" --set out="$GEN_DIR/filtered.jsonl" \
+    --set records="[$recs]" --set prompts="$prompts" --set out="$GEN_DIR/filtered.jsonl" \
     "${extra[@]}" --set judge_model="$JUDGE_MODEL" --set judge_base_url="$url" \
     --set judge_self_hosted=true --set judge_concurrency=32
   rc=$?; stop_server "$pid"; event "filter rc=$rc"
+  if [ "$rc" -eq 0 ] && [ ! -f "$GEN_DIR/extra_sets.txt" ]; then
+    mv "$sets" "$GEN_DIR/extra_sets.txt" && event "extra sets pinned: $(wc -l < "$GEN_DIR/extra_sets.txt")"
+  fi
   return "$rc"
 }
 attn_flag() {
@@ -326,9 +405,12 @@ lf_env() {
 
 lf_train() {  # lf_train OUT_DIR DS KEY=VALUE...: background, own group -> TPID
   local out=$1 ds=$2; shift 2   # later KEY=VALUE wins (OmegaConf dotlist)
-  PATH=$LFV/bin:$PATH FORCE_TORCHRUN=1 NPROC_PER_NODE=$NPROC NNODES=1 RECORD_VRAM=1 \
-    setsid "$LFV/bin/llamafactory-cli" train "$CFG" output_dir="$out" \
-    deepspeed="$SRC/sft/configs/ds_$ds.json" "$@" &
+  # alloc.env (written after a CUDA OOM): allocator setting for every later attempt
+  local -a envs=(PATH="$LFV/bin:$PATH" FORCE_TORCHRUN=1 NPROC_PER_NODE="$NPROC" NNODES=1 RECORD_VRAM=1)
+  [ -s "$HOME_OUT/alloc.env" ] && envs+=(PYTORCH_CUDA_ALLOC_CONF="$(head -1 "$HOME_OUT/alloc.env")")
+  # output also to a node-local copy (OOM detection); $! stays the LF process
+  env "${envs[@]}" setsid "$LFV/bin/llamafactory-cli" train "$CFG" output_dir="$out" \
+    deepspeed="$SRC/sft/configs/ds_$ds.json" "$@" > >(tee -a "$LOCAL/lf-out.log") 2>&1 &
   TPID=$!
   echo "$TPID" > "$LOCAL/tpid"
 }
@@ -366,7 +448,9 @@ zero_ab() {
   fi
   local ab=$LOCAL/ab z runs=() choice mem
   PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor ab-data \
-    --data-dir "$DATA_DIR" --out-dir "$ab/data" || { event "A/B data failed"; return 1; }
+    --data-dir "$DATA_DIR" --out-dir "$ab/data" --stress-tokens "$AB_STRESS_TOKENS" \
+    > "$LOCAL/ab_data.json" || { event "A/B data failed"; return 1; }
+  event "A/B data: $(cat "$LOCAL/ab_data.json")"
   for z in $AB_STAGES; do
     [ "$STOPPED" = 1 ] && return 1
     mkdir -p "$ab/$z"; tlog "A/B $z: $AB_STEPS steps x $AB_GA micro-batches on the longest+random rows"
@@ -520,6 +604,7 @@ train_stage() {
   main_args
   event "train: ZeRO $ZERO, save/eval every $PLAN_SAVE_STEPS/$PLAN_EVAL_STEPS steps, ${MAIN_ARGS[*]: -1}"
   watcher & WATCH_PID=$!
+  : > "$LOCAL/lf-out.log"   # OOM check below: main-run output only (an A/B OOM is expected)
   # shellcheck disable=SC2086
   lf_train "$NODE_OUT" "$ZERO" dataset_dir="$DATA_DIR" "${MAIN_ARGS[@]}" $EXTRA_ARGS
   if [ "$RESUME_TEST" = 1 ] && [ ! -f "$HOME_OUT/resume_test.json" ]; then resume_test; fi
@@ -528,7 +613,20 @@ train_stage() {
   stop_watcher
   LAST_PROGRESS=0; status_once force || true
   if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then event "training stopped: $(cat "$HOME_OUT/TRAIN_FAILED")"; return 1; fi
-  if [ $rc -ne 0 ]; then event "LLaMA-Factory rc=$rc"; return "$rc"; fi
+  if [ $rc -ne 0 ]; then
+    # measured worst case (memcheck-8b-think, ZeRO-3, 20k rows): 86.4 of 96 GB;
+    # a CUDA OOM later (fragmentation) -> the next attempt resumes with
+    # expandable segments (untested in the A/B: only after a real OOM)
+    if tail -c 4000000 "$LOCAL/lf-out.log" 2>/dev/null | grep -qE "CUDA out of memory|OutOfMemoryError"; then
+      if [ -s "$HOME_OUT/alloc.env" ]; then
+        event "CUDA OOM again (PYTORCH_CUDA_ALLOC_CONF=$(head -1 "$HOME_OUT/alloc.env"))"
+      else
+        echo "expandable_segments:True" > "$HOME_OUT/alloc.env"
+        event "CUDA OOM: next attempt resumes with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (alloc.env)"
+      fi
+    fi
+    event "LLaMA-Factory rc=$rc"; return "$rc"
+  fi
   local last; last=$(json_get "$NODE_OUT/trainer_state.json" "['global_step']")
   # replace mode (8B: one ~110 GB home checkpoint + exports near the 200 GB home
   # quota): the home copy goes BEFORE the final export (training is over; the
@@ -661,6 +759,10 @@ train_main() {
     lf_env || return 1
     plan_stage || return 1
     zero_ab || return 1
+    if [ "$AB_ONLY" = 1 ]; then
+      cp "$LOCAL/ab_data.json" "$HOME_OUT/zero_ab_data.json" 2>/dev/null
+      touch "$HOME_OUT/AB_DONE"; event "AB_ONLY: A/B done, ZeRO $ZERO (no training)"; return 0
+    fi
     train_stage || return 1
     [ "$STOPPED" = 1 ] && return 0
   else
