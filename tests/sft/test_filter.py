@@ -19,6 +19,7 @@ from mas_deepr_eden.sft.filter import (
     Scored,
     TooManyGradingErrorsError,
     Trajectory,
+    UnparseableVerdictError,
     balance_roles,
     cap_rewrites,
     filter_records,
@@ -33,11 +34,13 @@ from mas_deepr_eden.sft.filter import (
     run_filter,
     score_list,
     score_short_form,
+    scoring_fingerprint,
     select_best,
     short_judge_prompt,
     split_list_answer,
     trajectory_reject_reason,
 )
+from mas_deepr_eden.sft.grounding import unsupported_answer_numbers
 from mas_deepr_eden.sft.schema import PromptItem, RubricItem, SFTRecord
 
 Msg = dict[str, object]
@@ -160,6 +163,8 @@ class FakeJudge:
         self.short_calls = 0
         self.grounded_calls = 0
         self.grounded = True
+        self.number_calls: list[tuple[str, str]] = []
+        self.numbers_ok: bool | Exception = True
 
     async def grade_rubrics(
         self,
@@ -188,6 +193,14 @@ class FakeJudge:
     ) -> bool:
         self.grounded_calls += 1
         return self.grounded
+
+    async def grade_numbers(
+        self, *, question: str, claims: str, evidence: str, question_id: str
+    ) -> bool:
+        self.number_calls.append((claims, evidence))
+        if isinstance(self.numbers_ok, Exception):
+            raise self.numbers_ok
+        return self.numbers_ok
 
 
 # -- trajectory helpers -------------------------------------------------------
@@ -1088,6 +1101,131 @@ async def test_step_drop_keeps_clean_rows(tmp_path: Path) -> None:
         cfg=_cfg(tmp_path, require_grounded_numbers=True),
     )
     assert old.records == [] and old.stats.filter_policy == "trajectory"
+
+
+def _number_case(answer: str) -> tuple[list[SFTRecord], dict[str, PromptItem]]:
+    shown = '[{"title": "t", "url": "https://a.org/x", "snippet": "77.22 of 1,200"}]'
+    records = [
+        _rec("l1", "manager", "1. how many?"),
+        _rec("l1", "browser", "77.22 https://a.org/x", middle=[_call(), _tool(shown)]),
+        _rec("l1", "synthesizer", answer),
+    ]
+    today = records[2].messages[0]  # numbers of the system prompt are shown
+    today.content = "Current date: 2026-12-28"
+    return records, {"l1": _item("l1", None)}
+
+
+def test_unsupported_answer_numbers() -> None:
+    evidence = "in 2019, 1,200 people (77.22%), https://doi.org/10.1177/174183"
+    answer = (
+        "## 12. Result\n10. In 2019, 1200 people [1, 2, 3], [45], [Source 11] "
+        "(10.1177/174183)\n"
+        "see https://b.org/9999 for 68% of teams and again 68%, DOI 10.1016/99.123456"
+    )
+    found = unsupported_answer_numbers(answer, evidence)
+    assert set(found) == {"68", "10.1016", "99.123456"}
+    assert "68% of teams" in found["68"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "ok", "check", "roles", "calls"),
+    [
+        ("77.22 of 1200 on 2026-12-28, https://a.org/x", False, "shown", 3, 0),
+        ("a 22.78 gap, https://a.org/x", True, "judge", 3, 1),
+        ("68% of teams, https://a.org/x", False, "made_up", 2, 1),
+        ("68% https://a.org/x", UnparseableVerdictError("?"), "unclear", 2, 1),
+    ],
+)
+async def test_made_up_number_drops_only_the_answer(
+    tmp_path: Path,
+    answer: str,
+    ok: bool | Exception,
+    check: str,
+    roles: int,
+    calls: int,
+) -> None:
+    records, items = _number_case(answer)
+    judge = FakeJudge({}, correct=True)
+    judge.numbers_ok = ok
+    cfg = _cfg(
+        tmp_path,
+        ungraded_policy="judge_long",
+        step_drop=True,
+        check_answer_numbers=True,
+    )
+    res = await filter_records(records, items, cfg=cfg, judge=judge)
+    assert len(res.records) == roles and len(judge.number_calls) == calls
+    assert res.stats.answer_numbers == {check: 1}
+    assert res.stats.grading_errors == 0 and res.stats.kept_questions == 1
+    assert res.stats.kept_with_answer == (roles == 3)
+    assert res.verdicts[0].numbers == check
+    if calls:
+        claims, evidence = judge.number_calls[0]
+        assert "68" in claims or "22.78" in claims
+        assert "77.22 of 1,200" in evidence  # tool results are shown to the judge
+    off = await filter_records(
+        records,
+        items,
+        cfg=cfg.model_copy(update={"check_answer_numbers": False}),
+        judge=judge,
+    )
+    assert len(off.records) == 3 and off.stats.answer_numbers == {}
+
+
+async def test_number_check_reuses_old_scores_and_its_own_cache(tmp_path: Path) -> None:
+    """A score cache written before the check existed stays valid: only the
+    number check asks the judge, and its verdict is cached too. A judge outage
+    is a grading error and is not cached."""
+    records, items = _number_case("68% of teams, https://a.org/x")
+    cache = _DictCache()
+    old = _cfg(tmp_path, ungraded_policy="judge_long", step_drop=True)
+    new = old.model_copy(update={"check_answer_numbers": True})
+    assert scoring_fingerprint(old) == scoring_fingerprint(new)
+    await filter_records(
+        records, items, cfg=old, judge=FakeJudge({}, correct=True), cache=cache
+    )
+    down = FakeJudge({}, correct=False)  # a new grade_long call would reject l1
+    down.numbers_ok = ConnectionError("down")
+    res = await filter_records(records, items, cfg=new, judge=down, cache=cache)
+    assert res.stats.grading_errors == 1 and len(cache.rows) == 1
+    judge = FakeJudge({}, correct=False)
+    judge.numbers_ok = False
+    for calls in (1, 1):  # the second run finds both verdicts in the cache
+        res = await filter_records(records, items, cfg=new, judge=judge, cache=cache)
+        assert len(judge.number_calls) == calls and len(cache.rows) == 2
+        assert res.stats.answer_numbers == {"made_up": 1}
+        assert {r.role for r in res.records} == {"manager", "browser"}
+
+
+async def test_numbers_judge_prompt_and_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JUDGE_KEY", "k")
+    judge = MasDeeprJudge(
+        _cfg(
+            tmp_path,
+            judge_votes=3,
+            judge_model="m",
+            judge_base_url="http://j/v1",
+            judge_self_hosted=False,
+            judge_api_key_env="JUDGE_KEY",
+        )
+    )
+    prompts: list[str] = []
+
+    async def run(prompt: str, *, question_id: str) -> str:
+        prompts.append(prompt)
+        return "68%: made up\n**supported: no**"
+
+    monkeypatch.setattr(judge._client, "_run", run)
+    fine = await judge.grade_numbers(
+        question="q {x}",
+        claims='- 68: "68% of {teams}"',
+        evidence="e",
+        question_id="l1",
+    )
+    assert fine is False and len(prompts) == 2
+    assert "68% of {teams}" in prompts[0] and "q {x}" in prompts[0]
 
 
 def test_score_cache_seeds_are_read_only(tmp_path: Path) -> None:

@@ -1,0 +1,27 @@
+name: judge_numbers
+version: "1.0.0"
+# SFT filter: did a long final answer invent a number? Asked only for answers
+# with numbers that no finding and no tool result shows (code check). Keeps
+# "0.02% gap" computed from 77.22 and 77.20; drops "68% of early-stage teams"
+# when no source has that figure.
+template: |
+  A research system wrote a long answer from sources it retrieved. A program found numbers in the answer that are not written in any source. Decide for each number whether the answer made it up. Use only the sources below, not your own knowledge: a number that is true but not backed by the sources counts as made up.
+
+  Question:
+  {question}
+
+  Numbers to check, each with its place in the answer:
+  {claims}
+
+  Sources (reports of the research agents, then search results and pages they read):
+  <evidence>
+  {evidence}
+  </evidence>
+
+  For each number write one short line with the number and one of these labels:
+  - derived: it follows from the sources by rounding, a unit change, simple arithmetic or counting, or the sources give it in another form ("fifteen", "1.2 million").
+  - no claim: it does not report a fact from research. Examples: a number from the question, numbering of sections or sources, a value the answer itself proposes in a plan or an example, part of a name ("SHA-256"), a definition everybody knows (24 hours, a right angle of 90 degrees).
+  - made up: it reports a result, statistic, measurement, amount, date, study size or reference id (DOI, PubMed id) that the sources do not give.
+  If you hesitate and the number reports a result or a statistic, choose "made up".
+
+  Then write a last line: "supported: no" if at least one number is made up, else "supported: yes".

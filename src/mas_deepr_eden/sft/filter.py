@@ -64,10 +64,12 @@ from mas_deepr_eden.sft.data_ready import records_fingerprint
 from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
 from mas_deepr_eden.sft.grounding import (
     citation_problems,
+    evidence_text,
     find_in_evidence,
     numbers_in,
     plain_text,
     unseen_urls,
+    unsupported_answer_numbers,
     unsupported_numbers,
     urls_in,
 )
@@ -102,6 +104,7 @@ _PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
 SHORT_JUDGE_PATH = _PROMPTS / "judge_short.yaml"
 LONG_JUDGE_PATH = _PROMPTS / "judge_long.yaml"
 GROUNDED_JUDGE_PATH = _PROMPTS / "judge_grounded.yaml"
+NUMBERS_JUDGE_PATH = _PROMPTS / "judge_numbers.yaml"
 _SUPPORTED_RE = re.compile(r"supported:\W*(yes|no)\b")
 _VERDICT_RE = re.compile(r"correct:\W*(yes|no)\b")
 _ITEM_PREFIX = re.compile(r"^\s*(?:[-*•]|\d+[.)]|and\b)\s*", re.IGNORECASE)
@@ -192,6 +195,10 @@ class FilterConfig(BaseModel):
     require_grounded_numbers: bool = False
     # A short final answer must be in the tool results (text match, else judge).
     require_grounded_answer: bool = False
+    # A long final answer with numbers that no finding and no tool result shows:
+    # the judge decides; made up -> the Synthesizer row is rejected. Not part of
+    # scoring_fingerprint (own cache entries), so older score caches stay valid.
+    check_answer_numbers: bool = False
     grounding_evidence_chars: int = Field(default=80_000, ge=1000)
     reject_trajectory_on_browser_error: bool = True
     # Step drop (replaces the two trajectory-level rejects above): a row with
@@ -565,6 +572,7 @@ class Scored:
     score: float
     method: str  # em_f1 | list_f1 | judge_short | rubrics | default_rubrics | ungraded
     grounding: str | None = None  # exact | words | judge (short answers only)
+    numbers: str | None = None  # NumberCheck (long answers only)
 
 
 def select_best(scored: Sequence[Scored], *, threshold: float) -> Scored | None:
@@ -689,6 +697,10 @@ class Judge(Protocol):
         self, *, question: str, answer: str, evidence: str, question_id: str
     ) -> bool: ...
 
+    async def grade_numbers(
+        self, *, question: str, claims: str, evidence: str, question_id: str
+    ) -> bool: ...
+
 
 @cache
 def short_judge_template() -> str:
@@ -801,6 +813,78 @@ async def answer_grounding(
         question_id=item.question_id,
     )
     return "judge" if supported else None
+
+
+@cache
+def numbers_judge_template() -> str:
+    """The ``judge_numbers.yaml`` prompt template."""
+    text = NUMBERS_JUDGE_PATH.read_text(encoding="utf-8")
+    return str(yaml.safe_load(text)["template"])
+
+
+def numbers_judge_prompt(*, question: str, claims: str, evidence: str) -> str:
+    return numbers_judge_template().format(
+        question=question, claims=claims, evidence=evidence
+    )
+
+
+# How the numbers of a long final answer are backed. shown: all are in a finding
+# or tool result; judge: the judge accepts the others; made_up: it does not;
+# unclear: no readable verdict. made_up / unclear reject the Synthesizer row.
+NumberCheck = Literal["shown", "judge", "made_up", "unclear"]
+_BAD_NUMBERS = frozenset({"made_up", "unclear"})
+_MAX_CLAIMS = 40
+
+
+def numbers_to_check(trajectory: Trajectory, item: PromptItem) -> dict[str, str]:
+    """Numbers of the final answer that neither the question, the Synthesizer's
+    input (findings, system prompt with today's date) nor any tool result shows
+    -> the text around them."""
+    shown = [item.prompt, *(evidence_text(r) for r in trajectory.by_role("browser"))]
+    for record in trajectory.by_role("synthesizer"):
+        shown += [m.content or "" for m in record.messages if m.role != "assistant"]
+    return unsupported_answer_numbers(final_answer_text(trajectory), "\n".join(shown))
+
+
+async def check_numbers(
+    trajectory: Trajectory,
+    item: PromptItem,
+    numbers: Mapping[str, str],
+    *,
+    cfg: FilterConfig,
+    judge: Judge | None,
+) -> NumberCheck:
+    """Ask the judge about ``numbers`` (from ``numbers_to_check``)."""
+    if judge is None:
+        return "unclear"
+    findings = "\n\n".join(
+        plain_text(evidence_text(r)) for r in trajectory.by_role("synthesizer")
+    )[: cfg.grounding_evidence_chars]
+    left = max(1000, cfg.grounding_evidence_chars - len(findings))
+    tools = tool_evidence(trajectory, max_chars=left)
+    claims = "\n".join(
+        f'- {number}: "{excerpt}"'
+        for number, excerpt in list(numbers.items())[:_MAX_CLAIMS]
+    )
+    try:
+        fine = await judge.grade_numbers(
+            question=item.prompt,
+            claims=claims,
+            evidence=f"{findings}\n\n---\n\n{tools}",
+            question_id=item.question_id,
+        )
+    except UnparseableVerdictError:
+        return "unclear"
+    return "judge" if fine else "made_up"
+
+
+def numbers_cache_key(
+    cfg: FilterConfig, item: PromptItem, trajectory: Trajectory
+) -> str:
+    """Cache key of the number check, separate from the score's key."""
+    fields = [cfg.judge_model, cfg.judge_votes, cfg.grounding_evidence_chars]
+    blob = json.dumps(["numbers", *fields, numbers_judge_template()])
+    return trajectory_cache_key(blob, item, trajectory)
 
 
 _NOTE_CHARS = 1500  # tail of each judge reply kept in the verdict
@@ -918,6 +1002,14 @@ class MasDeeprJudge:
         )
         return await self._majority(prompt, parse_grounded_verdict, question_id)
 
+    async def grade_numbers(
+        self, *, question: str, claims: str, evidence: str, question_id: str
+    ) -> bool:
+        prompt = numbers_judge_prompt(
+            question=question, claims=claims, evidence=evidence
+        )
+        return await self._majority(prompt, parse_grounded_verdict, question_id)
+
     async def _majority(
         self, prompt: str, parse: Callable[[str], bool | None], question_id: str
     ) -> bool:
@@ -975,6 +1067,8 @@ class FilterStats(BaseModel):
     kept_by_origin: dict[str, int] = Field(default_factory=dict)
     score_methods: dict[str, int] = Field(default_factory=dict)
     answer_grounding: dict[str, int] = Field(default_factory=dict)  # kept, by match
+    # check_answer_numbers: best long trajectories by NumberCheck
+    answer_numbers: dict[str, int] = Field(default_factory=dict)
     trajectory_rejects: dict[str, int] = Field(default_factory=dict)
     record_rejects: dict[str, int] = Field(default_factory=dict)
     balance_drops: dict[str, int] = Field(default_factory=dict)
@@ -1008,6 +1102,7 @@ class TrajectoryVerdict(BaseModel):
     score: float | None = None
     method: str | None = None
     grounding: str | None = None  # how the short answer was found in evidence
+    numbers: str | None = None  # NumberCheck of a long final answer
     judge_notes: list[str] = Field(default_factory=list)  # judge replies (tails)
     record_rejects: dict[str, list[str]] = Field(default_factory=dict)  # id->why
 
@@ -1222,6 +1317,47 @@ async def filter_records(
 
     async def _score_one(trajectory: Trajectory) -> Scored | str:
         item = items[trajectory.question_id]
+        outcome = await _score_base(trajectory, item)
+        if (
+            not cfg.check_answer_numbers
+            or isinstance(outcome, str)
+            or item.answer is not None
+            or outcome.score < _threshold(item, cfg)
+        ):
+            return outcome
+        numbers = numbers_to_check(trajectory, item)
+        if not numbers:
+            outcome.numbers = "shown"
+            return outcome
+        key = numbers_cache_key(cfg, item, trajectory) if cache is not None else ""
+        entry = cache.get(key) if cache is not None else None
+        if entry is not None and entry.get("numbers") in ("judge", "made_up"):
+            outcome.numbers = str(entry["numbers"])
+            notes = entry.get("notes")
+            if isinstance(notes, list):
+                cached_notes.setdefault(item.question_id, []).extend(map(str, notes))
+            return outcome
+        live: Mapping[str, list[str]] = getattr(judge, "notes", {})
+        before = len(live.get(item.question_id, []))
+        async with semaphore:
+            try:
+                outcome.numbers = await check_numbers(
+                    trajectory, item, numbers, cfg=cfg, judge=judge
+                )
+            except Exception as exc:
+                logger.warning(
+                    "number check failed trajectory=%s error=%s",
+                    trajectory.key,
+                    type(exc).__name__,
+                )
+                progress.errors += 1
+                return "grading_error"
+        if cache is not None and outcome.numbers != "unclear":
+            new = live.get(item.question_id, [])[before:]
+            cache.put(key, {"numbers": outcome.numbers, "notes": list(new)})
+        return outcome
+
+    async def _score_base(trajectory: Trajectory, item: PromptItem) -> Scored | str:
         reason = trajectory_reject_reason(
             trajectory,
             require_numbered_plan=cfg.require_numbered_plan,
@@ -1308,12 +1444,14 @@ async def filter_records(
             verdicts[trajectory.key].score = round(outcome.score, 4)
             verdicts[trajectory.key].method = outcome.method
             verdicts[trajectory.key].grounding = outcome.grounding
+            verdicts[trajectory.key].numbers = outcome.numbers
 
     # 3: best trajectory per question
     kept: list[SFTRecord] = []
     kept_scores: defaultdict[str, list[float]] = defaultdict(list)
     methods: Counter[str] = Counter()
     groundings: Counter[str] = Counter()
+    number_checks: Counter[str] = Counter()
     step_counts: Counter[str] = Counter()
     kept_kinds: Counter[str] = Counter()
     answer_kinds: Counter[str] = Counter()
@@ -1331,6 +1469,8 @@ async def filter_records(
             continue
         verdict = verdicts[best.trajectory.key]
         methods[best.method] += 1
+        if best.numbers:
+            number_checks[best.numbers] += 1
         # 4: record-level rules on the winner
         require_final_answer = items[question_id].kind == "short_form"
         evaluated: list[tuple[SFTRecord, list[str]]] = []
@@ -1349,6 +1489,8 @@ async def filter_records(
                 require_call_reasons=cfg.require_call_reasons,
                 require_grounded_numbers=cfg.require_grounded_numbers,
             )
+            if record.role == "synthesizer" and best.numbers in _BAD_NUMBERS:
+                reasons = [*reasons, "made_up_number"]
             if reasons:
                 rec_rejects.update(reasons)
                 verdict.record_rejects[record.record_id] = reasons
@@ -1444,6 +1586,7 @@ async def filter_records(
         stats.source_yield[source_name] = round(source.question_yield, 4)
     stats.score_methods = dict(methods)
     stats.answer_grounding = dict(groundings)
+    stats.answer_numbers = dict(number_checks)
     stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
     stats.record_rejects = dict(rec_rejects)
     stats.balance_drops = balance
@@ -1457,9 +1600,10 @@ async def filter_records(
         stats.step_drops = dict(step_counts)
     notes: Mapping[str, list[str]] = getattr(judge, "notes", {})
     for verdict in verdicts.values():
-        verdict.judge_notes = list(
-            notes.get(verdict.question_id) or cached_notes.get(verdict.question_id, [])
-        )
+        verdict.judge_notes = [
+            *cached_notes.get(verdict.question_id, []),
+            *notes.get(verdict.question_id, []),
+        ]
     kept_ids = {r.record_id for r in kept}
     for trajectory in trajectories:
         verdict = verdicts[trajectory.key]

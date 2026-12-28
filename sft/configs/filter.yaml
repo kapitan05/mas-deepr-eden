@@ -29,6 +29,10 @@ step_drop: true
 # Short final answer: found in the tool results as text (exact phrase or all
 # words), else prompts/judge_grounded.yaml decides; unsupported -> dropped.
 require_grounded_answer: true
+# Long final answer (user decision 2026-12-28): numbers that no finding and no
+# tool result shows go to the judge (prompts/judge_numbers.yaml); made up ->
+# only the Synthesizer row is dropped, the question's other rows stay.
+check_answer_numbers: true
 # Long (no item rubrics): prompts/judge_long.yaml must find the answer complete
 # and sourced, and it must hold a URL. Replaced two generic rubrics that passed
 # 7 of 20 answers with their last three quarters cut off.
