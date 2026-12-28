@@ -597,7 +597,7 @@ def tick(repo: Path, runner: Runner = run) -> None:
         if name == "queue":
             try:  # never let the parked-worker rules break launches / BOARD.txt
                 arm_jobs(b, runner, now)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 print(time.strftime("%F %T"), "keeper: arm_jobs error:", repr(e))
         if name == "queue" and due(b, "pool", float(cfg["POOL_EVERY_S"]), now):
             top_up(b, runner)
