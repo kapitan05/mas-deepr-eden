@@ -467,6 +467,15 @@ check "E2: rc 1, no EVALS_DONE" bash -c "[ $RC -eq 1 ] && [ ! -e $H4/evals/EVALS
 task_bg track_eval_task.sh e3.log "${EV[@]}" RUN=lim DATA_DIR=runs/data/sft-lim STUB_EVAL_HANG=1
 waitfor "$STUB_LOG/eval-running"; kill -USR1 "$TASK_PID"; wait "$TASK_PID"; RC=$?
 check "E3: rc 75 after USR1, no marker" bash -c "[ $RC -eq 75 ] && [ ! -e $H4/evals/EVALS_DONE ]"
+# E4. SELECT_FINAL=1: after EVALS_DONE, FINAL_MODEL = better of epoch 3 / final step
+HS=$R/runs/sft/sel
+for s in 0 30 50; do mkdir -p "$HS/evals/step-$s"; touch "$HS/evals/step-$s/READY"; done
+echo 30 > "$HS/evals/epoch-3"
+echo '{"eval/frames/short/acc": 0.6, "graded/research_qa/long/score": 0.5}' > "$HS/evals/step-30/graded.json"
+echo '{"eval/frames/short/acc": 0.4, "graded/research_qa/long/score": 0.5}' > "$HS/evals/step-50/graded.json"
+task track_eval_task.sh e4.log "${EV[@]}" RUN=sel SELECT_FINAL=1; RC=$?
+check "E4: rc 0, FINAL_MODEL = epoch-3 step" bash -c "[ $RC -eq 0 ] && [ \"\$(cat $HS/FINAL_MODEL)\" = runs/sft/sel/evals/step-30 ]"
+check "E4: decision report + KEEP" bash -c "grep -q '\"chosen\": \"epoch-3\"' $HS/FINAL_MODEL.json && [ -f $HS/evals/step-30/KEEP ]"
 
 sleep 1
 LEFT=$(pgrep -af "$STUB/[s]erver.py|[l]lamafactory-cli train .*output_dir=$T/|[s]ft.filter")

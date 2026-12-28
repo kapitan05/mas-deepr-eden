@@ -8,7 +8,8 @@
   "env": {
     "RUN": "qwen3-8b-think",
     "DATA_DIR": "runs/data/sft-8b-think",
-    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub",
+    "SELECT_FINAL": "1"
   },
   "requires": [
     "runs/sft/qwen3-8b-think/TRAIN_DONE"
@@ -19,5 +20,5 @@
   "min_left_min": 120,
   "min_tmp_gb": 90,
   "cooldown_min": 5,
-  "note": "Gate C input: tracking evals (FRAMES 100, RQA 100, in-domain 200, next-turn probe) of every 8B-think export + base Qwen3-8B as step-0."
+  "note": "Gate C input: tracking evals (FRAMES 100, RQA 100, in-domain 200, next-turn probe) of every 8B-think export + base Qwen3-8B as step-0. SELECT_FINAL=1 (user decision 2026-12-28 #5): after EVALS_DONE, select_final.py writes FINAL_MODEL = better of epoch 3 and the final step (mean of FRAMES/RQA/in-domain tracking metrics; tie -> final), which starts the 5 final SFT evals."
 }
