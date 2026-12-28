@@ -25,8 +25,8 @@ pull "$R/sft/$RUN" "$C/sft/$RUN" '/trainer_state.json' '/trainer_log.jsonl' '/tr
   '/zero_ab.json' '/resume_test.json' '/progress.tsv' '/status.json' '/events.log' \
   '/evals/SUMMARY.tsv' '/evals/step-*/metrics.json' '/evals/step-*/graded.json' \
   '/evals/step-*/probe.json' '/evals/step-*/KEEP' '/evals/step-*/gen/*/telemetry/tool_calls.jsonl'
-# final benchmarks: per model x bench results + per-question scores (~1 MB each)
-pull "$R/eval_final" "$C/eval_final" '/RESULTS.tsv' '/*/*/results.json' '/*/*/per_question.jsonl'
+# final benchmarks: per model x bench results + per-question scores + judge agreement (~1 MB each)
+pull "$R/eval_final" "$C/eval_final" '/RESULTS.tsv' '/*/*/results.json' '/*/*/per_question.jsonl' '/*/*/judge_agreement.json'
 # per run: the 4B run's figures stay in docs/thesis/figures/ (committed before this split)
 FIG=${FIG_DIR:-docs/thesis/figures/$RUN}; J=runs/thesis/thesis_data-$RUN.json
 uv run python -m mas_deepr_eden.thesis.collect --root "$C" --run "$RUN" --gen "$GEN" \

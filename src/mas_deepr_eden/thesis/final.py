@@ -175,9 +175,10 @@ def _headline(results: Mapping[str, Any]) -> Row:
 
 
 def final_section(eval_root: Path, base: str = "base-qwen3-8b-think") -> Row:
-    """{"models": {label: {bench: {...}}}, "paired": {label: {bench: {...}}}}."""
+    """{"models", "paired", "judge_agreement"} over ``<eval_root>/<model>/<bench>``."""
     models: Row = {}
     per_q: dict[str, dict[str, list[Row]]] = {}
+    agreements: Row = {}
     for model_dir in sorted(p for p in eval_root.glob("*") if p.is_dir()):
         label = model_dir.name
         if label.startswith("smoke-"):
@@ -189,6 +190,14 @@ def final_section(eval_root: Path, base: str = "base-qwen3-8b-think") -> Row:
             except (OSError, ValueError):
                 results = None
             rows = _rows(d / "per_question.jsonl")
+            try:
+                agree = json.loads(
+                    (d / "judge_agreement.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                agree = None
+            if isinstance(agree, Mapping):
+                agreements.setdefault(label, {})[bench] = dict(agree)
             if results is None and not rows:
                 continue
             entry: Row = _headline(results) if isinstance(results, Mapping) else {}
@@ -205,4 +214,7 @@ def final_section(eval_root: Path, base: str = "base-qwen3-8b-think") -> Row:
                 comparisons.setdefault(label, {})[bench] = paired(
                     rows, base_rows, bench
                 )
-    return {"base": base, "models": models, "paired": comparisons}
+    out: Row = {"base": base, "models": models, "paired": comparisons}
+    if agreements:
+        out["judge_agreement"] = agreements
+    return out

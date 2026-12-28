@@ -139,11 +139,10 @@ def _tool_names(record: SFTRecord) -> dict[str, tuple[str, str]]:
 
 
 def evidence_index(records: Iterable[SFTRecord]) -> dict[str, Evidence]:
-    """norm URL -> Evidence, from every tool result of the trajectory."""
+    """norm URL (and ``id:<snippet_id>`` for DR-Tulu traces) -> Evidence."""
     index: dict[str, Evidence] = {}
 
-    def entry(url: str) -> Evidence:
-        key = norm_url(url)
+    def entry(key: str, url: str) -> Evidence:
         if key not in index:
             index[key] = Evidence(url=url.strip())
         return index[key]
@@ -161,7 +160,7 @@ def evidence_index(records: Iterable[SFTRecord]) -> dict[str, Evidence]:
                 except (json.JSONDecodeError, AttributeError):
                     url = ""
                 if url and not content.startswith("[fetch_failed"):
-                    ev = entry(url)
+                    ev = entry(norm_url(url), url)
                     if ev.page is None or len(content) > len(ev.page):
                         ev.page = content
                 continue
@@ -172,14 +171,28 @@ def evidence_index(records: Iterable[SFTRecord]) -> dict[str, Evidence]:
             if not isinstance(hits, list):
                 continue
             for hit in hits:
-                if not isinstance(hit, dict) or not hit.get("url"):
+                if not isinstance(hit, dict):
                     continue
-                ev = entry(str(hit["url"]))
-                if hit.get("title") and not ev.title:
-                    ev.title = str(hit["title"]).strip()
+                raw_url = str(hit.get("url") or "").strip()
+                raw_id = str(hit.get("id") or "").strip()
+                keys: list[str] = []
+                if raw_url:
+                    keys.append(norm_url(raw_url))
+                if raw_id:
+                    keys.append(f"id:{raw_id}")
+                if not keys:
+                    continue
+                title = str(hit.get("title") or "").strip()
                 snippet = " ".join(str(hit.get("snippet") or "").split())
-                if snippet and snippet not in ev.snippets:
-                    ev.snippets.append(snippet)
+                page_text = str(hit.get("text") or "").strip()
+                for key in keys:
+                    ev = entry(key, raw_url)
+                    if title and not ev.title:
+                        ev.title = title
+                    if snippet and snippet not in ev.snippets:
+                        ev.snippets.append(snippet)
+                    if page_text and (ev.page is None or len(page_text) > len(ev.page)):
+                        ev.page = page_text
     return index
 
 
@@ -239,6 +252,11 @@ _SOURCES_HEAD = re.compile(
     re.IGNORECASE,
 )
 _MARKER = re.compile(r"\[(\d+)\]")
+_CITE_INNER = re.compile(
+    r"<cite\s+id=[\"']([^\"']+)[\"']\s*>((?:(?!</?cite\b).)*?)</cite>",
+    re.DOTALL | re.IGNORECASE,
+)
+_CITE_OPEN_TAG = re.compile(r"</?cite\b[^>]*>", re.IGNORECASE)
 
 
 def split_url_tail(match: str) -> tuple[str, str]:
@@ -317,9 +335,90 @@ def _blocks_to_sections(text: str) -> list[tuple[str | None, str]]:
     return out
 
 
+def _convert_drtulu_cite_answer(
+    text: str, evidence: Mapping[str, Evidence]
+) -> Converted:
+    """DR-Tulu ``<cite id="a, b">claim</cite>`` answer -> AstaBench sections.
+
+    Resolves each snippet id against ``evidence["id:<sid>"]`` populated from
+    DR-Tulu's ``full_traces`` tool calls / ``<snippet id=...>`` blocks.
+    """
+    ids: dict[str, int] = {}  # snippet_id -> sequential n
+    sids: dict[int, str] = {}
+
+    def marker(sid: str) -> str:
+        if sid not in ids:
+            ids[sid] = len(ids) + 1
+            sids[ids[sid]] = sid
+        return f"[{ids[sid]}]"
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_ids = [s.strip() for s in match.group(1).split(",") if s.strip()]
+        inner = match.group(2).strip()
+        if not raw_ids:
+            return inner
+        marks = "".join(marker(sid) for sid in raw_ids)
+        return f"{inner} {marks}".strip()
+
+    # Unwrap innermost <cite> tags first so occasional nested <cite> tags work cleanly.
+    prev = None
+    while prev != text:
+        prev = text
+        text = _CITE_INNER.sub(_replace, text)
+    text = _CITE_OPEN_TAG.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    out = Converted(sections=[])
+    for title, body in _blocks_to_sections(text):
+        body = re.sub(r"[ \t]{2,}", " ", body).strip()
+        if not body:
+            continue
+        cited = sorted({int(n) for n in _MARKER.findall(body) if int(n) in sids})
+        citations = []
+        for n in cited:
+            sid = sids[n]
+            ev = evidence.get(f"id:{sid}")
+            claim = " ".join(
+                s for s in re.split(r"(?<=[.!?])\s+", body) if f"[{n}]" in s
+            )
+            # Each DR-Tulu <snippet id=...> is a single ~1.5-3k char excerpt
+            # (within our 3x1500 char per-citation budget); keep it whole.
+            if ev is None:
+                snippets: list[str] = []
+            else:
+                snippets = [
+                    s[: MAX_SEARCH_SNIPPETS * MAX_SNIPPET_CHARS]
+                    for s in ev.snippets[:MAX_SEARCH_SNIPPETS]
+                ]
+                if ev.page:
+                    snippets.extend(best_passages(ev.page, claim or body))
+            meta: Row = {"snippet_id": sid}
+            if ev and ev.url:
+                meta["url"] = ev.url
+            citations.append(
+                {
+                    "id": f"[{n}]",
+                    "title": (ev.title if ev and ev.title else sid),
+                    "snippets": snippets,
+                    "metadata": meta,
+                }
+            )
+        out.sections.append({"title": title, "text": body, "citations": citations})
+        out.n_citations += len(citations)
+    out.n_urls = len(sids)
+    out.n_urls_seen = sum(1 for sid in sids.values() if f"id:{sid}" in evidence)
+    return out
+
+
 def convert_answer(answer: str, evidence: Mapping[str, Evidence]) -> Converted:
-    """Visible Synthesizer answer -> AstaBench ``sections`` (ids ``[n]``)."""
+    """Visible answer -> AstaBench ``sections`` (ids ``[n]``).
+
+    Supports both our Synthesizer's URL citations and DR-Tulu's published
+    ``<cite id="...">...</cite>`` citation format.
+    """
     text = strip_final_line(answer)
+    if re.search(r"<cite\s+id=", text, re.IGNORECASE):
+        return _convert_drtulu_cite_answer(text, evidence)
     ids: dict[str, int] = {}  # norm URL -> n
     urls: dict[int, str] = {}
 
