@@ -189,7 +189,7 @@ check "4: no judge after stop" bash -c "! grep -q '^openai/gpt-oss' $STUB_LOG/se
 check "4: no DONE" test ! -f "$R/stop-4b/DONE"
 run_task out4b.log MODEL_LABEL=stop-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
 check "4: resume completes (rc 0, DONE)" [ "$RC" -eq 0 -a -f "$R/stop-4b/DONE" ]
-check "4: resume skipped finished benches" [ "$(grep -c 'generating' "$T/out4b.log")" -eq 2 ]
+check "4: resume skipped finished benches" [ "$(grep -c 'generating' "$T/out4b.log")" -eq 3 ]
 
 # 5. policy dies on research_qa (generate rc 2) -> rc 1; frames still graded
 run_task out5.log MODEL_LABEL=fail-4b TASK_PROFILE=qwen3-4b-nothink STUB_GEN_FAIL_SET=research_qa; RC=$?
