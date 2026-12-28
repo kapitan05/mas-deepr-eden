@@ -4,6 +4,21 @@ Branch `sft-train-eval` (pushed to GitHub). Plan file:
 `~/.claude/plans/my-goal-for-now-luminous-stallman-of-cdb81952-afd6-40df-898c-139d36b8420c.md`.
 Runbook: `docs/plan/sft-train-runbook.md`.
 
+## 2026-12-28: user decisions (binding; full list in Claude memory user-decisions-1228)
+
+SFT data:
+- Filter = step drop (`sft/configs/filter.yaml` `step_drop: true`): a flagged row is dropped alone, plus a Manager/Synthesizer row repeating its unsupported number/URL; a question stays with >= 1 clean Browser row. False hits fixed (digits glued or inside ids, DOIs the evidence shows). Stats report `kept_questions` and `kept_with_answer(_by_kind)` (questions keeping the Synthesizer answer). Old-policy filter output is re-filtered from the score cache (`data_ready --filter-policy step_drop`).
+- +1,503 long-form rest questions (`runs/data/prompts_think_restlong.jsonl`, task `gen-8b-think-restlong`, stud-2, after the teacher HealthBench eval). Declared in `runs/gen/v3-think/extra_candidates.txt`; each main filter attempt takes them if their generation is complete, pinned in `extra_sets.txt` when the filter finishes; else SFT starts without them. Their score cache seeds the main filter.
+- 5 epochs, exports epoch 1, 3 + final. After the tracking eval, `select_final.py` writes `runs/sft/qwen3-8b-think/FINAL_MODEL` (better of epoch 3 / final; tie -> final; `FINAL_MODEL.json` has the scores), which starts the 5 final SFT evals.
+
+GRPO (branch `night/grpo-runner`; stage 1 queued only after PR #13 is merged):
+- Stage 1: 100 steps, T 1.0, top_p 1.0, W&B on. Stage 2: the rest of the time (600 steps set), judge gemini-3.1-flash-lite (Gemini OpenAI-compatible endpoint, `GEMINI_API_KEY`; $0.25/$1.50 per 1M), judge spend cap $50 (ledger `runs/grpo/<run>/judge_cost.json`; at the cap the run finishes at that step). Rubric writing verified with a real call (`tools/grpo/judge_probe.py`).
+- Tasks: `grpo-stage1/2-8b-think`, `track-eval-grpo-stage1/2-8b-think`, `eval-final-grpo-8b-think-{frames,rqa,hb,sqa,sqav2}`.
+
+Evals: the DR-Tulu-8B row (their published answers graded with our judge) is built by Gemini on branch `agy/drtulu-row`, not here.
+
+Other: skip folding test, commercial baselines, DSPy. Never add or change worker jobs without asking. Idle workers hold 3 h while a task for them waits on a prerequisite (`IDLE_HOLD_MIN=180`).
+
 ## 2026-12-27: switch to 8B thinking (4B dropped, user decision)
 - Model: **Qwen3-8B, thinking** (profile `qwen3-8b-think`, LF template `qwen3`, cutoff 20480). Same recipe (lr 4e-5, batch 512 rows, A/B z3/z2), **5 epochs, pick epoch 3 vs 5** (exports 1, 3, final). The 4B checkpoint and the 4B HF weights were deleted; the 4B step-0/step-80 evals are kept.
 - Data: pool = **every question the 4B run trained + validated on** (7,076 = v2-kept 7,190 minus the in-domain 200 and the 9 near-duplicates; `think_pool --all-kept`; ids checked equal to `runs/data/sft` records). Teacher **Qwen3-235B-A22B-Thinking-2507 AWQ** (TP=2): its native `reasoning_content` is kept per assistant turn and exported as `<think>…</think>` before every tool call and every final answer, in every role (Manager, Browser, Synthesizer). Generation round-trips earlier turns' reasoning to the teacher, so the context matches training. DR-Tulu has the same placement (think before each tool call and before the answer); its think text is written by GPT-5 as visible output (its system prompt asks for `<think>` tags).

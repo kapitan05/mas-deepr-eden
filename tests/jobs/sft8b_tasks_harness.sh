@@ -453,6 +453,22 @@ task train_task.sh t8b.log "${TR8[@]}"; RC=$?
 check "T8: retry resumed with expandable segments and finished" bash -c "[ $RC -eq 0 ] && [ -f $H8/TRAIN_DONE ] && grep 'resume_from_checkpoint=$T/node/oom/checkpoint-20' $STUB_LOG/lf_calls.txt | grep -q 'alloc=expandable_segments:True'"
 check "T8: first attempt ran without the setting" bash -c "head -1 $STUB_LOG/lf_calls.txt | grep -vq 'alloc='"
 
+# == filter_early (user decision 2026-12-28 #4) ======================================
+# F1. finished questions only, complete lines only; scores -> the early cache, seeded
+# by the main + declared extra caches; marker. F2. main filter finished -> no-op.
+GF=$R/runs/gen/fe; XF=$R/runs/gen/fe-x; mkdir -p "$GF" "$XF"
+echo '{"question_id":"q1"}' > "$GF/done.jsonl"
+printf '{"question_id":"q1","record_id":"a"}\n{"question_id":"q2","record_id":"b"}\n{"question_id":"q1","rec' > "$GF/records-00000.jsonl"
+echo '{"key":"k"}' > "$XF/filtered.cache.jsonl"; echo "runs/data/px.jsonl:runs/gen/fe-x" > "$GF/extra_candidates.txt"
+: > "$STUB_LOG/py.txt"
+task filter_early.sh f1.log TASK_PROFILE=qwen3-235b-think OUT=runs/gen/fe; RC=$?
+check "F1: rc 0 + FILTER_EARLY_DONE" bash -c "[ $RC -eq 0 ] && [ -s $GF/FILTER_EARLY_DONE ]"
+check "F1: snapshot = 1 finished question, 1 record" grep -q '"questions": 1, "records": 1' "$GF/FILTER_EARLY_DONE"
+check "F1: filter -> early cache, extra cache as seed" grep -q "sft.filter .*records=\[.*/early/records\] .*cache_out=$GF/filtered.early.cache.jsonl .*cache_seed=\[$XF/filtered.cache.jsonl\]" "$STUB_LOG/py.txt"
+echo '{"filter_policy": "step_drop"}' > "$GF/filtered.stats.json"; rm -f "$GF/FILTER_EARLY_DONE"; : > "$STUB_LOG/py.txt"
+task filter_early.sh f2.log TASK_PROFILE=qwen3-235b-think OUT=runs/gen/fe; RC=$?
+check "F2: main filter done -> rc 0, no filter run" bash -c "[ $RC -eq 0 ] && [ -s $GF/FILTER_EARLY_DONE ] && ! grep -q sft.filter $STUB_LOG/py.txt"
+
 # == track_eval_task ================================================================
 EV=(TASK_PROFILE=qwen3-8b-think MAS_ENV_SH=$STUB/mas_env.sh EVAL_LIB_SH=$STUB/eval_lib.sh)
 # E1. evaluates the run with its own validation data; base model as step-0; EVALS_DONE
