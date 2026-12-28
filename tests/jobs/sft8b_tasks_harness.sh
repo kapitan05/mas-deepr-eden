@@ -203,8 +203,10 @@ args = sys.argv[1:]
 kv = dict(x.split("=", 1) for x in args[2:] if "=" in x)
 kv = {k: v.strip('"') for k, v in kv.items()}
 with (Path(os.environ["STUB_LOG"]) / "lf_calls.txt").open("a") as f:
-    f.write(f"cfg={args[1]} " + " ".join(args[2:]) + "\n")
+    alloc = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    f.write(f"cfg={args[1]} " + " ".join(args[2:]) + (f" alloc={alloc}" if alloc else "") + "\n")
 out = Path(kv["output_dir"]); out.mkdir(parents=True, exist_ok=True)
+oom_at = int(os.environ.get("STUB_OOM_AT", "0"))  # main run only, until expandable segments
 spe = int(os.environ.get("STUB_SPE", "10"))
 # like LLaMA-Factory: max_steps wins, else epochs x steps/epoch (80 rows / 8)
 if "max_steps" in kv:
@@ -224,6 +226,9 @@ def hms(s):
     s = int(s); return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
 for s in range(start + 1, total + 1):
     time.sleep(float(os.environ.get("STUB_STEP_S", "0.2")))
+    if oom_at and s == oom_at and "max_steps" not in kv and "expandable_segments" not in alloc:
+        print("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB", file=sys.stderr)
+        sys.exit(1)
     if s % logn == 0:
         with (out / "trainer_log.jsonl").open("a") as f:
             f.write(json.dumps({"current_steps": s, "total_steps": total, "loss": round(2 / (1 + 0.05 * s), 6),
@@ -437,6 +442,16 @@ check "T7: home copy deleted to make room for an export" grep -q "home quota: ho
 check "T7: later home copies skipped" grep -q "home quota: no home copy of checkpoint-" "$H7/events.log"
 check "T7: epochs 1, 3 + final exported" bash -c "[ -f $H7/evals/epoch-1 ] && [ -f $H7/evals/epoch-3 ] && [ -f $H7/evals/step-50/READY ]"
 check "T7: no export failed" bash -c "! grep -q 'export step-.* FAILED' $H7/events.log"
+# T8. CUDA OOM mid-training -> rc != 0 + alloc.env; the retry resumes with expandable segments
+H8=$R/runs/sft/oom; : > "$STUB_LOG/lf_calls.txt"
+TR8=(TASK_PROFILE=qwen3-8b-think GLOBAL_BATCH=8 WATCH_S=1 CKPT_QUIET_S=1 AB=0 RESUME_TEST=0 RUN=oom
+     MIRROR_EVERY_S=0 STUB_STEP_S=0.1 DATA_CHECK=0 DATA_DIR=runs/data/sft-8b-think NODE_OUT=$T/node/oom STUB_OOM_AT=23)
+task train_task.sh t8.log "${TR8[@]}"; RC=$?
+check "T8: OOM -> rc != 0 (retry), not TRAIN_FAILED" bash -c "[ $RC -ne 0 ] && [ $RC -ne 75 ] && [ ! -e $H8/TRAIN_FAILED ] && [ ! -e $H8/TRAIN_DONE ]"
+check "T8: alloc.env = expandable segments + event" bash -c "grep -qx 'expandable_segments:True' $H8/alloc.env && grep -q 'CUDA OOM: next attempt resumes with' $H8/events.log"
+task train_task.sh t8b.log "${TR8[@]}"; RC=$?
+check "T8: retry resumed with expandable segments and finished" bash -c "[ $RC -eq 0 ] && [ -f $H8/TRAIN_DONE ] && grep 'resume_from_checkpoint=$T/node/oom/checkpoint-20' $STUB_LOG/lf_calls.txt | grep -q 'alloc=expandable_segments:True'"
+check "T8: first attempt ran without the setting" bash -c "head -1 $STUB_LOG/lf_calls.txt | grep -vq 'alloc='"
 
 # == track_eval_task ================================================================
 EV=(TASK_PROFILE=qwen3-8b-think MAS_ENV_SH=$STUB/mas_env.sh EVAL_LIB_SH=$STUB/eval_lib.sh)

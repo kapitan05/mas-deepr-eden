@@ -353,9 +353,12 @@ lf_env() {
 
 lf_train() {  # lf_train OUT_DIR DS KEY=VALUE...: background, own group -> TPID
   local out=$1 ds=$2; shift 2   # later KEY=VALUE wins (OmegaConf dotlist)
-  PATH=$LFV/bin:$PATH FORCE_TORCHRUN=1 NPROC_PER_NODE=$NPROC NNODES=1 RECORD_VRAM=1 \
-    setsid "$LFV/bin/llamafactory-cli" train "$CFG" output_dir="$out" \
-    deepspeed="$SRC/sft/configs/ds_$ds.json" "$@" &
+  # alloc.env (written after a CUDA OOM): allocator setting for every later attempt
+  local -a envs=(PATH="$LFV/bin:$PATH" FORCE_TORCHRUN=1 NPROC_PER_NODE="$NPROC" NNODES=1 RECORD_VRAM=1)
+  [ -s "$HOME_OUT/alloc.env" ] && envs+=(PYTORCH_CUDA_ALLOC_CONF="$(head -1 "$HOME_OUT/alloc.env")")
+  # output also to a node-local copy (OOM detection); $! stays the LF process
+  env "${envs[@]}" setsid "$LFV/bin/llamafactory-cli" train "$CFG" output_dir="$out" \
+    deepspeed="$SRC/sft/configs/ds_$ds.json" "$@" > >(tee -a "$LOCAL/lf-out.log") 2>&1 &
   TPID=$!
   echo "$TPID" > "$LOCAL/tpid"
 }
@@ -549,6 +552,7 @@ train_stage() {
   main_args
   event "train: ZeRO $ZERO, save/eval every $PLAN_SAVE_STEPS/$PLAN_EVAL_STEPS steps, ${MAIN_ARGS[*]: -1}"
   watcher & WATCH_PID=$!
+  : > "$LOCAL/lf-out.log"   # OOM check below: main-run output only (an A/B OOM is expected)
   # shellcheck disable=SC2086
   lf_train "$NODE_OUT" "$ZERO" dataset_dir="$DATA_DIR" "${MAIN_ARGS[@]}" $EXTRA_ARGS
   if [ "$RESUME_TEST" = 1 ] && [ ! -f "$HOME_OUT/resume_test.json" ]; then resume_test; fi
@@ -557,7 +561,20 @@ train_stage() {
   stop_watcher
   LAST_PROGRESS=0; status_once force || true
   if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then event "training stopped: $(cat "$HOME_OUT/TRAIN_FAILED")"; return 1; fi
-  if [ $rc -ne 0 ]; then event "LLaMA-Factory rc=$rc"; return "$rc"; fi
+  if [ $rc -ne 0 ]; then
+    # measured worst case (memcheck-8b-think, ZeRO-3, 20k rows): 86.4 of 96 GB;
+    # a CUDA OOM later (fragmentation) -> the next attempt resumes with
+    # expandable segments (untested in the A/B: only after a real OOM)
+    if tail -c 4000000 "$LOCAL/lf-out.log" 2>/dev/null | grep -qE "CUDA out of memory|OutOfMemoryError"; then
+      if [ -s "$HOME_OUT/alloc.env" ]; then
+        event "CUDA OOM again (PYTORCH_CUDA_ALLOC_CONF=$(head -1 "$HOME_OUT/alloc.env"))"
+      else
+        echo "expandable_segments:True" > "$HOME_OUT/alloc.env"
+        event "CUDA OOM: next attempt resumes with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (alloc.env)"
+      fi
+    fi
+    event "LLaMA-Factory rc=$rc"; return "$rc"
+  fi
   local last; last=$(json_get "$NODE_OUT/trainer_state.json" "['global_step']")
   # replace mode (8B: one ~110 GB home checkpoint + exports near the 200 GB home
   # quota): the home copy goes BEFORE the final export (training is over; the
