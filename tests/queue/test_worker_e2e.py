@@ -405,3 +405,137 @@ def test_only_needed_fillers_yield(board: Board) -> None:
     assert len(yielded) == 1, yielded
     assert all(status(board, x) == "done" for x in ("f1", "f2", "late"))
     assert all(board.state(x).attempts == 0 for x in ("f1", "f2"))
+
+
+# a W2 task that resumes after a yield and completes once the W4 task ran
+W4_WAITER_CMD = (
+    "trap 'echo y >> {o}/{id}.yielded; exit 75' USR1; "
+    "echo start >> {o}/{id}.starts; basename $TASK_LOG >> {o}/{id}.lanes; "
+    "while [ ! -f {o}/big.1 ]; do sleep 0.2; done; touch {o}/{id}.done"
+)
+
+
+def _w4_worker(board: Board, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    log = open(board.repo.parent / "worker-301.log", "ab")  # noqa: SIM115
+    return subprocess.Popen(
+        [sys.executable, "-I", str(WORKER), "main", "--code", str(SRC_ROOT)],
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def _big(board: Board, o: Path, **kw: object) -> None:
+    spec: dict[str, object] = {
+        "id": "big",
+        "shape": "W4",
+        "cooldown_min": 0,
+        "cmd": f'echo "$TASK_NODE_RANK $TASK_NNODES" > {o}/big.$TASK_NODE_RANK',
+    }
+    add_task(board, **{**spec, **kw})
+
+
+def test_w4_merge_back_when_w4_task_becomes_ready(
+    board: Board, keeper_env: dict[str, str]
+) -> None:
+    """Split lanes run a W2 filler and a lower-priority W2 task; the W4 task's
+    prerequisite appears: both yield (no attempt used), the job runs the W4
+    task on both nodes, splits again and both W2 tasks finish."""
+    o = board.repo / "out"
+    _big(board, o, priority=10, requires=["out/go"])
+    add_task(
+        board,
+        id="fill",
+        shape="W2",
+        filler=True,
+        priority=1,
+        cooldown_min=0,
+        done_marker="out/fill.done",
+        cmd=W4_WAITER_CMD.format(o=o, id="fill"),
+    )
+    add_task(
+        board,
+        id="w2a",
+        shape="W2",
+        priority=5,
+        cooldown_min=0,
+        done_marker="out/w2a.done",
+        cmd=W4_WAITER_CMD.format(o=o, id="w2a"),
+    )
+    p = _w4_worker(board, keeper_env)
+    until(
+        lambda: status(board, "fill") == "running" and status(board, "w2a") == "running"
+    )
+    time.sleep(2)  # several polls: big not ready, nothing yields
+    assert not (o / "fill.yielded").exists() and not (o / "w2a.yielded").exists()
+    (o / "go").touch()
+    wait(p, board, timeout=150)
+    assert (o / "big.0").read_text().split() == ["0", "2"]
+    assert (o / "big.1").read_text().split() == ["1", "2"]
+    for tid in ("fill", "w2a"):
+        assert (o / f"{tid}.yielded").read_text().count("y") == 1, tid
+        st = board.state(tid)
+        assert st.attempts == 0, st  # a merge-back yield is not a failure
+        assert [h["outcome"] for h in st.history] == ["interrupted", "done"]
+        assert st.history[0]["reason"] == "yield"
+    assert all(status(board, x) == "done" for x in ("big", "fill", "w2a"))
+    ev = "\n".join(board.tail_events(80))
+    assert "W4 task big ready: lanes stop 2 task(s), merge back" in ev
+    assert "W4: lanes merged back, W4 again for big" in ev
+    assert ev.count("W4: no W4 task ready, two W2 lanes") == 2  # split, merge, split
+
+
+def test_w4_merge_waits_for_higher_priority_task(
+    board: Board, keeper_env: dict[str, str]
+) -> None:
+    """A higher-priority W2 task is never stopped for a W4 task: the merge
+    happens once it ended."""
+    o = board.repo / "out"
+    _big(board, o, priority=10, requires=["out/go"])
+    add_task(
+        board,
+        id="hi",
+        shape="W2",
+        priority=50,
+        cmd=f"trap 'echo y >> {o}/hi.yielded; exit 75' USR1; touch {o}/hi.started; "
+        f"while [ ! -f {o}/hi.release ]; do sleep 0.2; done",
+    )
+    p = _w4_worker(board, keeper_env)
+    until(lambda: status(board, "hi") == "running")
+    (o / "go").touch()
+    time.sleep(4)  # big ready, but hi (prio 50 > 10) keeps its lane
+    assert status(board, "big") != "done" and not (o / "hi.yielded").exists()
+    (o / "hi.release").touch()
+    wait(p, board, timeout=150)
+    assert status(board, "hi") == "done" and status(board, "big") == "done"
+    assert board.state("hi").history[-1]["outcome"] == "done"
+    ev = "\n".join(board.tail_events(80))
+    assert "W4: lanes merged back, W4 again for big" in ev
+
+
+def test_w4_parked_task_grace_then_fix_merges_back(
+    board: Board, keeper_env: dict[str, str]
+) -> None:
+    """A W4 task fails and parks: the job splits, lane 0 waits GRACE_MIN (not
+    IDLE_EXIT_MIN) for a fix; release -> merge back -> the task runs."""
+    write_config(board, GRACE_MIN="1.5", IDLE_EXIT_MIN="0.05")
+    o = board.repo / "out"
+    _big(
+        board,
+        o,
+        priority=10,
+        retries=0,
+        cmd=f"test -f {o}/fixed || exit 1; "
+        f'echo "$TASK_NODE_RANK $TASK_NNODES" > {o}/big.$TASK_NODE_RANK',
+    )
+    p = _w4_worker(board, keeper_env)
+    until(lambda: status(board, "big") == "parked", timeout=90)
+    time.sleep(6)  # well past IDLE_EXIT_MIN: lane 0 must still wait
+    assert p.poll() is None
+    (o / "fixed").touch()
+    assert cli.main(["--board", str(board.root), "release", "big"]) == 0
+    wait(p, board, timeout=150)
+    assert status(board, "big") == "done"
+    assert (o / "big.1").read_text().split() == ["1", "2"]
+    ev = "\n".join(board.tail_events(80))
+    assert "W4 task big ready: lanes stop 0 task(s), merge back" in ev
