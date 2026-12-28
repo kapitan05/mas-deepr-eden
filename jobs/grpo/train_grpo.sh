@@ -18,9 +18,11 @@
 #             start weights: GRPO_MODEL (HF id or weights dir) or GRPO_MODEL_FILE
 #             (file whose first line is one, e.g. runs/sft/qwen3-8b-think/FINAL_MODEL;
 #             missing -> exit 75, not ready). runs/... paths are repo-relative.
-#   Wrapper only: GRPO_MIRROR_S (600), GRPO_MIRROR_MODE (full|off), GRPO_EVAL_EVERY
-#   (0 = final only), GRPO_VLLM_GPU_UTIL (0.85), GRPO_MAX_MODEL_LEN (profile),
+#   Wrapper only: GRPO_MIRROR_S (600), GRPO_MIRROR_MODE (full|off),
+#   GRPO_VLLM_GPU_UTIL (0.85), GRPO_MAX_MODEL_LEN (profile),
 #   GRPO_TRL_SPEC (trl==1.20.0), GRPO_HF_HOME (node-local /tmp/$USER-hf).
+#   Evals: the trainer writes bf16 snapshots (final_model; eval-export/step-N
+#   every GRPO_EVAL_EVERY steps) -> copied to $HOME_OUT/evals/step-N.
 # USR1 (worker: job ending) -> STOP file -> trainer saves at the next step end
 # and exits 75; the next W4 job resumes. Exit: 0 = done ($HOME_OUT/DONE),
 # 75 = not finished yet (no attempt used), other = failure.
@@ -45,7 +47,6 @@ LOGD=$HOME_OUT/logs
 LOGP=$LOGD/${SLURM_JOB_ID:-manual}-a$ATT
 MIRROR_S=${GRPO_MIRROR_S:-600}
 MIRROR_MODE=${GRPO_MIRROR_MODE:-full}
-EVAL_EVERY=${GRPO_EVAL_EVERY:-0}
 TRL_SPEC=${GRPO_TRL_SPEC:-trl==1.20.0}
 mkdir -p "$RDV" "$LOGD" "$NODE_OUT"
 NODE_IP=$(ip -4 -o addr show eno16905np1 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
@@ -206,14 +207,11 @@ mirror_all() {  # serialized: the periodic loop and the final call never overlap
     else  # telemetry/status/rubrics only: no checkpoint qualifies
       grpo_mirror_state "$NODE_OUT/.no-checkpoint" || true
     fi
-    if [ "$EVAL_EVERY" -gt 0 ]; then
-      for c in "$NODE_OUT"/checkpoint-*; do
-        s=${c##*-}
-        [[ $s =~ ^[0-9]+$ ]] && [ $((s % EVAL_EVERY)) = 0 ] || continue
-        grpo_ckpt_complete "$c" && ls "$c"/*.safetensors >/dev/null 2>&1 || continue
-        grpo_export_eval_ckpt "$c" "$s" "$PY" || true
-      done
-    fi
+    for c in "$NODE_OUT"/eval-export/step-*; do   # trainer: bf16 snapshot + READY
+      s=${c##*-}
+      [[ $s =~ ^[0-9]+$ ]] && [ -f "$c/READY" ] || continue
+      grpo_export_eval_ckpt "$c" "$s" "$PY" && rm -rf "$c"
+    done
   ) 9>"$NODE_OUT/.mirror.lock"
 }
 grpo_start_mcp_with_watchdog "$PY" "$MAS_DIR" "$LOGD" || fail "MCP"

@@ -91,12 +91,19 @@ while step < max_steps:
         note(f"failed={step}"); sys.exit(1)
     (out / "status.json").write_text(json.dumps({"step": step}))
     with (out / "groups.jsonl").open("a") as g: g.write(json.dumps({"group": step}) + "\n")
-    if step % save_steps == 0: save(step)
+    if step % save_steps == 0:
+        save(step)
+        every = int(os.environ.get("GRPO_EVAL_EVERY", "0"))
+        if every and step % every == 0:
+            e = out / "eval-export" / f"step-{step}"; e.mkdir(parents=True, exist_ok=True)
+            (e / "model-00001-of-00001.safetensors").write_text(f"bf16-{step}")
+            (e / "config.json").write_text("{}"); (e / "READY").write_text(str(step))
     if stop.exists():
         if step % save_steps: save(step)
         note(f"stopped={step}"); sys.exit(75)
 (out / "final_model").mkdir(exist_ok=True)
 (out / "final_model" / "model.safetensors").write_text("final")
+(out / "final_model" / "READY").write_text(str(step))
 (out / "TRAIN_DONE").write_text(json.dumps({"step": step}))
 note(f"done={step}"); sys.exit(0)
 EOF
@@ -258,6 +265,14 @@ rm -rf "$H" "$T"/nodeA "$T"/nodeB; mkdir -p "$R/runs/sft/empty"
 run_pair t12 GRPO_MODEL=runs/sft/empty; wait_pair
 check "12: no weights -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
 check "12: reason logged" grep -q "no weights in $R/runs/sft/empty" "$H/events.log"
+
+# 17. periodic eval snapshots (trainer eval-export/step-N) -> home evals/step-N, node copy removed
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+MAXS=6 run_pair t17 GRPO_EVAL_EVERY=2; wait_pair
+check "17: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "17: step-2 and step-4 exported home" test -f "$H/evals/step-2/READY" -a -f "$H/evals/step-4/model-00001-of-00001.safetensors"
+check "17: final step-6 exported" test -f "$H/evals/step-6/READY"
+check "17: node eval-export copies removed" bash -c "! ls -d '$T'/nodeB/eval-export/step-* >/dev/null 2>&1"
 
 # 13. W2 single node: vLLM DP=1 on gpu 0 (localhost url), learner on gpu 1 (1 process, lora)
 rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/train.txt"; : > "$STUB_LOG/served.txt"; : > "$STUB_LOG/accelerate.txt"

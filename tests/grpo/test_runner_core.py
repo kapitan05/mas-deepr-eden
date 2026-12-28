@@ -338,10 +338,29 @@ def test_resumable_checkpoints_need_both_states(tmp_path: Path) -> None:
 
 def test_model_dtype_follows_memory_mode(tmp_path: Path) -> None:
     full = RunnerConfig.from_env(_env(tmp_path))
-    lora = RunnerConfig.from_env(_env(tmp_path, GRPO_MEMORY_MODE="lora"))
+    lora = RunnerConfig.from_env(
+        _env(tmp_path, GRPO_MEMORY_MODE="lora", GRPO_N_LEARNERS="1")
+    )
     forced = RunnerConfig.from_env(
-        _env(tmp_path, GRPO_MEMORY_MODE="lora", GRPO_DTYPE="float32")
+        _env(
+            tmp_path, GRPO_MEMORY_MODE="lora", GRPO_N_LEARNERS="1", GRPO_DTYPE="float32"
+        )
     )
     assert full.model_dtype() == "float32"
     assert lora.model_dtype() == "bfloat16"
     assert forced.model_dtype() == "float32"
+
+
+def test_config_rejects_bad_combinations(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="lora runs one learner"):
+        RunnerConfig.from_env(_env(tmp_path, GRPO_MEMORY_MODE="lora"))
+    with pytest.raises(ValueError, match="multiple of save_steps"):
+        RunnerConfig.from_env(
+            _env(tmp_path, GRPO_EVAL_EVERY="15", GRPO_SAVE_STEPS="10")
+        )
+    ok = RunnerConfig.from_env(
+        _env(
+            tmp_path, GRPO_MEMORY_MODE="lora", GRPO_N_LEARNERS="1", GRPO_EVAL_EVERY="20"
+        )
+    )
+    assert ok.eval_every == 20

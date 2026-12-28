@@ -103,6 +103,9 @@ class RunnerConfig(BaseModel):
     save_steps: int = Field(default=10, ge=1)
     save_total_limit: int = Field(default=2, ge=1)
     save_on_stop: bool = True
+    # every N steps (at a save) write an evaluable bf16 snapshot to
+    # out_dir/eval-export/step-N (the wrapper copies it home); 0 = final only
+    eval_every: int = Field(default=0, ge=0)
     stop_file: Path | None = None  # created by the wrapper on USR1
     # health (sliding window over finished rollouts)
     health_window: int = Field(default=64, ge=4)
@@ -121,6 +124,10 @@ class RunnerConfig(BaseModel):
     def _check(self) -> RunnerConfig:
         if self.health_min_rollouts > self.health_window:
             raise ValueError("health_min_rollouts must be <= health_window")
+        if self.memory_mode == "lora" and self.n_learners != 1:
+            raise ValueError("memory_mode lora runs one learner (W2 layout)")
+        if self.eval_every and self.eval_every % self.save_steps:
+            raise ValueError("eval_every must be a multiple of save_steps")
         if self.http_timeout_s >= self.rollout_timeout_s:
             raise ValueError("http_timeout_s must be < rollout_timeout_s")
         if self.stage == "stage2" and not self.judge_model:
@@ -185,7 +192,6 @@ _WRAPPER_ONLY_VARS = frozenset(
         "GRPO_HF_HOME",
         "GRPO_MIRROR_S",
         "GRPO_MIRROR_MODE",
-        "GRPO_EVAL_EVERY",
         "GRPO_VLLM_GPU_UTIL",
         "GRPO_MAX_MODEL_LEN",
         "GRPO_TRL_SPEC",

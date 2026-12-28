@@ -207,6 +207,102 @@ class JsonlLogCallback(TrainerCallback):
         self.t_last = now
 
 
+def save_eval_snapshot(trainer: Any, out: Path, lora: bool) -> None:
+    """Evaluable bf16 HF weights of the current policy -> ``out`` (+ READY).
+
+    Collective: every rank must call it. Full-weight modes gather the full
+    state dict on rank 0 (FSDP2 shards otherwise; ``save_model`` would write
+    shard dirs under a sharded state-dict type). LoRA (single learner): the
+    adapter is merged out of place, so training continues unchanged. Written
+    with ``save_torch_state_dict`` + config/tokenizer (no PEFT/FSDP-aware
+    ``save_pretrained`` path), then renamed into place.
+    """
+    import copy
+    import shutil
+
+    from huggingface_hub import save_torch_state_dict
+
+    acc = trainer.accelerator
+    model: Any = acc.unwrap_model(trainer.model)
+    if lora:
+        state = _merged_lora_state(model) if acc.is_main_process else {}
+        base: Any = model.get_base_model()
+    else:
+        state = acc.get_state_dict(trainer.model)
+        base = model
+    if acc.is_main_process:
+        tmp = out.with_name(out.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        bf16 = {
+            k: (v.to(torch.bfloat16) if v.is_floating_point() else v)
+            .detach()
+            .cpu()
+            .contiguous()
+            for k, v in state.items()
+        }
+        save_torch_state_dict(bf16, tmp, max_shard_size="5GB")
+        config = copy.deepcopy(base.config)
+        config.dtype = torch.bfloat16
+        config.save_pretrained(tmp)
+        if getattr(base, "generation_config", None) is not None:
+            base.generation_config.save_pretrained(tmp)
+        trainer.processing_class.save_pretrained(tmp)
+        (tmp / "READY").write_text(f"{int(trainer.state.global_step)}\n")
+        shutil.rmtree(out, ignore_errors=True)
+        tmp.rename(out)
+    acc.wait_for_everyone()
+
+
+def _merged_lora_state(model: Any) -> dict[str, torch.Tensor]:
+    """Base-model state dict with every LoRA delta added (out of place)."""
+    from peft.tuners.lora import LoraLayer
+
+    base = model.get_base_model()
+    merged: dict[str, torch.Tensor] = {}
+    lora_layers = {
+        name: mod for name, mod in base.named_modules() if isinstance(mod, LoraLayer)
+    }
+    for name, tensor in base.state_dict().items():
+        if "lora_" in name:
+            continue
+        key = name.replace(".base_layer.", ".")
+        mod_name = name.rsplit(".base_layer.", 1)[0] if ".base_layer." in name else None
+        if mod_name in lora_layers and name.endswith(".base_layer.weight"):
+            mod = lora_layers[mod_name]
+            delta = sum(
+                (
+                    mod.get_delta_weight(a)
+                    for a in mod.active_adapters
+                    if a in mod.lora_A
+                ),
+                torch.zeros_like(tensor),
+            )
+            tensor = tensor + delta.to(tensor.dtype)
+        merged[key] = tensor.detach().cpu()
+    return merged
+
+
+class EvalExportCallback(TrainerCallback):
+    """Every ``eval_every`` steps (on a checkpoint save) -> eval-export/step-N."""
+
+    def __init__(self, trainer_ref: list[Any], out_dir: Path, every: int, lora: bool):
+        self.trainer_ref = trainer_ref
+        self.root = out_dir / "eval-export"
+        self.every = every
+        self.lora = lora
+
+    def on_save(self, args: Any, state: Any, control: Any, **_: Any) -> None:
+        step = int(state.global_step)
+        if (
+            self.every <= 0
+            or step % self.every
+            or (self.root / f"step-{step}").exists()
+        ):
+            return
+        save_eval_snapshot(self.trainer_ref[0], self.root / f"step-{step}", self.lora)
+
+
 def _parallelism(cfg: RunnerConfig) -> Any:
     # fsdp2_offload: FSDP2 comes from the accelerate config file instead
     if cfg.memory_mode == "fsdp2_offload" or cfg.n_learners <= 1:
@@ -270,7 +366,13 @@ def main() -> int:
         "reward_funcs": [reward],
         "args": args,
         "train_dataset": Dataset.from_list(rows),
-        "callbacks": [stop_cb, JsonlLogCallback(cfg.out_dir, cfg.max_steps)],
+        "callbacks": [
+            stop_cb,
+            JsonlLogCallback(cfg.out_dir, cfg.max_steps),
+            EvalExportCallback(
+                trainer_ref, cfg.out_dir, cfg.eval_every, cfg.memory_mode == "lora"
+            ),
+        ],
     }
     peft_cfg = _peft(cfg)
     if peft_cfg is not None:
@@ -311,7 +413,7 @@ def main() -> int:
     if stop_cb.stopped and step < cfg.max_steps:
         print(f"GRPO stopped on request at step {step}", flush=True)
         return EXIT_STOPPED
-    trainer.save_model(str(cfg.out_dir / "final_model"))
+    save_eval_snapshot(trainer, cfg.out_dir / "final_model", cfg.memory_mode == "lora")
     if is_main:
         write_json_atomic(done_file, {"step": step, "t": round(time.time(), 1)})
         print(f"GRPO done at step {step}", flush=True)
