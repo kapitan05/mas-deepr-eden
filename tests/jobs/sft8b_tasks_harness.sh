@@ -147,7 +147,7 @@ if mod == "export_llamafactory":
                 {"from": "function_call", "value": think + '{"name": "s"}'},
                 {"from": "observation", "value": "r"},
                 {"from": "gpt", "value": think + "answer"}]
-        rows.append(json.dumps({"conversations": conv}))
+        rows.append(json.dumps({"conversations": conv, "tools": "T"}))
         recs.append(json.dumps({"question_id": f"q{k}", "n_tokens": 100 + k}))
     (out / "mas_deepr_sft.jsonl").write_text("\n".join(rows) + "\n")
     (out / "mas_deepr_sft.records.jsonl").write_text("\n".join(recs) + "\n")
@@ -400,6 +400,19 @@ check "T4: next attempt resumed and finished" bash -c "[ $RC -eq 0 ] && [ -f $H4
 mkdir -p "$R/runs/sft/bad"; echo "nan loss" > "$R/runs/sft/bad/TRAIN_FAILED"
 task train_task.sh t5.log TASK_PROFILE=qwen3-8b-think RUN=bad; RC=$?
 check "T5: TRAIN_FAILED -> rc 1" bash -c "[ $RC -eq 1 ] && grep -q 'nan loss' $T/t5.log"
+# T6. AB_ONLY (memory check): data + env + A/B (with stress rows), AB_DONE, no training
+: > "$STUB_LOG/lf_calls.txt"; H6=$R/runs/sft/memck
+TR6=(TASK_PROFILE=qwen3-8b-think GLOBAL_BATCH=8 WATCH_S=1 AB_TIMEOUT_S=60 RUN=memck DATA_CHECK=0
+     DATA_DIR=runs/data/sft-8b-think AB_ONLY=1 AB_STRESS_TOKENS=1000 NODE_OUT=$T/node/memck)
+task train_task.sh t6.log "${TR6[@]}"; RC=$?
+check "T6: rc 0 + AB_DONE + zero.env, no TRAIN_DONE" bash -c "[ $RC -eq 0 ] && [ -f $H6/AB_DONE ] && [ -s $H6/zero.env ] && [ ! -e $H6/TRAIN_DONE ]"
+check "T6: A/B z3 + z2 ran, no main training" bash -c "grep -q run_name=ab-z3 $STUB_LOG/lf_calls.txt && grep -q run_name=ab-z2 $STUB_LOG/lf_calls.txt && ! grep -v run_name=ab- $STUB_LOG/lf_calls.txt | grep -q ."
+check "T6: 2 stress rows >= 1000 tokens in the A/B data" python3 -c "
+import json,sys; d=json.load(open('$H6/zero_ab_data.json'))
+sys.exit(0 if d['stress_rows']==2 and min(d['stress_tokens_est'])>=1000 and d['rows']==66 else 1)"
+check "T6: A/B data logged in events" grep -q 'A/B data: {.*"stress_rows": 2' "$H6/events.log"
+: > "$STUB_LOG/lf_calls.txt"; task train_task.sh t6b.log "${TR6[@]}"; RC=$?
+check "T6: rerun -> rc 0 at once, nothing run" bash -c "[ $RC -eq 0 ] && grep -q 'AB_DONE already' $T/t6b.log && [ ! -s $STUB_LOG/lf_calls.txt ]"
 
 # == track_eval_task ================================================================
 EV=(TASK_PROFILE=qwen3-8b-think MAS_ENV_SH=$STUB/mas_env.sh EVAL_LIB_SH=$STUB/eval_lib.sh)

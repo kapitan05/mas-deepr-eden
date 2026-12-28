@@ -36,6 +36,8 @@ EXPORT_EPOCHS=${EXPORT_EPOCHS:-1 3}          # + final; 0 = first checkpoint see
 GLOBAL_BATCH=${GLOBAL_BATCH:-512}            # rows/update (config: 1 x 256 x 2 GPUs)
 EPOCHS=${EPOCHS:-5}
 AB=${AB:-1}; AB_STAGES=${AB_STAGES:-z3 z2 z1}; AB_STEPS=${AB_STEPS:-4}; AB_GA=${AB_GA:-8}
+AB_STRESS_TOKENS=${AB_STRESS_TOKENS:-0}  # >0: + joined rows LF cuts to cutoff_len (worst case)
+AB_ONLY=${AB_ONLY:-0}                    # 1: data + env + ZeRO A/B, then AB_DONE (memory check)
 RESUME_TEST=${RESUME_TEST:-1}
 EVAL_AFTER=${EVAL_AFTER:-1}; EVAL_MIN_LEFT_S=${EVAL_MIN_LEFT_S:-7200}
 MIRROR_EVERY_S=${MIRROR_EVERY_S:-3000}   # ~every checkpoint (copy ~5 min): a node switch loses <= 1 interval
@@ -366,7 +368,9 @@ zero_ab() {
   fi
   local ab=$LOCAL/ab z runs=() choice mem
   PYTHONPATH=$SRC/src python3 -m mas_deepr_eden.sft.train_monitor ab-data \
-    --data-dir "$DATA_DIR" --out-dir "$ab/data" || { event "A/B data failed"; return 1; }
+    --data-dir "$DATA_DIR" --out-dir "$ab/data" --stress-tokens "$AB_STRESS_TOKENS" \
+    > "$LOCAL/ab_data.json" || { event "A/B data failed"; return 1; }
+  event "A/B data: $(cat "$LOCAL/ab_data.json")"
   for z in $AB_STAGES; do
     [ "$STOPPED" = 1 ] && return 1
     mkdir -p "$ab/$z"; tlog "A/B $z: $AB_STEPS steps x $AB_GA micro-batches on the longest+random rows"
@@ -661,6 +665,10 @@ train_main() {
     lf_env || return 1
     plan_stage || return 1
     zero_ab || return 1
+    if [ "$AB_ONLY" = 1 ]; then
+      cp "$LOCAL/ab_data.json" "$HOME_OUT/zero_ab_data.json" 2>/dev/null
+      touch "$HOME_OUT/AB_DONE"; event "AB_ONLY: A/B done, ZeRO $ZERO (no training)"; return 0
+    fi
     train_stage || return 1
     [ "$STOPPED" = 1 ] && return 0
   else
