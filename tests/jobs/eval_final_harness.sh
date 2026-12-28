@@ -92,6 +92,13 @@ if module == "eval_final":
         sys.exit(0)
     if cmd == "grade":
         bench = opt("--bench"); d = Path(opt("--bench-dir"))
+        if os.environ.get("STUB_GRADE_SLEEP_SET") == bench:
+            def _stop(*_):
+                (d / "grades.cache.jsonl").write_text('{"k": "partial"}\n')
+                sys.exit(3)
+            signal.signal(signal.SIGUSR1, _stop)
+            signal.signal(signal.SIGTERM, _stop)
+            time.sleep(60)
         if os.environ.get("STUB_GRADE_RC_SET") == bench:
             sys.exit(int(os.environ["STUB_GRADE_RC"]))
         n = sum(1 for _ in open(Path(opt("--sets-dir")) / f"{bench}.jsonl"))
@@ -102,6 +109,20 @@ if module == "eval_final":
         root = Path(opt("--root")); root.mkdir(parents=True, exist_ok=True)
         rows = sorted(p.parent.parent.name for p in root.glob("*/*/results.json"))
         (root / "RESULTS.tsv").write_text("model\n" + "\n".join(sorted(set(rows))) + "\n")
+        sys.exit(0)
+if module == "drtulu_published":
+    cmd = rest[0]
+    bench = opt("--bench"); d = Path(opt("--bench-dir"))
+    if cmd == "convert":
+        if os.environ.get("STUB_CONVERT_FAIL_SET") == bench:
+            sys.exit(1)
+        g = d / "gen"; g.mkdir(parents=True, exist_ok=True)
+        (g / "records-00000.jsonl").write_text('{"record_id":"r"}\n')
+        (g / "done.jsonl").write_text('{"question_id":"q0"}\n')
+        (g / "GEN_DONE").write_text("drtulu\n")
+        sys.exit(0)
+    if cmd == "agreement":
+        (d / "judge_agreement.json").write_text(json.dumps({"bench": bench, "n": 5}))
         sys.exit(0)
 if module == "hf_backup":
     sys.exit(0)
@@ -265,6 +286,51 @@ run_task out13s.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=sqa
 check "13: 5th bench (sqav2) -> label DONE" bash -c "[ $RC -eq 0 ] && test -f $R/par-4b/DONE"
 run_task out13e.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=frames,x; RC=$?
 check "13: unknown bench refused (rc 2)" [ "$RC" -eq 2 ]
+
+# 14. GRADE_ONLY=1 + PUBLISHED_SOURCE=drtulu: no policy server, no MCP, USR1
+#     stop during grading -> rc 75 & resume, DONE after 4 benches (no frames)
+run_task out14_frames.log MODEL_LABEL=dr-tulu-8b-published GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=frames; RC=$?
+check "14: drtulu rejects frames (rc 2)" [ "$RC" -eq 2 ]
+
+: > "$STUB_LOG/served.txt"; : > "$STUB_LOG/calls.txt"
+( export TASK_LOCAL=/tmp/$USER-fh-14 CUDA_VISIBLE_DEVICES=0 \
+    MODEL_LABEL=dr-tulu-8b-published MODEL=rl-research/DR-Tulu-8B \
+    GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=healthbench \
+    STUB_GRADE_SLEEP_SET=healthbench
+  exec bash "$SRC/jobs/sft/eval_final.sh" ) > "$T/out14a.log" 2>&1 &
+TP=$!
+for _ in $(seq 60); do grep -q "healthbench: grading" "$T/out14a.log" && break; sleep 1; done
+sleep 1; kill -USR1 "$TP"; wait "$TP"; RC=$?
+check "14: grade-only USR1 stop -> rc 75" [ "$RC" -eq 75 ]
+check "14: no policy server served in grade-only" bash -c "! grep -q 'DR-Tulu' $STUB_LOG/served.txt"
+check "14: judge served once" [ "$(grep -c '^openai/gpt-oss-120b gpu=0 tp=1' "$STUB_LOG/served.txt")" -eq 1 ]
+check "14: partial grades.cache.jsonl + GEN_DONE mirrored" test -f "$R/dr-tulu-8b-published/healthbench/gen/GEN_DONE" -a -s "$R/dr-tulu-8b-published/healthbench/grades.cache.jsonl"
+check "14: no results.json yet after stop" test ! -e "$R/dr-tulu-8b-published/healthbench/results.json"
+
+: > "$STUB_LOG/calls.txt"
+run_task out14b.log MODEL_LABEL=dr-tulu-8b-published MODEL=rl-research/DR-Tulu-8B \
+  GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=healthbench; RC=$?
+check "14: resume completes (rc 0)" [ "$RC" -eq 0 ]
+check "14: resume did not re-convert" [ "$(calls 'drtulu_published convert')" -eq 0 ]
+check "14: results + judge_agreement written" test -s "$R/dr-tulu-8b-published/healthbench/results.json" -a -s "$R/dr-tulu-8b-published/healthbench/judge_agreement.json"
+check "14: 1 of 4 -> no label DONE yet" test ! -f "$R/dr-tulu-8b-published/DONE"
+
+for b in research_qa simpleqa; do
+  run_task "out14_$b.log" MODEL_LABEL=dr-tulu-8b-published MODEL=rl-research/DR-Tulu-8B \
+    GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=$b; RC=$?
+  check "14: $b rc 0 + agreement" [ "$RC" -eq 0 -a -s "$R/dr-tulu-8b-published/$b/judge_agreement.json" ]
+done
+check "14: 3 of 4 -> still no DONE" test ! -f "$R/dr-tulu-8b-published/DONE"
+run_task out14_sqav2.log MODEL_LABEL=dr-tulu-8b-published MODEL=rl-research/DR-Tulu-8B \
+  GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=sqav2; RC=$?
+check "14: 4th bench (sqav2) -> label DONE without frames" [ "$RC" -eq 0 -a -f "$R/dr-tulu-8b-published/DONE" ]
+check "14: sqav2 has no judge_agreement.json" test ! -e "$R/dr-tulu-8b-published/sqav2/judge_agreement.json"
+
+# 14b. GRADE_ONLY=1 rc 2 does NOT move gen/ aside
+run_task out14_bad.log MODEL_LABEL=dr-tulu-bad MODEL=rl-research/DR-Tulu-8B \
+  GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=simpleqa \
+  STUB_GRADE_RC_SET=simpleqa STUB_GRADE_RC=2; RC=$?
+check "14b: grade-only rc 2 fails (rc 1) but keeps gen/" [ "$RC" -eq 1 -a -d "$R/dr-tulu-bad/simpleqa/gen" ]
 
 # 12. no stray processes: every stub server of the runs is gone
 sleep 1

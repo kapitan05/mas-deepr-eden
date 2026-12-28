@@ -191,3 +191,80 @@ def test_breakdown_sqav2_components_and_table(tmp_path: Path) -> None:
     md = "\n".join(fig.final_tables_md({"final": sec}))
     assert "SQAv2 (100) - AstaBench score" in md and "| 40.0 |" in md
     assert "### SQAv2 components" in md and "| 0.750 |" in md
+
+
+def test_drtulu_published_row_note_agreement_and_figures(tmp_path: Path) -> None:
+    root = tmp_path / "eval_final"
+    _write(
+        root / "base-qwen3-8b-think" / "simpleqa",
+        [_short("simpleqa-0", "A", 2), _short("simpleqa-1", "B", 1)],
+        {"headline": 0.5, "model_id": "Qwen/Qwen3-8B", "metrics": {"correct": 0.5}},
+    )
+    _write(
+        root / "dr-tulu-8b-published" / "simpleqa",
+        [_short("simpleqa-0", "A", 4), _short("simpleqa-1", "A", 3)],
+        {
+            "headline": 0.709,
+            "model_id": "rl-research/DR-Tulu-8B",
+            "metrics": {"correct": 0.709},
+        },
+    )
+    (root / "dr-tulu-8b-published" / "simpleqa" / "judge_agreement.json").write_text(
+        json.dumps(
+            {
+                "bench": "simpleqa",
+                "n": 1000,
+                "our_mean": 0.702,
+                "their_mean": 0.709,
+                "mean_diff": -0.007,
+                "mae": 0.025,
+                "pearson_r": 0.9412,
+                "spearman_rho": 0.9412,
+                "agreement": 0.975,
+                "cohen_kappa": 0.9398,
+            }
+        )
+    )
+    sec = final_section(root)
+    assert "dr-tulu-8b-published" in sec["models"]
+    assert sec["judge_agreement"]["dr-tulu-8b-published"]["simpleqa"]["n"] == 1000
+    assert sec["paired"]["dr-tulu-8b-published"]["simpleqa"]["only_model"] == 1
+
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().parents[2] / "tools" / "thesis" / "figures.py"
+    spec = importlib.util.spec_from_file_location("thesis_figures", path)
+    assert spec and spec.loader
+    fig = importlib.util.module_from_spec(spec)
+    sys.modules["thesis_figures"] = fig
+    spec.loader.exec_module(fig)
+
+    assert fig.model_name("dr-tulu-8b-published") == "DR-Tulu-8B (published answers)"
+    assert fig.model_order(
+        [
+            "teacher-qwen3-235b-think",
+            "dr-tulu-8b-published",
+            "sft-qwen3-8b-think",
+            "base-qwen3-8b-think",
+        ]
+    ) == [
+        "base-qwen3-8b-think",
+        "sft-qwen3-8b-think",
+        "dr-tulu-8b-published",
+        "teacher-qwen3-235b-think",
+    ]
+    md = "\n".join(fig.final_tables_md({"final": sec}))
+    assert "DR-Tulu-8B (published answers)" in md
+    assert "other tools (Google + Jina), single agent" in md
+    assert "| DR-Tulu-8B (published answers) | n/a |" in md
+    assert "### Judge agreement (our gpt-oss-120b vs published judge)" in md
+    assert "0.941" in md and "kappa=0.940" in md
+
+    fig_dir = tmp_path / "figs"
+    fig_dir.mkdir()
+    assert fig.fig_final_headline({"final": sec}, fig_dir) is True
+    assert fig.fig_final_short_outcomes({"final": sec}, fig_dir) is True
+    for name in ("final_headline", "final_short_outcomes"):
+        assert (fig_dir / f"{name}.png").is_file()
+        assert (fig_dir / f"{name}.pdf").is_file()

@@ -633,15 +633,30 @@ BENCH_TITLE = {  # two lines: fits four panels side by side
     "sqav2": "SQAv2 (100)\nAstaBench score",
 }
 FINAL_BENCHES = ["frames", "research_qa", "healthbench", "simpleqa", "sqav2"]
+DRTULU_LABEL = "dr-tulu-8b-published"
+DRTULU_DISPLAY_NAME = "DR-Tulu-8B (published answers)"
+DRTULU_NOTE = "other tools (Google + Jina), single agent"
+UNAVAILABLE_BENCHES: dict[str, frozenset[str]] = {
+    DRTULU_LABEL: frozenset({"frames"}),
+}
+
+
+def _missing_cell(label: str, bench: str) -> str:
+    return "n/a" if bench in UNAVAILABLE_BENCHES.get(label, frozenset()) else "pending"
 
 
 def model_order(labels: Sequence[str]) -> list[str]:
-    """base, SFT, GRPO, (others), teacher -- the order of the thesis tables."""
+    """base, SFT, GRPO, (others), DR-Tulu published, teacher -- thesis order."""
     rank = {"base": 0, "sft": 1, "grpo": 2, "teacher": 9}
-    return sorted(labels, key=lambda m: (rank.get(m.split("-")[0], 5), m))
+    return sorted(
+        labels,
+        key=lambda m: (8 if m == DRTULU_LABEL else rank.get(m.split("-")[0], 5), m),
+    )
 
 
 def model_name(label: str) -> str:
+    if label == DRTULU_LABEL:
+        return DRTULU_DISPLAY_NAME
     kind, _, rest = label.partition("-")
     names = {"base": "Base", "sft": "SFT", "grpo": "GRPO", "teacher": "Teacher"}
     if kind not in names:
@@ -652,6 +667,8 @@ def model_name(label: str) -> str:
 
 
 def model_color(label: str) -> str:
+    if label == DRTULU_LABEL:
+        return SLOTS[3]
     kind = label.split("-")[0]
     return {"base": SLOTS[0], "sft": SLOTS[1], "grpo": SLOTS[2]}.get(kind, OTHER)
 
@@ -661,10 +678,14 @@ def fig_final_headline(d: Row, out: Path) -> bool:
     if not models:
         return False
     order = model_order(list(models))
+    has_drtulu = DRTULU_LABEL in order
     fig, axes = plt.subplots(
         1,
         len(FINAL_BENCHES),
-        figsize=(2.55 * len(FINAL_BENCHES) + 0.5, 0.42 * len(order) + 1.6),
+        figsize=(
+            2.55 * len(FINAL_BENCHES) + 0.5,
+            0.42 * len(order) + (1.85 if has_drtulu else 1.6),
+        ),
         sharey=True,
     )
     for ax, bench in zip(axes, FINAL_BENCHES, strict=True):
@@ -678,8 +699,8 @@ def fig_final_headline(d: Row, out: Path) -> bool:
             edgecolor="white",
             linewidth=1.5,
         )
-        for j, v in enumerate(vals):
-            txt = "pending" if v is None else f"{100 * v:.1f}"
+        for j, (m, v) in enumerate(zip(order, vals, strict=True)):
+            txt = _missing_cell(m, bench) if v is None else f"{100 * v:.1f}"
             ax.text(
                 (v or 0.0) + 0.01,
                 j,
@@ -701,7 +722,17 @@ def fig_final_headline(d: Row, out: Path) -> bool:
         fontweight="bold",
         fontsize=10,
     )
-    fig.tight_layout()
+    if has_drtulu:
+        fig.text(
+            0.01,
+            0.01,
+            f"Note: {DRTULU_DISPLAY_NAME} -- {DRTULU_NOTE}; FRAMES not published.",
+            color=INK2,
+            fontsize=8,
+        )
+        fig.tight_layout(rect=(0, 0.06, 1, 0.94))
+    else:
+        fig.tight_layout()
     _save(fig, out, "final_headline")
     return True
 
@@ -758,6 +789,14 @@ def fig_final_short_outcomes(d: Row, out: Path) -> bool:
     ax.grid(axis="y", visible=False)
     ax.set_title("Short-form outcomes (simple-evals grader)")
     ax.legend(ncol=3, loc="upper left", bbox_to_anchor=(0, -0.12), fontsize=8)
+    if any(m == DRTULU_LABEL for m, _ in rows):
+        fig.text(
+            0.01,
+            -0.06,
+            f"Note: {DRTULU_DISPLAY_NAME} -- {DRTULU_NOTE}.",
+            color=INK2,
+            fontsize=8,
+        )
     _save(fig, out, "final_short_outcomes")
     return True
 
@@ -778,8 +817,15 @@ def final_tables_md(d: Row) -> list[str]:
         cells = []
         for b in FINAL_BENCHES:
             v = models[m].get(b, {}).get("headline")
-            cells.append("pending" if v is None else f"{100 * v:.1f}")
+            cells.append(_missing_cell(m, b) if v is None else f"{100 * v:.1f}")
         out.append(_md([model_name(m), *cells]))
+    if DRTULU_LABEL in order:
+        out += [
+            "",
+            f"Note: **{DRTULU_DISPLAY_NAME}** — {DRTULU_NOTE}; re-graded from "
+            "`rl-research/DR-Tulu-8B-results` with our `gpt-oss-120b` judge "
+            "(FRAMES not published in that repo).",
+        ]
     out += [
         "",
         "### Failure breakdown",
@@ -860,6 +906,66 @@ def final_tables_md(d: Row) -> list[str]:
                         _f(bd.get("citation_recall")),
                         _f(bd.get("citations_mean"), "{:.1f}"),
                         _f(bd.get("cited_urls_seen")),
+                    ]
+                )
+            )
+        if any(m == DRTULU_LABEL for m, _ in sq):
+            out += [
+                "",
+                f"Note: **{DRTULU_DISPLAY_NAME}** — {DRTULU_NOTE}; "
+                "`<cite id>` citations converted to AstaBench sections from "
+                "published `full_traces` snippets.",
+            ]
+    agreements = f.get("judge_agreement") or {}
+    agree_rows = [
+        (m, b, agreements[m][b])
+        for m in model_order(list(agreements))
+        for b in FINAL_BENCHES
+        if isinstance(agreements.get(m, {}).get(b), dict) and agreements[m][b].get("n")
+    ]
+    if agree_rows:
+        out += [
+            "",
+            "### Judge agreement (our gpt-oss-120b vs published judge)",
+            "",
+            "Per-question comparison on the same published answers. "
+            "`agreement` = exact binary match for SimpleQA (with Cohen's "
+            "kappa when available), within +/-0.10 for HealthBench and "
+            "ResearchQA.",
+            "",
+            _md(
+                [
+                    "model",
+                    "bench",
+                    "n",
+                    "our mean",
+                    "published mean",
+                    "diff",
+                    "MAE",
+                    "Pearson r",
+                    "Spearman rho",
+                    "agreement",
+                ]
+            ),
+            _md(["---"] * 10),
+        ]
+        for m, b, ag in agree_rows:
+            agree_txt = _f(ag.get("agreement"))
+            if ag.get("cohen_kappa") is not None:
+                agree_txt = f"{agree_txt} (kappa={_f(ag.get('cohen_kappa'))})"
+            out.append(
+                _md(
+                    [
+                        model_name(m),
+                        b,
+                        ag["n"],
+                        _f(ag.get("our_mean")),
+                        _f(ag.get("their_mean")),
+                        _f(ag.get("mean_diff"), "{:+.4f}"),
+                        _f(ag.get("mae")),
+                        _f(ag.get("pearson_r")),
+                        _f(ag.get("spearman_rho")),
+                        agree_txt,
                     ]
                 )
             )
