@@ -3,7 +3,7 @@
   "cmd": "bash jobs/sft/eval_final.sh",
   "shape": "W1",
   "kind": "eval-final",
-  "priority": 55,
+  "priority": 52,
   "profile": null,
   "env": {
     "MODEL_LABEL": "dr-tulu-8b-published",
