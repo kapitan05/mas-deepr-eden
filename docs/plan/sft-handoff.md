@@ -19,6 +19,10 @@ Evals: the DR-Tulu-8B row (their published answers graded with our judge) is bui
 
 Other: skip folding test, commercial baselines, DSPy. Never add or change worker jobs without asking. Idle workers hold 3 h while a task for them waits on a prerequisite (`IDLE_HOLD_MIN=180`).
 
+Tracking evals (user 2026-12-28, replaces in-domain 200 + FRAMES/RQA 100): the five final benchmarks, 100 questions each (FRAMES/ResearchQA = the old tracking ids, HealthBench/SimpleQA = first 100 of DR-Tulu's seed-42 order, SQAv2 all 100), final protocol + gpt-oss judge. `jobs/sft/track_final.sh` runs `eval_final.sh` per export (`EVAL_HOME_DIR=evals/step-N/track`, one per GPU), sets in `runs/data/eval_final/track` (0600), `evals/TRACKING.tsv` + W&B `track/*`; base/teacher rows from their full final results on the same ids. Tasks: `track-eval-sft-8b-think-e1`/`-e3` (W1, while training: `TRACK_ONLY=epoch-N`, done `evals/TRACKED-epoch-N`), `track-eval-sft-8b-think` (W2, after TRAIN_DONE, `SELECT_FINAL=1`: FINAL_MODEL = better mean of the 5), `track-eval-grpo-stage1/2-8b-think`.
+
+Parked workers (user OK 2026-12-28): pending `wk-*` jobs not needed soon have nice 150000 (queue age keeps growing). The keeper (`ARM_ENABLE=1` in `runs/queue/config.env`) sets nice 0 just in time: SFT/GRPO continuity (< 3 h left in the job running it), W4 when `runs/sft/qwen3-8b-think/TRAIN_DONE` exists (2-node GRPO only after SFT), W1 for ready final/tracking evals (prio >= 60, max 2). A job that starts while the SFT/GRPO task still runs elsewhere waits as standby (no idle exit) and takes it over at the other job's end. Dry run: `python3 -I src/mas_deepr_eden/queue/keeper.py arm-plan` (login node). By hand: `scontrol update jobid=X nice=0`.
+
 ## 2026-12-27: switch to 8B thinking (4B dropped, user decision)
 - Model: **Qwen3-8B, thinking** (profile `qwen3-8b-think`, LF template `qwen3`, cutoff 20480). Same recipe (lr 4e-5, batch 512 rows, A/B z3/z2), **5 epochs, pick epoch 3 vs 5** (exports 1, 3, final). The 4B checkpoint and the 4B HF weights were deleted; the 4B step-0/step-80 evals are kept.
 - Data: pool = **every question the 4B run trained + validated on** (7,076 = v2-kept 7,190 minus the in-domain 200 and the 9 near-duplicates; `think_pool --all-kept`; ids checked equal to `runs/data/sft` records). Teacher **Qwen3-235B-A22B-Thinking-2507 AWQ** (TP=2): its native `reasoning_content` is kept per assistant turn and exported as `<think>…</think>` before every tool call and every final answer, in every role (Manager, Browser, Synthesizer). Generation round-trips earlier turns' reasoning to the teacher, so the context matches training. DR-Tulu has the same placement (think before each tool call and before the answer); its think text is written by GPT-5 as visible output (its system prompt asks for `<think>` tags).
@@ -68,7 +72,7 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
   license; no training on test); decontaminate SQA test questions vs pool.
   Copies 2076447-49: unpinned after 2070934 ends
   (`runs/ops/unpin-copies.sh`); run lock + node-switch restore in train_lib (harness 12, 13).
-  Per-checkpoint evals (in-domain 200, FRAMES 100, RQA 100) are tracking only. Mid-training eval
+  Per-checkpoint evals are tracking only (since 2026-12-28: final-benchmark subsets 5 x 100, see top). Mid-training eval
   in 2070934 = the epoch-1 checkpoint (step 80; `jobs/sft/ops/epoch1-stop-2070934.sh`).
 
 ## Data generation

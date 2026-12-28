@@ -101,8 +101,12 @@ if module == "eval_final":
             time.sleep(60)
         if os.environ.get("STUB_GRADE_RC_SET") == bench:
             sys.exit(int(os.environ["STUB_GRADE_RC"]))
-        n = sum(1 for _ in open(Path(opt("--sets-dir")) / f"{bench}.jsonl"))
-        (d / "per_question.jsonl").write_text("".join('{"score": 1}\n' for _ in range(n)))
+        rows = [json.loads(l) for l in open(Path(opt("--sets-dir")) / f"{bench}.jsonl")]
+        n = len(rows)
+        score = dict(kv.split("=") for kv in os.environ.get("STUB_SCORES", "").split(",") if kv)
+        sc = float(score.get(opt("--model-label") or "", 1))
+        (d / "per_question.jsonl").write_text("".join(
+            json.dumps({"question_id": r.get("question_id"), "score": sc}) + "\n" for r in rows))
         (d / "results.json").write_text(json.dumps({"bench": bench, "n": n, "headline": 0.5, "metrics": {}}))
         sys.exit(0)
     if cmd == "summary":
@@ -331,6 +335,54 @@ run_task out14_bad.log MODEL_LABEL=dr-tulu-bad MODEL=rl-research/DR-Tulu-8B \
   GRADE_ONLY=1 PUBLISHED_SOURCE=drtulu BENCHES=simpleqa \
   STUB_GRADE_RC_SET=simpleqa STUB_GRADE_RC=2; RC=$?
 check "14b: grade-only rc 2 fails (rc 1) but keeps gen/" [ "$RC" -eq 1 -a -d "$R/dr-tulu-bad/simpleqa/gen" ]
+
+# 15. tracking evals (jobs/sft/track_final.sh -> eval_final.sh with EVAL_HOME_DIR /
+#     EVAL_SETS_DIR / EVAL_WANDB=0 -> select_final.py), real scripts, stub servers
+TRK=$REPO/runs/sft/trk
+for s in 10 20 30; do
+  mkdir -p "$TRK/evals/step-$s"; touch "$TRK/evals/step-$s/READY" "$TRK/evals/step-$s/model.safetensors"
+done
+echo 10 > "$TRK/evals/epoch-1"; echo 20 > "$TRK/evals/epoch-3"
+mkdir -p "$TRK/evals/step-40"   # no READY yet: never tracked
+for b in frames research_qa healthbench simpleqa sqav2; do   # a reference model's full results
+  mkdir -p "$R/base-qwen3-8b-think/$b"
+  python3 -c "import json,sys; [print(json.dumps({'question_id': json.loads(l)['question_id'], 'score': 0.25})) for l in open(sys.argv[1])]" \
+    "$REPO/runs/data/eval_final/$b.jsonl" > "$R/base-qwen3-8b-think/$b/per_question.jsonl"
+done
+cp "$R/RESULTS.tsv" "$T/results-before.tsv"
+track() {  # track LOG [VAR=value...]
+  local log=$1; shift
+  ( export TASK_LOCAL=/tmp/$USER-fh-trk$RANDOM TASK_PROFILE=qwen3-8b-think RUN=trk
+    for kv in "$@"; do export "${kv?}"; done
+    exec bash "$SRC/jobs/sft/track_final.sh" ) > "$T/$log" 2>&1
+}
+: > "$STUB_LOG/calls.txt"; : > "$STUB_LOG/served.txt"
+track out15a.log TRACK_ONLY=epoch-1 CUDA_VISIBLE_DEVICES=0; RC=$?
+check "15a: epoch-1 only: rc 0, step-10 DONE, TRACKED-epoch-1" bash -c "[ $RC -eq 0 ] && test -f $TRK/evals/step-10/track/DONE -a -s $TRK/evals/TRACKED-epoch-1"
+check "15a: other exports untouched" test ! -e "$TRK/evals/step-20/track" -a ! -e "$TRK/evals/step-30/track"
+check "15a: 5 benches graded into step-10/track" bash -c "ls $TRK/evals/step-10/track/*/results.json | wc -l | grep -qx 5"
+check "15a: subsets built (5 x 5 rows), manifest ids" bash -c "python3 -c \"import json; m=json.load(open('$REPO/runs/data/eval_final/track/manifest.json')); assert all(len(v['ids'])==5 for v in m['benches'].values()), m\""
+check "15a: grade without --wandb, tracking sets" bash -c "grep 'eval_final grade' $STUB_LOG/calls.txt | grep -v -- '--wandb' | grep -c -- '--sets-dir $REPO/runs/data/eval_final/track' | grep -qx 5"
+check "15a: no final-sets rebuild, RESULTS.tsv untouched" bash -c "[ \$(grep -c 'build-sets\|build-sqav2' $STUB_LOG/calls.txt) -eq 0 ] && cmp -s $T/results-before.tsv $R/RESULTS.tsv"
+check "15a: TRACKING.tsv: base ref row + step-10 row" bash -c "grep -qP '^base-qwen3-8b-think\t\t0.2500\t' $TRK/evals/TRACKING.tsv && grep -qP '^step-10\t10\t1.0000\t.*\t1.0000$' $TRK/evals/TRACKING.tsv"
+track out15a2.log TRACK_ONLY=epoch-1 CUDA_VISIBLE_DEVICES=0; RC=$?
+check "15a: rerun is a no-op (rc 0, nothing served)" bash -c "[ $RC -eq 0 ] && [ \$(grep -c . $STUB_LOG/served.txt) -eq 2 ]"
+# 15b. USR1 while step-20/30 generate -> children stopped, rc 75, no EVALS_DONE
+( export TASK_LOCAL=/tmp/$USER-fh-trkb TASK_PROFILE=qwen3-8b-think RUN=trk CUDA_VISIBLE_DEVICES=0,1 STUB_GEN_SLEEP_SET=healthbench
+  exec bash "$SRC/jobs/sft/track_final.sh" ) > "$T/out15b.log" 2>&1 &
+TP=$!
+for _ in $(seq 60); do [ "$(grep -c 'generate .*healthbench' "$STUB_LOG/calls.txt")" -ge 2 ] && break; sleep 0.5; done
+kill -USR1 $TP; wait $TP; RC=$?
+check "15b: USR1 -> rc 75" [ "$RC" -eq 75 ]
+check "15b: both exports ran in parallel on own GPUs" bash -c "grep -q 'gpu=0 ' $STUB_LOG/served.txt && grep -q 'gpu=1 ' $STUB_LOG/served.txt"
+check "15b: no EVALS_DONE / FINAL_MODEL" test ! -e "$TRK/evals/EVALS_DONE" -a ! -e "$TRK/FINAL_MODEL"
+# 15c. resume: both finish, TRACKING.tsv, EVALS_DONE, FINAL_MODEL = epoch 3 (better)
+track out15c.log CUDA_VISIBLE_DEVICES=0,1 SELECT_FINAL=1 STUB_SCORES=track-trk-step-20=0.7,track-trk-step-30=0.6; RC=$?
+check "15c: rc 0, EVALS_DONE" bash -c "[ $RC -eq 0 ] && test -s $TRK/evals/EVALS_DONE"
+check "15c: step-20 + step-30 DONE, step-40 not" test -f "$TRK/evals/step-20/track/DONE" -a -f "$TRK/evals/step-30/track/DONE" -a ! -e "$TRK/evals/step-40/track"
+check "15c: TRACKING.tsv rows: base, 10, 20, 30" bash -c "cut -f1 $TRK/evals/TRACKING.tsv | tr '\n' ' ' | grep -qx 'label base-qwen3-8b-think step-10 step-20 step-30 '"
+check "15c: FINAL_MODEL = epoch 3 export (0.7 > 0.6)" bash -c "grep -qx 'runs/sft/trk/evals/step-20' $TRK/FINAL_MODEL && grep -q '\"chosen\": \"epoch-3\"' $TRK/FINAL_MODEL.json"
+check "15c: SQAv2 subset private" bash -c "[ \$(stat -c %a $REPO/runs/data/eval_final/track/sqav2.jsonl) = 600 ]"
 
 # 12. no stray processes: every stub server of the runs is gone
 sleep 1

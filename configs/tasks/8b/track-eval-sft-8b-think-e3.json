@@ -1,0 +1,25 @@
+{
+  "id": "track-eval-sft-8b-think-e3",
+  "cmd": "bash jobs/sft/track_final.sh",
+  "shape": "W1",
+  "kind": "eval",
+  "priority": 69,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "RUN": "qwen3-8b-think",
+    "TRACK_ONLY": "epoch-3",
+    "POLICY_HF_HOME": "local",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+  },
+  "requires": [
+    "runs/sft/qwen3-8b-think/evals/epoch-3",
+    "runs/data/eval_final/manifest.json"
+  ],
+  "done_marker": "runs/sft/qwen3-8b-think/evals/TRACKED-epoch-3",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 110,
+  "cooldown_min": 5,
+  "note": "Tracking eval of the SFT epoch-3 export while training goes on (user 2026-12-28: proof the SFT data and training work; final-benchmark subsets, 5 x 100, no in-domain). Resumable per bench; result row in evals/TRACKING.tsv + W&B track/*."
+}

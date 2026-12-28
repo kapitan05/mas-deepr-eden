@@ -92,6 +92,9 @@ DEFAULT_CONFIG: dict[str, str] = {
     # takes the task over when that job's time is up.
     "STANDBY_TASKS": "",
     "STANDBY_MARGIN_S": "1800",
+    # Kinds of running regular tasks that yield (USR1, resumable) to a ready
+    # STANDBY_TASKS task of higher priority, e.g. "eval,eval-final".
+    "YIELD_KINDS": "",
     "W4_WAITING_FRESH_S": "600",  # keeper flag age: an armed W4 job is pending
 }
 

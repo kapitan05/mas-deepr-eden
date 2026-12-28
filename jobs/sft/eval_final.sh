@@ -23,6 +23,10 @@
 #   CONC         generation concurrency (default 32); JUDGE_CONC (default 64)
 #   LIMIT        first N questions of each set (smoke runs; use their own label)
 #   GEN_SET      extra generate --set KEY=VALUE words (protocol stays logged)
+#   EVAL_HOME_DIR / EVAL_SETS_DIR / EVAL_WANDB=0   tracking runs (track_final.sh):
+#                results dir instead of runs/eval_final/<label>, the tracking
+#                subsets instead of the final sets, no eval-final W&B run; no
+#                RESULTS.tsv row, no HF backup
 #   GEN_MAX_TOKENS  per-call completion cap (default: the profile's
 #                max_completion_len; base Qwen3-8B thinking can loop to the
 #                32k context, 2026-12-27 smoke: 2/66 calls, 7 min each)
@@ -112,10 +116,10 @@ else
 fi
 [ "${#GPUS[@]}" -ge "$TP" ] || { echo "eval_final: TP=$TP needs $TP GPUs, have ${GPUS[*]}"; exit 2; }
 
-HOME_ROOT=$REPO/runs/eval_final/$MODEL_LABEL
+HOME_ROOT=${EVAL_HOME_DIR:-$REPO/runs/eval_final/$MODEL_LABEL}
 OUT=$LOCAL/eval_final/$MODEL_LABEL
 LOGS=$OUT/logs${BENCH_TAG:+/$BENCH_TAG}
-SETS_DIR=$REPO/runs/data/eval_final
+SETS_DIR=${EVAL_SETS_DIR:-$REPO/runs/data/eval_final}
 mkdir -p "$OUT" "$LOGS" "$HOME_ROOT"
 export WANDB_DIR=$LOCAL/wandb WANDB_PROJECT=${WANDB_PROJECT:-mas-deepr-eden}
 export FLASHINFER_WORKSPACE_BASE=$LOCAL
@@ -194,7 +198,7 @@ left_s() {  # seconds until the worker job ends (TASK_DEADLINE), else large
 }
 
 # -- 0. sets ---------------------------------------------------------------------
-if [ ! -s "$SETS_DIR/manifest.json" ]; then
+if [ -z "${EVAL_SETS_DIR:-}" ] && [ ! -s "$SETS_DIR/manifest.json" ]; then
   echo "eval_final: building the final sets (pinned checksums)"
   (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final build-sets \
     --benchmarks-dir runs/data/benchmarks --out-dir runs/data/eval_final \
@@ -202,7 +206,7 @@ if [ ! -s "$SETS_DIR/manifest.json" ]; then
 fi
 case " $BENCHES " in *" sqav2 "*)   # gated rubric file (runs/data/benchmarks/sqav2)
   umask 077   # dataset terms: no redistribution -> set, answers, judge logs private
-  [ -s "$SETS_DIR/sqav2.jsonl" ] || (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final \
+  [ -s "$SETS_DIR/sqav2.jsonl" ] || [ -n "${EVAL_SETS_DIR:-}" ] || (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final \
     build-sqav2 --out-dir runs/data/eval_final) || exit 1 ;;
 esac
 if [ -n "${LIMIT:-}" ]; then   # smoke: the first LIMIT questions, own sets dir
@@ -328,7 +332,7 @@ if [ ${#need_grade[@]} -gt 0 ] && ! stopping; then
         for b in "${need_grade[@]}"; do
           stopping && break
           elog "$b: grading"
-          extra=(); [ -n "${LIMIT:-}" ] || extra+=(--wandb)
+          extra=(); [ -n "${LIMIT:-}" ] || [ "${EVAL_WANDB:-1}" = 0 ] || extra+=(--wandb)
           "$PY" -m mas_deepr_eden.sft.eval_final grade --bench "$b" --bench-dir "$OUT/$b" \
             --sets-dir "$SETS_DIR" --eval-config "$SRC/sft/configs/eval_ckpt.yaml" \
             --judge judge_base_url="$JUDGE_URL" --judge judge_model="$JUDGE_MODEL" \
@@ -397,7 +401,7 @@ for b in $BENCHES; do
     esac
   fi
 done
-(cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final summary --root runs/eval_final) \
+[ -n "${EVAL_HOME_DIR:-}" ] || (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final summary --root runs/eval_final) \
   > /dev/null 2>&1 || echo "eval_final: summary warning"
 if [ ${#missing[@]} -eq 0 ] && [ "$failed" -eq 0 ] && [ -z "${LIMIT:-}" ]; then
   label_missing=()
@@ -415,7 +419,7 @@ if [ ${#missing[@]} -eq 0 ] && [ "$failed" -eq 0 ] && [ -z "${LIMIT:-}" ]; then
     exit 0
   fi
   touch "$HOME_ROOT/DONE"
-  if [ -n "${HF_BACKUP_REPO:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
+  if [ -z "${EVAL_HOME_DIR:-}" ] && [ -n "${HF_BACKUP_REPO:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
     timeout -s KILL 900 "$PY" -m mas_deepr_eden.sft.hf_backup --dir "$HOME_ROOT" \
       --repo "$HF_BACKUP_REPO" --path-in-repo "eval_final/$MODEL_LABEL" \
       --allow '*/results.json' '*/per_question.jsonl' '*/judge_agreement.json' '*DONE' \
