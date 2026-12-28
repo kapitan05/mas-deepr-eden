@@ -74,7 +74,9 @@ class FakeTurn:  # stands in for TRL's TurnRecord (a dataclass)
 
 
 def test_config_from_env_defaults(tmp_path: Path) -> None:
-    cfg = RunnerConfig.from_env(_env(tmp_path, GRPO_MODEL_FILE="x", GRPO_HF_HOME="/tmp/h", GRPO_MIRROR_S=""))
+    cfg = RunnerConfig.from_env(
+        _env(tmp_path, GRPO_MODEL_FILE="x", GRPO_HF_HOME="/tmp/h", GRPO_MIRROR_S="")
+    )
     assert cfg.max_steps == 5 and cfg.stage == "stage1" and cfg.cut_policy == "mask"
     assert cfg.out_dir == tmp_path / "out"
     assert cfg.memory_mode == "fsdp2" and cfg.num_generations == 8
