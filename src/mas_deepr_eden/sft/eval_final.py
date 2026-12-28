@@ -484,6 +484,7 @@ def build_sqav2(rubrics: Path, out_dir: Path, *, verify: bool = True) -> Row:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "sqav2.jsonl"
     atomic_write_text(path, "".join(i.model_dump_json() + "\n" for i in items))
+    path.chmod(0o600)  # gated dataset: no redistribution
     entry: Row = {
         "n": len(items),
         "path": path.name,
@@ -1384,6 +1385,7 @@ def grade_sqav2(args: GradeArgs) -> int:
     atomic_write_text(
         answers_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines)
     )
+    answers_path.chmod(0o600)  # holds the gated rubrics
     t0 = time.monotonic()
     if lines:
         rc = run_sqav2_scorer(

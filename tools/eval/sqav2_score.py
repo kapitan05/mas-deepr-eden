@@ -250,6 +250,7 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    os.umask(0o077)  # scores + judge logs quote the gated rubrics: private
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--answers", required=True)
     ap.add_argument("--out", required=True)

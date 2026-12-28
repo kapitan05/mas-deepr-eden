@@ -154,6 +154,7 @@ if [ ! -s "$SETS_DIR/manifest.json" ]; then
     --tracking-dir runs/data/eval) || exit 1
 fi
 case " $BENCHES " in *" sqav2 "*)   # gated rubric file (runs/data/benchmarks/sqav2)
+  umask 077   # dataset terms: no redistribution -> set, answers, judge logs private
   [ -s "$SETS_DIR/sqav2.jsonl" ] || (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final \
     build-sqav2 --out-dir runs/data/eval_final) || exit 1 ;;
 esac
