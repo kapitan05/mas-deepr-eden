@@ -15,7 +15,13 @@ from pathlib import Path
 from typing import Any
 
 Row = dict[str, Any]
-BENCHES = ("frames", "research_qa", "healthbench", "simpleqa")
+BENCHES = ("frames", "research_qa", "healthbench", "simpleqa", "sqav2")
+SQAV2_METRICS = (
+    "ingredient_recall",
+    "answer_precision",
+    "citation_precision",
+    "citation_recall",
+)
 GRADED_SHORT = ("frames", "simpleqa")  # A correct / B incorrect / C not attempted
 TOOL_BUCKETS = (
     (0, 0, "0"),
@@ -104,6 +110,16 @@ def breakdown(rows: Sequence[Row], bench: str) -> Row:
         out["coverage_mean"] = _mean(
             c for r in rows if (c := _num(r.get("coverage"))) is not None
         )
+    if bench == "sqav2":
+        for key in SQAV2_METRICS:
+            out[key] = _mean(_num(r.get(key)) or 0.0 for r in rows)
+        answered = [r for r in rows if r.get("status") == "answered"]
+        out["citations_mean"] = _mean(
+            float(_num(r.get("n_citations")) or 0.0) for r in answered
+        )
+        urls = sum(int(_num(r.get("n_cited_urls")) or 0) for r in answered)
+        seen = sum(int(_num(r.get("n_cited_urls_seen")) or 0) for r in answered)
+        out["cited_urls_seen"] = _frac(seen, urls)
     if bench == "healthbench":
         out["negative"] = _frac(sum(s < 0 for s in scores), n)
         themes: dict[str, list[float]] = defaultdict(list)

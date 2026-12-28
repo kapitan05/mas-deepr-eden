@@ -152,3 +152,42 @@ def test_final_section_models_paired_and_smoke_skipped(tmp_path: Path) -> None:
             }
         }
     }
+
+
+def test_breakdown_sqav2_components_and_table(tmp_path: Path) -> None:
+    rows = [
+        {
+            "question_id": "sqav2-0",
+            "status": "answered",
+            "score": 0.8,
+            "ingredient_recall": 0.6,
+            "answer_precision": 1.0,
+            "citation_precision": 0.8,
+            "citation_recall": 0.8,
+            "n_citations": 4,
+            "n_cited_urls": 4,
+            "n_cited_urls_seen": 3,
+            "n_tool_calls": 5,
+            "answer_chars": 3000,
+        },
+        {"question_id": "sqav2-1", "status": "gen_failed", "score": 0.0},
+    ]
+    bd = breakdown(rows, "sqav2")
+    assert bd["ingredient_recall"] == 0.3 and bd["answer_precision"] == 0.5
+    assert bd["citations_mean"] == 4.0 and bd["cited_urls_seen"] == 0.75
+    _write(tmp_path / "base-qwen3-8b-think" / "sqav2", rows, {"headline": 0.4})
+    sec = final_section(tmp_path)
+    assert sec["models"]["base-qwen3-8b-think"]["sqav2"]["headline"] == 0.4
+
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().parents[2] / "tools" / "thesis" / "figures.py"
+    spec = importlib.util.spec_from_file_location("thesis_figures", path)
+    assert spec and spec.loader
+    fig = importlib.util.module_from_spec(spec)
+    sys.modules["thesis_figures"] = fig
+    spec.loader.exec_module(fig)
+    md = "\n".join(fig.final_tables_md({"final": sec}))
+    assert "SQAv2 (100) - AstaBench score" in md and "| 40.0 |" in md
+    assert "### SQAv2 components" in md and "| 0.750 |" in md

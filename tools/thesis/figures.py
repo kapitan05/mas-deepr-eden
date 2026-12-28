@@ -623,14 +623,16 @@ BENCH_NAME = {
     "research_qa": "ResearchQA (776) - rubric coverage",
     "healthbench": "HealthBench (1,000) - score",
     "simpleqa": "SimpleQA (1,000) - correct",
+    "sqav2": "SQAv2 (100) - AstaBench score",
 }
 BENCH_TITLE = {  # two lines: fits four panels side by side
     "frames": "FRAMES (824)\naccuracy",
     "research_qa": "ResearchQA (776)\nrubric coverage",
     "healthbench": "HealthBench (1,000)\nscore",
     "simpleqa": "SimpleQA (1,000)\ncorrect",
+    "sqav2": "SQAv2 (100)\nAstaBench score",
 }
-FINAL_BENCHES = ["frames", "research_qa", "healthbench", "simpleqa"]
+FINAL_BENCHES = ["frames", "research_qa", "healthbench", "simpleqa", "sqav2"]
 
 
 def model_order(labels: Sequence[str]) -> list[str]:
@@ -659,7 +661,12 @@ def fig_final_headline(d: Row, out: Path) -> bool:
     if not models:
         return False
     order = model_order(list(models))
-    fig, axes = plt.subplots(1, 4, figsize=(10.5, 0.42 * len(order) + 1.6), sharey=True)
+    fig, axes = plt.subplots(
+        1,
+        len(FINAL_BENCHES),
+        figsize=(2.55 * len(FINAL_BENCHES) + 0.5, 0.42 * len(order) + 1.6),
+        sharey=True,
+    )
     for ax, bench in zip(axes, FINAL_BENCHES, strict=True):
         vals = [models[m].get(bench, {}).get("headline") for m in order]
         y = list(range(len(order)))
@@ -765,7 +772,7 @@ def final_tables_md(d: Row) -> list[str]:
         "## Final benchmarks",
         "",
         _md(["model", *(BENCH_NAME[b] for b in FINAL_BENCHES)]),
-        _md(["---"] * 5),
+        _md(["---"] * (1 + len(FINAL_BENCHES))),
     ]
     for m in order:
         cells = []
@@ -812,6 +819,47 @@ def final_tables_md(d: Row) -> list[str]:
                         _f(bd.get("tool_calls_median"), "{:.0f}"),
                         _f(bd.get("no_tool_calls")),
                         _f(bd.get("negative")),
+                    ]
+                )
+            )
+    sq = [
+        (m, models[m]["sqav2"]["breakdown"])
+        for m in order
+        if models[m].get("sqav2", {}).get("breakdown", {}).get("n")
+    ]
+    if sq:
+        out += [
+            "",
+            "### SQAv2 components (AstaBench scorer, judge gpt-oss-120b)",
+            "",
+            _md(
+                [
+                    "model",
+                    "n",
+                    "score",
+                    "ingredient recall",
+                    "answer precision",
+                    "citation precision",
+                    "citation recall",
+                    "citations / answer",
+                    "cited URLs seen by agent",
+                ]
+            ),
+            _md(["---"] * 9),
+        ]
+        for m, bd in sq:
+            out.append(
+                _md(
+                    [
+                        model_name(m),
+                        bd["n"],
+                        _f(bd.get("score_mean")),
+                        _f(bd.get("ingredient_recall")),
+                        _f(bd.get("answer_precision")),
+                        _f(bd.get("citation_precision")),
+                        _f(bd.get("citation_recall")),
+                        _f(bd.get("citations_mean"), "{:.1f}"),
+                        _f(bd.get("cited_urls_seen")),
                     ]
                 )
             )
