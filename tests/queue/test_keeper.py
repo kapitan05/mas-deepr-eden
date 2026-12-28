@@ -207,3 +207,121 @@ def test_tick_serves_all_boards(board: Board, monkeypatch: pytest.MonkeyPatch) -
     (board.repo / "runs" / "queue-junk").mkdir()  # no tasks/: not a board
     keeper.tick(board.repo, FakeSlurm({"31": "RUNNING", "32": "RUNNING"}))
     assert sorted(launched) == sorted([str(board.root), str(test_b.root)])
+
+
+class ArmSlurm(FakeSlurm):
+    """squeue -o %i|%j|%T|%y|%L answers from self.rows; scontrol calls recorded."""
+
+    def __init__(self, rows: list[str]) -> None:
+        super().__init__({})
+        self.rows = rows
+        self.updates: list[str] = []
+
+    def __call__(self, argv: list[str], timeout: float) -> tuple[int, str]:
+        self.calls.append(argv)
+        if argv[0] == "squeue":
+            return (1, "") if self.fail_squeue else (0, "\n".join(self.rows) + "\n")
+        if argv[0] == "scontrol" and argv[1] == "update":
+            job = argv[2].split("=")[1]
+            self.updates.append(job)
+            self.rows = [
+                "|".join([*r.split("|")[:3], "0", r.split("|")[4]])
+                if r.startswith(job + "|")
+                else r
+                for r in self.rows
+            ]
+            return 0, ""
+        return 1, ""
+
+
+def _lock(b: Board, tid: str, job: str) -> None:
+    assert b.acquire(tid, {"job": job, "node": "stud-3", "end": 0}, 900)
+
+
+def test_left_s() -> None:
+    assert keeper.left_s("1-02:03:04") == 93784
+    assert keeper.left_s("23:50:00") == 85800
+    assert keeper.left_s("45:00") == 2700
+    assert keeper.left_s("UNLIMITED") is None
+
+
+def test_arm_continuity_after_confirm(board: Board) -> None:
+    write_config(board, ARM_ENABLE="1", ARM_CONTINUE="sft", ARM_LEAD_MIN="180")
+    add_task(board, id="sft", shape="W2", cmd="true")
+    _lock(board, "sft", "100")
+    rows = [
+        "100|wk-w2-a|RUNNING|0|2:00:00",
+        "102|wk-w2-c|PENDING|150000|23:50:00",
+        "101|wk-w2-b|PENDING|150000|23:50:00",
+        "103|wk-w4-a|PENDING|150000|23:50:00",
+    ]
+    fake = ArmSlurm(rows)
+    now = time.time()
+    assert keeper.arm_jobs(board, fake, now) == []  # rule must hold ARM_CONFIRM_S
+    assert keeper.arm_jobs(board, fake, now + 130) == ["101"]  # oldest parked W2
+    assert keeper.arm_jobs(board, fake, now + 200) == []  # 101 armed: covered
+    assert fake.updates == ["101"]
+    assert "armed 101" in (board.root / "events.log").read_text()
+    assert not (board.root / "W4_WAITING").exists()
+
+
+def test_arm_skips_when_covered_disabled_or_blip(board: Board) -> None:
+    write_config(board, ARM_ENABLE="1", ARM_CONTINUE="sft")
+    add_task(board, id="sft", shape="W2", cmd="true")
+    _lock(board, "sft", "100")
+    covered = ArmSlurm(
+        [
+            "100|wk-w2-a|RUNNING|0|1:00:00",
+            "104|wk-w2-d|RUNNING|0|20:00:00",  # outlives 100: takes over
+            "101|wk-w2-b|PENDING|150000|23:50:00",
+        ]
+    )
+    now = time.time()
+    for dt in (0, 300):
+        assert keeper.arm_jobs(board, covered, now + dt) == []
+    blip = ArmSlurm([])
+    assert keeper.arm_jobs(board, blip, now + 600) == []
+    blip.fail_squeue = True
+    assert keeper.arm_jobs(board, blip, now + 900) == []
+    write_config(board, ARM_ENABLE="0", ARM_CONTINUE="sft")
+    (board.root / "W4_WAITING").touch()
+    off = ArmSlurm(["100|wk-w2-a|RUNNING|0|1:00:00"])
+    assert keeper.arm_jobs(board, off, now) == [] and off.calls == []
+    assert not (board.root / "W4_WAITING").exists()
+
+
+def test_arm_w4_on_train_done_sets_flag(board: Board) -> None:
+    write_config(board, ARM_ENABLE="1", ARM_W4_WHEN="out/TRAIN_DONE")
+    add_task(board, id="grpo", shape="W4", requires=["out/FINAL_MODEL"], cmd="true")
+    rows = [
+        "201|wk-w4-a|PENDING|150000|23:50:00",
+        "202|wk-w4-b|PENDING|150000|23:50:00",
+    ]
+    fake = ArmSlurm(rows)
+    now = time.time()
+    assert keeper.arm_jobs(board, fake, now) == []  # no TRAIN_DONE yet
+    (board.repo / "out" / "TRAIN_DONE").touch()
+    keeper.arm_jobs(board, fake, now + 10)
+    assert keeper.arm_jobs(board, fake, now + 200) == ["201"]
+    assert (board.root / "W4_WAITING").exists()  # idle lanes elsewhere release
+    assert keeper.arm_jobs(board, fake, now + 400) == []  # one armed is enough
+
+
+def test_arm_w1_for_ready_final_evals(board: Board) -> None:
+    write_config(board, ARM_ENABLE="1", ARM_W1_MAX="1", ARM_READY_S="600")
+    add_task(board, id="final-a", shape="W1", priority=66, cmd="true")
+    add_task(board, id="low", shape="W1", priority=52, cmd="true")
+    fake = ArmSlurm(
+        ["301|wk-w1-a|PENDING|150000|12:00:00", "302|wk-w1-b|PENDING|150000|12:00:00"]
+    )
+    now = time.time()
+    assert keeper.arm_jobs(board, fake, now) == []
+    assert keeper.arm_jobs(board, fake, now + 300) == []  # ARM_READY_S not reached
+    assert keeper.arm_jobs(board, fake, now + 700) == ["301"]
+    assert keeper.arm_jobs(board, fake, now + 1500) == []  # ARM_W1_MAX=1
+    # only the low-priority task ready: never arms
+    (board.root / "tasks" / "final-a.json").unlink()
+    fake2 = ArmSlurm(["303|wk-w1-c|PENDING|150000|12:00:00"])
+    (board.root / ".arm-intent.json").unlink()
+    for dt in (0, 700, 1400):
+        assert keeper.arm_jobs(board, fake2, now + dt) == []

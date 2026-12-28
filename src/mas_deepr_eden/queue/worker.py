@@ -519,15 +519,59 @@ class Worker:
         return outcome
 
     def idle_limit(self, tasks: dict[str, Task], ln: Lane) -> float:
-        """Minutes an idle lane waits before it exits (inf: until the job end)."""
+        """Minutes an idle lane waits before it exits (inf: until the job end).
+        An armed W4 job of ours waiting for GPUs (keeper flag W4_WAITING) ends
+        the grace and hold waits of lanes outside W4 jobs: the node goes to it.
+        Standby (lane_step) keeps the idle clock at zero instead."""
         kinds = [ln.kind, "W4"] if ln.w4 else [ln.kind]
         limit = self.f("IDLE_EXIT_MIN")
-        if any(self.expected(tasks, k) for k in kinds):
+        release = not ln.w4 and ln.kind != "W4" and self.w4_waiting()
+        if not release and any(self.expected(tasks, k) for k in kinds):
             limit = max(limit, self.f("GRACE_MIN"))
         hold = self.f("IDLE_HOLD_MIN")
-        if hold != 0 and any(self.waiting(tasks, k) for k in kinds):
+        if not release and hold != 0 and any(self.waiting(tasks, k) for k in kinds):
             limit = float("inf") if hold < 0 else max(limit, hold)
         return limit
+
+    def w4_waiting(self) -> bool:
+        try:
+            age = time.time() - (self.b.root / "W4_WAITING").stat().st_mtime
+        except OSError:
+            return False
+        return age <= self.f("W4_WAITING_FRESH_S")
+
+    def standby(self, tasks: dict[str, Task], kinds: list[str]) -> bool:
+        """Does a STANDBY_TASKS task run in another job that ends at least
+        STANDBY_MARGIN_S before ours (owner.json "end"), on a lane like ours?"""
+        ids = [x.strip() for x in self.cfg.get("STANDBY_TASKS", "").split(",")]
+        ids = [x for x in ids if x]
+        if not ids:
+            return False
+        st = self.b.statuses(tasks)
+        margin = self.f("STANDBY_MARGIN_S")
+        probes = [
+            LaneCtx(k, 0, 2 if k in ("W2", "W4") else 1, self.node, 1e9, 1e9)
+            for k in kinds
+        ]
+        for tid in ids:
+            t = tasks.get(tid)
+            if t is None or t.filler or st[tid][0] not in ("running", "cooldown"):
+                continue
+            if t.node is not None and t.node != self.node:
+                continue
+            if not any(fits(t, p) for p in probes):
+                continue
+            if st[tid][0] == "cooldown":  # stopped at its job's end: needs a home
+                if self.b.last_outcome(tid) == "interrupted":
+                    return True
+                continue
+            info = self.b.lock_info(tid)
+            if info is None or str(info[0].get("job")) == str(self.job):
+                continue
+            end = info[0].get("end")
+            if isinstance(end, (int, float)) and end < self.end - margin:
+                return True
+        return False
 
     def waiting(self, tasks: dict[str, Task], kind: str) -> bool:
         """Is a regular task for this lane's kind waiting on a prerequisite or a
@@ -657,6 +701,11 @@ class Worker:
             ln.idle_since = ln.idle_since or now
             if ln.peer is not None and self.peer_busy(ln.peer):
                 ln.idle_since = now  # keep the job alive while the other lane works
+            kinds = [ln.kind, "W4"] if ln.w4 else [ln.kind]
+            if self.standby(tasks, kinds):
+                # a STANDBY_TASKS task runs in a job ending before ours: wait,
+                # with a full idle window once it is released (deadline stop)
+                ln.idle_since = now
             limit = self.idle_limit(tasks, ln)
             if no_new or now - ln.idle_since >= limit * 60:
                 if not no_new:
@@ -755,7 +804,13 @@ class Worker:
             need -= len(r.gpus)
 
     def start(self, t: Task, gpus: list[str]) -> Run | None:
-        owner = {**self.who(), "pid": os.getpid(), "gpus": gpus, "since": time.time()}
+        owner = {
+            **self.who(),
+            "pid": os.getpid(),
+            "gpus": gpus,
+            "since": time.time(),
+            "end": self.end,  # job deadline (standby lanes: STANDBY_TASKS)
+        }
         token = self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
         if token is None:
             return None
@@ -900,7 +955,13 @@ class Worker:
 
     def run_multi_task(self, t: Task, nodes: list[str], gpus: list[str]) -> bool:
         """Run a W4 task on both nodes; False when the keeper never launched it."""
-        owner = {**self.who(), "pid": os.getpid(), "gpus": gpus, "since": time.time()}
+        owner = {
+            **self.who(),
+            "pid": os.getpid(),
+            "gpus": gpus,
+            "since": time.time(),
+            "end": self.end,  # job deadline (standby lanes: STANDBY_TASKS)
+        }
         token = self.persist(
             "lock", lambda: self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
         )

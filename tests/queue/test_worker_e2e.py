@@ -565,3 +565,52 @@ def test_idle_hold_ignores_other_shapes_and_fillers(board: Board) -> None:
     p = start(board, "402")
     wait(p, board, timeout=40)
     assert time.time() - t0 < 30
+
+
+def test_standby_lane_takes_over_at_the_other_jobs_deadline(board: Board) -> None:
+    """STANDBY_TASKS: job B (nothing to run) stays while the SFT-like task runs
+    in job A, which ends first; at A's deadline the task stops (75) and B
+    continues it in the same allocation, then exits."""
+    write_config(
+        board,
+        IDLE_EXIT_MIN="0.05",
+        STANDBY_TASKS="sft",
+        STANDBY_MARGIN_S="30",
+        STOP_MARGIN_S="6",
+        TERM_BEFORE_END_S="3",
+        KILL_BEFORE_END_S="1",
+        REAP_S="2",
+    )
+    o = board.repo / "out"
+    add_task(
+        board,
+        id="sft",
+        shape="W2",
+        cooldown_min=0,
+        cmd=(
+            f"if [ -f {o}/first ]; then touch {o}/ran_b; "
+            f"else touch {o}/first; trap 'exit 75' USR1; sleep 300 & wait; fi"
+        ),
+    )
+    a = start(board, "601", end_in=25)
+    until(lambda: (o / "first").exists(), timeout=30)
+    t0 = time.time()
+    b = start(board, "602", end_in=7200)
+    time.sleep(8)  # past IDLE_EXIT_MIN (3 s): B holds as standby
+    assert b.poll() is None and not (o / "ran_b").exists()
+    wait(b, board, timeout=90)
+    wait(a, board, timeout=60)
+    assert (o / "ran_b").exists() and status(board, "sft") == "done"
+    assert time.time() - t0 > 10
+
+
+def test_w4_waiting_flag_releases_held_lanes(board: Board) -> None:
+    """An armed W4 job of ours is pending (keeper flag W4_WAITING): a W2 lane
+    held by IDLE_HOLD_MIN=-1 for a blocked task exits instead."""
+    write_config(board, IDLE_EXIT_MIN="0.05", IDLE_HOLD_MIN="-1")
+    add_task(board, id="later", shape="W2", requires=["out/never"], cmd="true")
+    (board.root / "W4_WAITING").touch()
+    t0 = time.time()
+    p = start(board, "603")
+    wait(p, board, timeout=40)
+    assert time.time() - t0 < 30
