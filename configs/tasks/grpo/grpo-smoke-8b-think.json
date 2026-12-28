@@ -1,0 +1,30 @@
+{
+  "id": "grpo-smoke-8b-think",
+  "cmd": "bash jobs/grpo/train_grpo.sh",
+  "shape": "W4",
+  "kind": "grpo",
+  "priority": 80,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "GRPO_RUN": "grpo-smoke-8b-think",
+    "GRPO_MODEL": "Qwen/Qwen3-8B",
+    "GRPO_PROMPTS": "runs/data/rl/rl_prompts_stage1.jsonl",
+    "GRPO_PROMPT_LIMIT": "32",
+    "GRPO_MAX_STEPS": "4",
+    "GRPO_SAVE_STEPS": "2",
+    "GRPO_NUM_GENERATIONS": "4",
+    "GRPO_MAX_CONCURRENT_ROLLOUTS": "16",
+    "GRPO_MEMORY_MODE": "fsdp2",
+    "GRPO_MIRROR_MODE": "off",
+    "GRPO_HEALTH_MIN_ROLLOUTS": "16"
+  },
+  "requires": ["runs/data/rl/rl_prompts_stage1.jsonl"],
+  "done_marker": "runs/grpo/grpo-smoke-8b-think/DONE",
+  "retries": 1,
+  "timeout_min": 300,
+  "min_left_min": 300,
+  "min_tmp_gb": 200,
+  "code_rev": "night/grpo-runner",
+  "cooldown_min": 10,
+  "note": "M3.4 runner smoke (TRL AsyncGRPO, base Qwen3-8B thinking, Stage 1 verifiable): 4 steps x 4 rollouts, save every 2 -> proves vLLM DP=2 + NCCL weight sync + multi-agent rollouts + FSDP2 8B memory + checkpoint + DONE/eval export. step_metrics.jsonl (peak GPU GiB, step time) sizes the real run. Needs no SFT model. code_rev: switch to sft-train-eval once merged."
+}
