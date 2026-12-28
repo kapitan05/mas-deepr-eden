@@ -86,6 +86,10 @@ if module == "eval_final":
             (out / f"{b}.jsonl").write_text("".join(f'{{"question_id":"{b}{i}"}}\n' for i in range(5)))
         (out / "manifest.json").write_text("{}")
         sys.exit(0)
+    if cmd == "build-sqav2":
+        out = Path(opt("--out-dir")); out.mkdir(parents=True, exist_ok=True)
+        (out / "sqav2.jsonl").write_text("".join(f'{{"question_id":"sqav2{i}"}}\n' for i in range(5)))
+        sys.exit(0)
     if cmd == "grade":
         bench = opt("--bench"); d = Path(opt("--bench-dir"))
         if os.environ.get("STUB_GRADE_RC_SET") == bench:
@@ -127,22 +131,23 @@ run_task() {  # run_task LOG [VAR=value...]: a fresh task process (own TASK_LOCA
 calls() { grep -c "$1" "$STUB_LOG/calls.txt" 2>/dev/null || true; }
 R=$REPO/runs/eval_final
 
-# 1. full run, base 4B: sets built, one policy + one judge server, 4 benches
+# 1. full run, base 4B: sets built, one policy + one judge server, 5 benches
 : > "$STUB_LOG/calls.txt"
 run_task out1.log MODEL_LABEL=base-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
 check "1: rc 0" [ "$RC" -eq 0 ]
 check "1: sets built once" [ "$(calls 'eval_final build-sets')" -eq 1 ]
-for b in frames research_qa healthbench simpleqa; do
+for b in frames research_qa healthbench simpleqa sqav2; do
   check "1: $b GEN_DONE + results on home" test -f "$R/base-4b/$b/gen/GEN_DONE" -a -s "$R/base-4b/$b/results.json"
 done
 check "1: DONE + MODEL ident" bash -c "test -f $R/base-4b/DONE && grep -q 'Qwen/Qwen3-4B-Instruct-2507|qwen3-4b-nothink' $R/base-4b/MODEL"
 check "1: policy served once, profile flags" [ "$(grep -c '^Qwen/Qwen3-4B-Instruct-2507 gpu=0 tp=1' "$STUB_LOG/served.txt")" -eq 1 ]
 check "1: tool parser from profile" grep -q -- '--tool-call-parser hermes' "$STUB_LOG/served.txt"
 check "1: judge served once, node-local weights" [ "$(grep -c "^openai/gpt-oss-120b gpu=0 tp=1 hf=$JUDGE_HF_HOME" "$STUB_LOG/served.txt")" -eq 1 ]
-check "1: generate x4 with eval config + concurrency" [ "$(grep -c 'generate --config .*eval_gen.yaml.*concurrency=32' "$STUB_LOG/calls.txt")" -eq 4 ]
-check "1: grade x4 with --wandb + judge url" [ "$(grep -c 'eval_final grade .*judge_base_url=http.*--wandb' "$STUB_LOG/calls.txt")" -eq 4 ]
+check "1: generate x5 with eval config + concurrency" [ "$(grep -c 'generate --config .*eval_gen.yaml.*concurrency=32' "$STUB_LOG/calls.txt")" -eq 5 ]
+check "1: grade x5 with --wandb + judge url" [ "$(grep -c 'eval_final grade .*judge_base_url=http.*--wandb' "$STUB_LOG/calls.txt")" -eq 5 ]
+check "1: sqav2 set built once (gated rubrics)" [ "$(calls 'eval_final build-sqav2')" -eq 1 ]
 check "1: RESULTS.tsv lists the model" grep -q '^base-4b$' "$R/RESULTS.tsv"
-check "1: per-call cap = profile max_completion_len on every generate" bash -c "grep '^generate ' $STUB_LOG/calls.txt | grep -c -- '--set max_tokens=4096' | grep -qx 4"
+check "1: per-call cap = profile max_completion_len on every generate" bash -c "grep '^generate ' $STUB_LOG/calls.txt | grep -c -- '--set max_tokens=4096' | grep -qx 5"
 check "1: PROTOCOL recorded" grep -qx "temperature=0.7 top_p=0.8 top_k= min_p= presence_penalty= max_tokens=4096 gen_set=" "$R/base-4b/PROTOCOL"
 check "1: no sampling extras for a profile without them" bash -c "! grep '^generate ' $STUB_LOG/calls.txt | grep -q -- 'top_k=\\|presence_penalty='"
 
@@ -184,7 +189,7 @@ check "4: no judge after stop" bash -c "! grep -q '^openai/gpt-oss' $STUB_LOG/se
 check "4: no DONE" test ! -f "$R/stop-4b/DONE"
 run_task out4b.log MODEL_LABEL=stop-4b TASK_PROFILE=qwen3-4b-nothink; RC=$?
 check "4: resume completes (rc 0, DONE)" [ "$RC" -eq 0 -a -f "$R/stop-4b/DONE" ]
-check "4: resume skipped finished benches" [ "$(grep -c 'generating' "$T/out4b.log")" -eq 2 ]
+check "4: resume skipped finished benches" [ "$(grep -c 'generating' "$T/out4b.log")" -eq 3 ]
 
 # 5. policy dies on research_qa (generate rc 2) -> rc 1; frames still graded
 run_task out5.log MODEL_LABEL=fail-4b TASK_PROFILE=qwen3-4b-nothink STUB_GEN_FAIL_SET=research_qa; RC=$?
@@ -246,7 +251,7 @@ TP=$!
 for _ in $(seq 60); do grep -q "simpleqa: generating" "$T/out13a.log" && break; sleep 1; done
 run_task out13b.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=frames; RC=$?
 check "13: frames task rc 0 + results, no label DONE" bash -c "[ $RC -eq 0 ] && test -s $R/par-4b/frames/results.json -a ! -f $R/par-4b/DONE"
-check "13: frames task says what is left" grep -q "still needs research_qa healthbench simpleqa" "$T/out13b.log"
+check "13: frames task says what is left" grep -q "still needs research_qa healthbench simpleqa sqav2" "$T/out13b.log"
 echo v2-newer > "$R/par-4b/frames/gen/marker.txt"   # newer home data while simpleqa runs
 wait "$TP"; RC=$?
 check "13: simpleqa task rc 0 + results, no label DONE" bash -c "[ $RC -eq 0 ] && test -s $R/par-4b/simpleqa/results.json -a ! -f $R/par-4b/DONE"
@@ -255,7 +260,9 @@ check "13: own log folders" bash -c "test -f $R/par-4b/logs/simpleqa/gen-simpleq
 run_task out13c.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=research_qa; RC=$?
 check "13: 3 of 4 -> still no DONE" bash -c "[ $RC -eq 0 ] && test ! -f $R/par-4b/DONE"
 run_task out13d.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=healthbench; RC=$?
-check "13: 4th bench -> label DONE" bash -c "[ $RC -eq 0 ] && test -f $R/par-4b/DONE"
+check "13: 4 of 5 -> still no DONE" bash -c "[ $RC -eq 0 ] && test ! -f $R/par-4b/DONE"
+run_task out13s.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=sqav2; RC=$?
+check "13: 5th bench (sqav2) -> label DONE" bash -c "[ $RC -eq 0 ] && test -f $R/par-4b/DONE"
 run_task out13e.log MODEL_LABEL=par-4b TASK_PROFILE=qwen3-4b-nothink BENCHES=frames,x; RC=$?
 check "13: unknown bench refused (rc 2)" [ "$RC" -eq 2 ]
 

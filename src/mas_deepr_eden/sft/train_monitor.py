@@ -191,9 +191,17 @@ def ab_dataset(
     n_long: int = 32,
     n_random: int = 32,
     seed: int = 0,
+    stress_tokens: int = 0,
+    n_stress: int = 2,
 ) -> dict[str, object]:
     """Small dataset for the A/B: the longest rows (peak memory: the full run
-    meets them too) + random ones. Rows and records files are line-aligned."""
+    meets them too) + random ones. Rows and records files are line-aligned.
+
+    ``stress_tokens`` > 0 (data without rows near the cutoff, e.g. a 50-question
+    probe): ``n_stress`` extra rows, each real tool-using conversations joined
+    end to end (same tools; the later ones without their system turn, so roles
+    still alternate) until >= ``stress_tokens``; LLaMA-Factory cuts them to
+    cutoff_len, i.e. the A/B measures memory at exactly the worst case."""
     info = json.loads((data_dir / "dataset_info.json").read_text(encoding="utf-8"))
     rows = (data_dir / f"{dataset}.jsonl").read_text(encoding="utf-8").splitlines()
     records = (data_dir / f"{dataset}.records.jsonl").read_text("utf-8").splitlines()
@@ -204,10 +212,13 @@ def ab_dataset(
     longest = order[:n_long]
     rest = order[n_long:]
     picked = longest + random.Random(seed).sample(rest, min(n_random, len(rest)))
+    lines = [rows[i] for i in picked]
+    stress = _stress_rows(rows, tokens, order, stress_tokens, n_stress)
+    stress_lines = [line for line, _ in stress]
     out_dir.mkdir(parents=True, exist_ok=True)
     name = f"{dataset}_ab"
     (out_dir / f"{name}.jsonl").write_text(
-        "".join(rows[i] + "\n" for i in picked), encoding="utf-8"
+        "".join(x + "\n" for x in stress_lines + lines), encoding="utf-8"
     )
     entry = dict(info[dataset])
     entry["file_name"] = f"{name}.jsonl"
@@ -216,10 +227,56 @@ def ab_dataset(
     )
     return {
         "dataset": name,
-        "rows": len(picked),
+        "rows": len(picked) + len(stress),
         "max_tokens": max(tokens[i] for i in picked),
         "mean_tokens": round(sum(tokens[i] for i in picked) / len(picked), 1),
+        "stress_rows": len(stress),
+        "stress_tokens_est": [est for _, est in stress],
     }
+
+
+def _stress_rows(
+    rows: list[str], tokens: list[int], order: list[int], target: int, n: int
+) -> list[tuple[str, int]]:
+    """Up to ``n`` (row, estimated tokens) joined rows of >= ``target`` tokens."""
+    if target <= 0 or n <= 0:
+        return []
+    parsed = {i: json.loads(rows[i]) for i in order}
+    tooled = [
+        i for i in order if parsed[i].get("tools") and parsed[i].get("conversations")
+    ]
+    out: list[tuple[str, int]] = []
+    used: set[int] = set()
+    for head in tooled[:200]:  # bounded: tried heads x tooled rows
+        if len(out) >= n:
+            break
+        if head in used:
+            continue
+        base = parsed[head]
+        conv = list(base["conversations"])
+        total, parts = tokens[head], [head]
+        for j in tooled:
+            if total >= target:
+                break
+            if j in used or j in parts or parsed[j]["tools"] != base["tools"]:
+                continue
+            tail = [m for m in parsed[j]["conversations"] if m.get("from") != "system"]
+            if (
+                not tail
+                or tail[0].get("from") != "human"
+                or conv[-1].get("from") != "gpt"
+            ):
+                continue
+            conv += tail
+            total += tokens[j]
+            parts.append(j)
+        if total < target:
+            continue  # e.g. a tool set no other row shares
+        used.update(parts)
+        out.append(
+            (json.dumps({**base, "conversations": conv}, ensure_ascii=False), total)
+        )
+    return out
 
 
 @dataclass
@@ -460,6 +517,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--out-dir", type=Path, required=True)
     a.add_argument("--n-long", type=int, default=32)
     a.add_argument("--n-random", type=int, default=32)
+    a.add_argument("--stress-tokens", type=int, default=0)
+    a.add_argument("--n-stress", type=int, default=2)
     z = sub.add_parser("zero-ab")
     z.add_argument("--run", action="append", required=True, help="STAGE:RUN_DIR")
     z.add_argument("--out", type=Path, required=True)
@@ -490,7 +549,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "ab-data":
         info = ab_dataset(
-            args.data_dir, args.out_dir, n_long=args.n_long, n_random=args.n_random
+            args.data_dir,
+            args.out_dir,
+            n_long=args.n_long,
+            n_random=args.n_random,
+            stress_tokens=args.stress_tokens,
+            n_stress=args.n_stress,
         )
         print(json.dumps(info))
         return 0

@@ -119,7 +119,7 @@ def _tree(root: Path) -> None:
 
 def test_collect_sections(tmp_path: Path) -> None:
     _tree(tmp_path)
-    r = collect(tmp_path, "r")
+    r = collect(tmp_path, "r", gen="v2", data="sft")
     d = r["data"]
     assert d["funnel"]["questions"] == [10, 5]
     assert d["by_source"][0]["yield"] == 0.5
@@ -146,3 +146,4 @@ def test_collect_empty_root_and_cli(tmp_path: Path) -> None:
     assert main(["--root", str(tmp_path / "none"), "--out", str(out)]) == 0
     r = json.loads(out.read_text())
     assert r["data"] == {} and r["training"] == {} and r["evals"] == []
+    assert r["final"] == {"base": "base-qwen3-8b-think", "models": {}, "paired": {}}

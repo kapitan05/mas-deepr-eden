@@ -59,6 +59,13 @@ cat > "$T/.local/bin/nvidia-smi" <<'EOF'
 #!/bin/bash
 echo 40000
 EOF
+cat > "$T/.local/bin/lfs" <<'EOF'
+#!/bin/bash
+# home usage in KB from $HOME/lfs_kb (default 10 GB), lfs quota -u layout
+kb=$(cat "$HOME/lfs_kb" 2>/dev/null || echo 10485760)
+printf 'Disk quotas for usr x (uid 1):\n      Filesystem  kbytes   quota   limit   grace   files   quota   limit   grace\n'
+printf '      /mnt/evafs %s       0       0       -  1000       0       0       -\n' "$kb"
+EOF
 cat > "$T/.local/bin/cp" <<EOF
 #!/bin/bash
 case "\$*" in *"/resume/"*".part"*) sleep "\${STUB_CP_SLEEP:-0}" ;; esac
@@ -147,7 +154,7 @@ if mod == "export_llamafactory":
                 {"from": "function_call", "value": think + '{"name": "s"}'},
                 {"from": "observation", "value": "r"},
                 {"from": "gpt", "value": think + "answer"}]
-        rows.append(json.dumps({"conversations": conv}))
+        rows.append(json.dumps({"conversations": conv, "tools": "T"}))
         recs.append(json.dumps({"question_id": f"q{k}", "n_tokens": 100 + k}))
     (out / "mas_deepr_sft.jsonl").write_text("\n".join(rows) + "\n")
     (out / "mas_deepr_sft.records.jsonl").write_text("\n".join(recs) + "\n")
@@ -196,8 +203,10 @@ args = sys.argv[1:]
 kv = dict(x.split("=", 1) for x in args[2:] if "=" in x)
 kv = {k: v.strip('"') for k, v in kv.items()}
 with (Path(os.environ["STUB_LOG"]) / "lf_calls.txt").open("a") as f:
-    f.write(f"cfg={args[1]} " + " ".join(args[2:]) + "\n")
+    alloc = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    f.write(f"cfg={args[1]} " + " ".join(args[2:]) + (f" alloc={alloc}" if alloc else "") + "\n")
 out = Path(kv["output_dir"]); out.mkdir(parents=True, exist_ok=True)
+oom_at = int(os.environ.get("STUB_OOM_AT", "0"))  # main run only, until expandable segments
 spe = int(os.environ.get("STUB_SPE", "10"))
 # like LLaMA-Factory: max_steps wins, else epochs x steps/epoch (80 rows / 8)
 if "max_steps" in kv:
@@ -217,6 +226,9 @@ def hms(s):
     s = int(s); return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
 for s in range(start + 1, total + 1):
     time.sleep(float(os.environ.get("STUB_STEP_S", "0.2")))
+    if oom_at and s == oom_at and "max_steps" not in kv and "expandable_segments" not in alloc:
+        print("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB", file=sys.stderr)
+        sys.exit(1)
     if s % logn == 0:
         with (out / "trainer_log.jsonl").open("a") as f:
             f.write(json.dumps({"current_steps": s, "total_steps": total, "loss": round(2 / (1 + 0.05 * s), 6),
@@ -400,6 +412,46 @@ check "T4: next attempt resumed and finished" bash -c "[ $RC -eq 0 ] && [ -f $H4
 mkdir -p "$R/runs/sft/bad"; echo "nan loss" > "$R/runs/sft/bad/TRAIN_FAILED"
 task train_task.sh t5.log TASK_PROFILE=qwen3-8b-think RUN=bad; RC=$?
 check "T5: TRAIN_FAILED -> rc 1" bash -c "[ $RC -eq 1 ] && grep -q 'nan loss' $T/t5.log"
+# T6. AB_ONLY (memory check): data + env + A/B (with stress rows), AB_DONE, no training
+: > "$STUB_LOG/lf_calls.txt"; H6=$R/runs/sft/memck
+TR6=(TASK_PROFILE=qwen3-8b-think GLOBAL_BATCH=8 WATCH_S=1 AB_TIMEOUT_S=60 RUN=memck DATA_CHECK=0
+     DATA_DIR=runs/data/sft-8b-think AB_ONLY=1 AB_STRESS_TOKENS=1000 NODE_OUT=$T/node/memck)
+task train_task.sh t6.log "${TR6[@]}"; RC=$?
+check "T6: rc 0 + AB_DONE + zero.env, no TRAIN_DONE" bash -c "[ $RC -eq 0 ] && [ -f $H6/AB_DONE ] && [ -s $H6/zero.env ] && [ ! -e $H6/TRAIN_DONE ]"
+check "T6: A/B z3 + z2 ran, no main training" bash -c "grep -q run_name=ab-z3 $STUB_LOG/lf_calls.txt && grep -q run_name=ab-z2 $STUB_LOG/lf_calls.txt && ! grep -v run_name=ab- $STUB_LOG/lf_calls.txt | grep -q ."
+check "T6: 2 stress rows >= 1000 tokens in the A/B data" python3 -c "
+import json,sys; d=json.load(open('$H6/zero_ab_data.json'))
+sys.exit(0 if d['stress_rows']==2 and min(d['stress_tokens_est'])>=1000 and d['rows']==66 else 1)"
+check "T6: A/B data logged in events" grep -q 'A/B data: {.*"stress_rows": 2' "$H6/events.log"
+: > "$STUB_LOG/lf_calls.txt"; task train_task.sh t6b.log "${TR6[@]}"; RC=$?
+check "T6: rerun -> rc 0 at once, nothing run" bash -c "[ $RC -eq 0 ] && grep -q 'AB_DONE already' $T/t6b.log && [ ! -s $STUB_LOG/lf_calls.txt ]"
+# T7. home quota near the hard limit: exports first. Copy mode; once the first home
+# checkpoint copy exists, usage jumps to 215 GB: the next export deletes that copy
+# to make room, later copies are skipped, training + all exports still finish.
+H7=$R/runs/sft/quota; rm -f "$T/lfs_kb"
+( while [ ! -e "$T/stop-q" ]; do
+    compgen -G "$H7/resume/checkpoint-*/COMPLETE" > /dev/null && { echo 225443840 > "$T/lfs_kb"; break; }
+    sleep 0.1; done ) &
+QS=$!
+task train_task.sh t7.log TASK_PROFILE=qwen3-8b-think GLOBAL_BATCH=8 WATCH_S=1 CKPT_QUIET_S=1 AB=0 RESUME_TEST=0 \
+  RUN=quota MIRROR_MODE=copy MIRROR_EVERY_S=0 STUB_STEP_S=0.3 DATA_CHECK=0 DATA_DIR=runs/data/sft-8b-think \
+  NODE_OUT=$T/node/quota; RC=$?
+touch "$T/stop-q"; wait "$QS" 2>/dev/null; rm -f "$T/lfs_kb"
+check "T7: rc 0 + TRAIN_DONE under quota pressure" bash -c "[ $RC -eq 0 ] && [ -f $H7/TRAIN_DONE ]"
+check "T7: home copy deleted to make room for an export" grep -q "home quota: home checkpoint copy deleted to make room for the step-" "$H7/events.log"
+check "T7: later home copies skipped" grep -q "home quota: no home copy of checkpoint-" "$H7/events.log"
+check "T7: epochs 1, 3 + final exported" bash -c "[ -f $H7/evals/epoch-1 ] && [ -f $H7/evals/epoch-3 ] && [ -f $H7/evals/step-50/READY ]"
+check "T7: no export failed" bash -c "! grep -q 'export step-.* FAILED' $H7/events.log"
+# T8. CUDA OOM mid-training -> rc != 0 + alloc.env; the retry resumes with expandable segments
+H8=$R/runs/sft/oom; : > "$STUB_LOG/lf_calls.txt"
+TR8=(TASK_PROFILE=qwen3-8b-think GLOBAL_BATCH=8 WATCH_S=1 CKPT_QUIET_S=1 AB=0 RESUME_TEST=0 RUN=oom
+     MIRROR_EVERY_S=0 STUB_STEP_S=0.1 DATA_CHECK=0 DATA_DIR=runs/data/sft-8b-think NODE_OUT=$T/node/oom STUB_OOM_AT=23)
+task train_task.sh t8.log "${TR8[@]}"; RC=$?
+check "T8: OOM -> rc != 0 (retry), not TRAIN_FAILED" bash -c "[ $RC -ne 0 ] && [ $RC -ne 75 ] && [ ! -e $H8/TRAIN_FAILED ] && [ ! -e $H8/TRAIN_DONE ]"
+check "T8: alloc.env = expandable segments + event" bash -c "grep -qx 'expandable_segments:True' $H8/alloc.env && grep -q 'CUDA OOM: next attempt resumes with' $H8/events.log"
+task train_task.sh t8b.log "${TR8[@]}"; RC=$?
+check "T8: retry resumed with expandable segments and finished" bash -c "[ $RC -eq 0 ] && [ -f $H8/TRAIN_DONE ] && grep 'resume_from_checkpoint=$T/node/oom/checkpoint-20' $STUB_LOG/lf_calls.txt | grep -q 'alloc=expandable_segments:True'"
+check "T8: first attempt ran without the setting" bash -c "head -1 $STUB_LOG/lf_calls.txt | grep -vq 'alloc='"
 
 # == track_eval_task ================================================================
 EV=(TASK_PROFILE=qwen3-8b-think MAS_ENV_SH=$STUB/mas_env.sh EVAL_LIB_SH=$STUB/eval_lib.sh)

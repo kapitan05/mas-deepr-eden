@@ -299,15 +299,17 @@ check "10: training untouched (checkpoint kept, no TRAIN_DONE)" [ ! -f "$H/TRAIN
 # export gets both files; a later job accepts that export (no re-export)
 echo '{"question_id":"a"}' > "$R/runs/data/eval/indomain.jsonl"
 echo '{"question_id":"z"}' > "$R/runs/data/eval/train_exclude_neardup.jsonl"
+echo '{"question_id":"y"}' > "$R/runs/data/eval/train_exclude_sqav2.jsonl"
+: > "$R/runs/data/eval/train_exclude_empty.jsonl"   # empty -> not passed
 H=$(O r11)
 job 11 RUN=r11 DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
   DATA_DIR=$R/runs/data/sft11 AB=0 RESUME_TEST=0; RC=$?
-check "11: export excluded in-domain + near-duplicates" grep -q "export_llamafactory .*sft11 .*--exclude-questions $R/runs/data/eval/indomain.jsonl $R/runs/data/eval/train_exclude_neardup.jsonl" "$STUB_LOG/py.txt"
+check "11: export excluded in-domain + every train_exclude_* (name order)" grep -q "export_llamafactory .*sft11 .*--exclude-questions $R/runs/data/eval/indomain.jsonl $R/runs/data/eval/train_exclude_neardup.jsonl $R/runs/data/eval/train_exclude_sqav2.jsonl\$" "$STUB_LOG/py.txt"
 check "11: rc 0 + TRAIN_DONE" [ "$RC" -eq 0 -a -f "$H/TRAIN_DONE" ]
 job 11b RUN=r11b DATA_CHECK=1 PROMPTS=$R/runs/data/p7.jsonl GEN_DIR=$G \
   DATA_DIR=$R/runs/data/sft11 AB=0 RESUME_TEST=0; RC=$?
-check "11: next job: data ready with both exclusions, no second export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft11 ' $STUB_LOG/py.txt) -eq 1 ]"
-rm -f "$R/runs/data/eval/train_exclude_neardup.jsonl"
+check "11: next job: data ready with all exclusions, no second export" bash -c "[ $RC -eq 0 ] && [ \$(grep -c 'sft11 ' $STUB_LOG/py.txt) -eq 1 ]"
+rm -f "$R/runs/data/eval/train_exclude_"*.jsonl
 
 # 12. run lock: copies on two nodes never run at once. Live holder -> exit 0, no
 # training; stale holder (hard-killed) -> taken over; lock released at exit,

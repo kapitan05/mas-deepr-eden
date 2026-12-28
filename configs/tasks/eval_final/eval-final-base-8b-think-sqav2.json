@@ -1,0 +1,24 @@
+{
+  "id": "eval-final-base-8b-think-sqav2",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 58,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "MODEL_LABEL": "base-qwen3-8b-think",
+    "POLICY_HF_HOME": "local",
+    "BENCHES": "sqav2"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/data/eval_final/sqav2.jsonl"
+  ],
+  "done_marker": "runs/eval_final/base-qwen3-8b-think/sqav2/results.json",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 110,
+  "cooldown_min": 5,
+  "note": "Final benchmarks, base Qwen3-8B (thinking), SQAv2 (100 q, AstaBench ScholarQA-CS2 test). Same label as its other four benches. Runs alongside the SQAv2 smoke (100 q, cheap; a failed grade keeps the generations)."
+}

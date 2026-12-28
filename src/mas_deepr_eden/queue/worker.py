@@ -5,15 +5,22 @@ jobs/worker/worker.sbatch starts). Roles:
   main   batch step, node 0. W1/W2/CPU job: one lane with this node's GPUs.
          W4 job (2 nodes): runs ready W4 tasks on both nodes (each one via an
          srun the login-node keeper starts), else splits into two W2 lanes
-         (lane 1 on node 1, also started by the keeper).
+         (lane 1 on node 1, also started by the keeper). Split lanes merge
+         back as soon as a W4 task is ready (a fix released, a cooldown over,
+         a prerequisite appeared) and nothing of higher priority runs: both
+         lanes stop their tasks (USR1, reason "yield", no attempt used) and
+         the job returns to W4; a parked W4 task keeps lane 0 in the long
+         grace wait.
   lane   lane 1 of a split W4 job.
   multi  one node's part of a W4 task (keeper: srun -N2 --ntasks-per-node=1).
 A lane never exits because a task failed or ended early: it takes the next
 ready task; with nothing ready it waits GRACE_MIN while a parked task may get a
-fix (else IDLE_EXIT_MIN), and while idle it re-execs itself on newer worker
-code. Filler tasks (backlog work, e.g. extra data generation) keep lanes busy
-when nothing regular is ready, and yield: a filler gets USR1 (reason "yield",
-no attempt used) as soon as a ready regular task needs its GPUs. Tasks get
+fix, IDLE_HOLD_MIN while a task for it waits on a prerequisite or cooldown
+(-1: until the job's end), else IDLE_EXIT_MIN, and while idle it re-execs
+itself on newer worker code. Filler tasks (backlog work, e.g. extra data
+generation) keep lanes busy when nothing regular is ready, and yield: a filler
+gets USR1 (reason "yield", no attempt used) as soon as a ready regular task
+needs its GPUs. Tasks get
 USR1 (leader only) STOP_MARGIN_S before the job ends, then SIGTERM / SIGKILL
 to their process group. GPUs are handed on only after every process of the ended
 task is gone (its group, and strays found by their TASK_LOCAL). Home I/O errors
@@ -136,6 +143,15 @@ def node_ip(iface: str) -> tuple[str, bool]:
         s.close()
 
 
+def read_merge(closing: Path) -> str | None:
+    """The W4 task a merge-back closing file names (None: plain closing)."""
+    try:
+        data = json.loads(closing.read_text())
+    except (OSError, ValueError):
+        return None
+    return str(data["merge"]) if isinstance(data, dict) and data.get("merge") else None
+
+
 @dataclass
 class Run:
     task: Task
@@ -162,6 +178,8 @@ class Lane:
     runs: list[Run] = field(default_factory=list)
     idle_since: float | None = None
     last_code_check: float = field(default_factory=time.time)
+    w4: bool = False  # lane 0 of a split W4 job: may merge back for a W4 task
+    merge_task: str | None = None  # the W4 task the lanes stop for
 
 
 class Worker:
@@ -500,6 +518,30 @@ class Worker:
         self.event(f"end {t.id} rc={rc} -> {outcome} after {ran / 60:.1f} min")
         return outcome
 
+    def idle_limit(self, tasks: dict[str, Task], ln: Lane) -> float:
+        """Minutes an idle lane waits before it exits (inf: until the job end)."""
+        kinds = [ln.kind, "W4"] if ln.w4 else [ln.kind]
+        limit = self.f("IDLE_EXIT_MIN")
+        if any(self.expected(tasks, k) for k in kinds):
+            limit = max(limit, self.f("GRACE_MIN"))
+        hold = self.f("IDLE_HOLD_MIN")
+        if hold != 0 and any(self.waiting(tasks, k) for k in kinds):
+            limit = float("inf") if hold < 0 else max(limit, hold)
+        return limit
+
+    def waiting(self, tasks: dict[str, Task], kind: str) -> bool:
+        """Is a regular task for this lane's kind waiting on a prerequisite or a
+        cooldown (it may become ready while the job still runs)?"""
+        st = self.b.statuses(tasks)
+        probe = LaneCtx(kind, 0, 2 if kind in ("W2", "W4") else 1, self.node, 1e9, 1e9)
+        return any(
+            fits(t, probe)
+            and not t.filler
+            and (t.node is None or t.node == self.node)
+            and st[t.id][0] in ("blocked", "cooldown")
+            for t in tasks.values()
+        )
+
     def expected(self, tasks: dict[str, Task], kind: str) -> bool:
         """Is a fix or retry pending for this lane's kind (-> long grace wait)?"""
         st = self.b.statuses(tasks)
@@ -539,9 +581,16 @@ class Worker:
 
     # -- lanes -----------------------------------------------------------------
     def run_lane(
-        self, kind: str, gpus: list[str], *, allow_reexec: bool, peer: int | None = None
-    ) -> None:
-        ln = Lane(kind, len(gpus), list(gpus), allow_reexec, peer)
+        self,
+        kind: str,
+        gpus: list[str],
+        *,
+        allow_reexec: bool,
+        peer: int | None = None,
+        w4: bool = False,
+    ) -> str | None:
+        """Run tasks until the lane is done; the W4 task it merged back for."""
+        ln = Lane(kind, len(gpus), list(gpus), allow_reexec, peer, w4=w4)
         while True:
             try:
                 if self.lane_step(ln):
@@ -550,6 +599,7 @@ class Worker:
                 self.io_error("lane", e)
                 self.sleep(min(self.f("POLL_S"), 10.0))
         self.lane_status("exited", [])
+        return ln.merge_task
 
     def lane_step(self, ln: Lane) -> bool:
         """One poll of a lane; True when the lane is finished."""
@@ -567,6 +617,16 @@ class Worker:
         tasks = self.load()
         started = False
         no_new = stop_now or (ln.peer is None and self.lane_no > 0 and closing.exists())
+        if no_new and not stop_now and self.lane_no > 0:
+            merge = read_merge(closing)  # lane 1: lane 0 wants the node back
+            if merge:
+                self.yield_runs(ln.runs, merge)
+        if ln.w4 and not no_new:
+            if ln.merge_task is None:
+                self.maybe_merge(ln, tasks, closing)
+            if ln.merge_task is not None:
+                self.yield_runs(ln.runs, ln.merge_task)
+                no_new = True
         if not no_new:
             self.maybe_yield(ln.runs, tasks, ln.kind, ln.free, ln.total)
         skip: set[str] = set()
@@ -597,11 +657,7 @@ class Worker:
             ln.idle_since = ln.idle_since or now
             if ln.peer is not None and self.peer_busy(ln.peer):
                 ln.idle_since = now  # keep the job alive while the other lane works
-            limit = (
-                self.f("GRACE_MIN")
-                if self.expected(tasks, ln.kind)
-                else self.f("IDLE_EXIT_MIN")
-            )
+            limit = self.idle_limit(tasks, ln)
             if no_new or now - ln.idle_since >= limit * 60:
                 if not no_new:
                     self.event(f"idle {limit:g} min, nothing to run: lane exits")
@@ -611,6 +667,58 @@ class Worker:
                 self.maybe_reexec()
         self.sleep(min(self.f("POLL_S"), 10.0) if ln.runs else self.f("POLL_S"))
         return False
+
+    def yield_runs(self, runs: list[Run], to: str) -> None:
+        """USR1 (reason yield: interrupted, no attempt used) to every task of the
+        lane that has not been asked to stop yet."""
+        now = time.time()
+        for r in runs:
+            if r.usr1_at is None:
+                r.usr1_at, r.reason = now, "yield"
+                self.event(f"stop {r.task.id} (yield to {to}, W4 merge): USR1")
+                self._signal(r, signal.SIGUSR1, group=False)
+
+    def peer_tasks(self, peer: int) -> list[str] | None:
+        """Ids the peer lane runs ([] when it is gone); None when unknown."""
+        p = self.b.root / "run" / self.job / f"lane{peer}.json"
+        try:
+            s = json.loads(p.read_text())
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            return None
+        fresh = time.time() - float(s.get("ts", 0)) < max(300.0, 3 * self.f("POLL_S"))
+        if not fresh or s.get("state") == "exited":
+            return []
+        return [str(x) for x in s.get("tasks", [])]
+
+    def maybe_merge(self, ln: Lane, tasks: dict[str, Task], closing: Path) -> None:
+        """Lane 0 of a split W4 job: ask both lanes to stop for a ready W4 task
+        when every task they run may yield to it (fillers, lower priority; a
+        W4 filler only takes idle lanes)."""
+        ctx = LaneCtx(
+            "W4", ln.total, ln.total, self.node, self.left(), self.tmp_free_gb()
+        )
+        t = pick(self.b.ready(tasks), ctx)
+        if t is None:
+            return
+        peer_ids = self.peer_tasks(ln.peer) if ln.peer is not None else []
+        if peer_ids is None or any(i not in tasks for i in peer_ids):
+            return  # unknown work on node 1: never stop it blind
+        running = [r.task for r in ln.runs] + [tasks[i] for i in peer_ids]
+        blockers = [
+            x
+            for x in running
+            if t.filler or (not x.filler and x.priority >= t.priority)
+        ]
+        if blockers:
+            return
+        closing.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(closing, {"merge": t.id, "ts": time.time()})
+        ln.merge_task = t.id
+        self.event(
+            f"W4 task {t.id} ready: lanes stop {len(running)} task(s), merge back"
+        )
 
     def maybe_yield(
         self,
@@ -742,36 +850,53 @@ class Worker:
             self.run_lane("W2", gpus, allow_reexec=False)
             return
         keeper_ok = True
-        while not self.stopping and keeper_ok:
-            ctx = LaneCtx(
-                "W4", len(gpus), len(gpus), self.node, self.left(), self.tmp_free_gb()
-            )
-
-            def choose(ctx: LaneCtx = ctx) -> Task | None:
-                return pick(self.b.ready(self.load()), ctx)
-
-            t = self.persist("w4", choose)
-            if t is None:
-                break
-            keeper_ok = self.run_multi_task(t, nodes, gpus)
-        if self.stopping or self.left() <= self.f("STOP_MARGIN_S"):
-            return
-        if keeper_ok:
-            req = self.request_launch("lane", [nodes[1]], {"lane": 1})
-            keeper_ok = self.wait_started(req)
-        if not keeper_ok:
-            self.event("W4 split without lane 1 (keeper down): node 1 idle")
-        self.event("W4: no W4 task ready, two W2 lanes")
-        self.run_lane("W2", gpus, allow_reexec=False, peer=1 if keeper_ok else None)
         closing = self.b.root / "run" / self.job / "closing"
 
         def close() -> None:
             closing.parent.mkdir(parents=True, exist_ok=True)
             closing.touch()
 
-        self.persist("closing", close)
-        while keeper_ok and self.peer_alive(1) and self.left() > 60:
-            self.sleep(10)
+        while True:
+            while not self.stopping and keeper_ok:
+                ctx = LaneCtx(
+                    "W4",
+                    len(gpus),
+                    len(gpus),
+                    self.node,
+                    self.left(),
+                    self.tmp_free_gb(),
+                )
+
+                def choose(ctx: LaneCtx = ctx) -> Task | None:
+                    return pick(self.b.ready(self.load()), ctx)
+
+                t = self.persist("w4", choose)
+                if t is None:
+                    break
+                keeper_ok = self.run_multi_task(t, nodes, gpus)
+            if self.stopping or self.left() <= self.f("STOP_MARGIN_S"):
+                return
+            if keeper_ok:  # a closing file of an earlier split must not stop lane 1
+                self.persist("closing", lambda: closing.unlink(missing_ok=True))
+                req = self.request_launch("lane", [nodes[1]], {"lane": 1})
+                keeper_ok = self.wait_started(req)
+            if not keeper_ok:
+                self.event("W4 split without lane 1 (keeper down): node 1 idle")
+            self.event("W4: no W4 task ready, two W2 lanes")
+            merge = self.run_lane(
+                "W2",
+                gpus,
+                allow_reexec=False,
+                peer=1 if keeper_ok else None,
+                w4=keeper_ok,
+            )
+            if merge is None:
+                self.persist("closing", close)
+            while keeper_ok and self.peer_alive(1) and self.left() > 60:
+                self.sleep(10)
+            if merge is None or self.stopping:
+                return
+            self.event(f"W4: lanes merged back, W4 again for {merge}")
 
     def run_multi_task(self, t: Task, nodes: list[str], gpus: list[str]) -> bool:
         """Run a W4 task on both nodes; False when the keeper never launched it."""

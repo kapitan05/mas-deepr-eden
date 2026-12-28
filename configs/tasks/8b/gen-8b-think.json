@@ -10,7 +10,8 @@
     "OUT": "runs/gen/v3-think",
     "PROMPTS": "runs/data/prompts_think.jsonl",
     "SFT_OUT": "runs/data/sft-8b-think",
-    "CONC": "24"
+    "CONC": "32",
+    "SERVE_TIMEOUT": "5400"
   },
   "requires": [
     "runs/probes/teacher-think/DONE",

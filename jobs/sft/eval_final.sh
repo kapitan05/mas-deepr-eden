@@ -1,6 +1,6 @@
 #!/bin/bash
 # Final benchmarks for one model (plan Milestone 4): FRAMES 824, ResearchQA
-# 776, HealthBench 1000, SimpleQA 1000. Protocols, metrics and deviations:
+# 776, HealthBench 1000, SimpleQA 1000, SQAv2 100. Protocols, metrics and deviations:
 # src/mas_deepr_eden/sft/eval_final.py. Board task (W1; W2 for TP=2 models):
 #
 #   MODEL_LABEL  required -> runs/eval_final/<MODEL_LABEL>/<bench>/
@@ -8,10 +8,10 @@
 #   MODEL        HF id or weights dir (default: the profile's model)
 #   MODEL_FILE   repo-relative file whose first line is the weights dir / HF id
 #                (e.g. runs/sft/qwen3-4b/FINAL_MODEL), read at start
-#   BENCHES      default "frames research_qa healthbench simpleqa"; a subset runs
+#   BENCHES      default "frames research_qa healthbench simpleqa sqav2"; a subset runs
 #                in parallel with other tasks of the same label (one task per
 #                bench): each task copies only its own benches + logs/<benches>
-#                to and from home, and DONE comes when all four have results
+#                to and from home, and DONE comes when all five have results
 #   CONC         generation concurrency (default 32); JUDGE_CONC (default 64)
 #   LIMIT        first N questions of each set (smoke runs; use their own label)
 #   GEN_SET      extra generate --set KEY=VALUE words (protocol stays logged)
@@ -49,7 +49,7 @@ case "$MODEL" in /*|runs/*) [[ "$MODEL" = /* ]] || MODEL=$REPO/$MODEL
   ls "$MODEL"/*.safetensors > /dev/null 2>&1 || { echo "eval_final: no weights in $MODEL"; exit 1; } ;;
 esac
 
-ALL_BENCHES="frames research_qa healthbench simpleqa"
+ALL_BENCHES="frames research_qa healthbench simpleqa sqav2"
 BENCHES=${BENCHES:-$ALL_BENCHES}
 for b in $BENCHES; do
   case " $ALL_BENCHES " in *" $b "*) ;; *) echo "eval_final: unknown bench '$b'"; exit 2 ;; esac
@@ -153,6 +153,11 @@ if [ ! -s "$SETS_DIR/manifest.json" ]; then
     --benchmarks-dir runs/data/benchmarks --out-dir runs/data/eval_final \
     --tracking-dir runs/data/eval) || exit 1
 fi
+case " $BENCHES " in *" sqav2 "*)   # gated rubric file (runs/data/benchmarks/sqav2)
+  umask 077   # dataset terms: no redistribution -> set, answers, judge logs private
+  [ -s "$SETS_DIR/sqav2.jsonl" ] || (cd "$REPO" && "$PY" -m mas_deepr_eden.sft.eval_final \
+    build-sqav2 --out-dir runs/data/eval_final) || exit 1 ;;
+esac
 if [ -n "${LIMIT:-}" ]; then   # smoke: the first LIMIT questions, own sets dir
   mkdir -p "$OUT/sets"
   for b in $BENCHES; do head -n "$LIMIT" "$SETS_DIR/$b.jsonl" > "$OUT/sets/$b.jsonl"; done

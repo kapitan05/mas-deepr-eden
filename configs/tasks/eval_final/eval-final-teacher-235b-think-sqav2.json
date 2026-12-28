@@ -1,0 +1,26 @@
+{
+  "id": "eval-final-teacher-235b-think-sqav2",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W2",
+  "kind": "eval-final",
+  "priority": 50,
+  "filler": true,
+  "profile": "qwen3-235b-think",
+  "env": {
+    "MODEL_LABEL": "teacher-qwen3-235b-think",
+    "BENCHES": "sqav2",
+    "SERVE_TIMEOUT": "5400"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/data/eval_final/sqav2.jsonl",
+    "runs/eval_final/smoke-sqav2-base-8b-think/DONE"
+  ],
+  "done_marker": "runs/eval_final/teacher-qwen3-235b-think/sqav2/results.json",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 150,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "Final benchmarks, teacher Qwen3-235B-A22B-Thinking-2507-AWQ (TP=2), SQAv2 (100 q). FILLER like the teacher's other benches (user 2026-12-28: teacher on SQAv2 too)."
+}

@@ -13,6 +13,10 @@ missing file leaves its section out (results arrive over days)::
     sft/<run>/{trainer_state.json, train_plan.env, zero_ab.json, resume_test.json}
     sft/<run>/evals/step-N/{metrics.json, graded.json, KEEP,
                             gen/<set>/telemetry/tool_calls.jsonl}
+    eval_final/<model>/<bench>/{results.json, per_question.jsonl}   (thesis.final)
+
+Defaults are the 8B thinking run (gen/v3-think, data/sft-8b-think,
+sft/qwen3-8b-think); the 4B run: ``--run qwen3-4b --gen v2 --data sft``.
 """
 
 import argparse
@@ -23,6 +27,8 @@ from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from mas_deepr_eden.thesis.final import final_section
 
 Row = dict[str, Any]
 EVAL_SETS = ("indomain", "frames", "research_qa")
@@ -312,7 +318,13 @@ def eval_section(sft_dir: Path, epochs_by_step: Mapping[int, float]) -> list[Row
     return rows
 
 
-def collect(root: Path, run: str = "qwen3-4b") -> Row:
+def collect(
+    root: Path,
+    run: str = "qwen3-8b-think",
+    gen: str = "v3-think",
+    data: str = "sft-8b-think",
+    base: str = "base-qwen3-8b-think",
+) -> Row:
     sft_dir = root / "sft" / run
     training = training_section(sft_dir)
     epochs: dict[int, float] = {}
@@ -322,19 +334,25 @@ def collect(root: Path, run: str = "qwen3-4b") -> Row:
     return {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "run": run,
-        "data": data_section(root / "gen" / "v2", root / "data" / "sft"),
+        "data": data_section(root / "gen" / gen, root / "data" / data),
         "training": training,
         "evals": eval_section(sft_dir, epochs),
+        "final": final_section(root / "eval_final", base),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--run", default="qwen3-4b")
+    parser.add_argument("--run", default="qwen3-8b-think")
+    parser.add_argument("--gen", default="v3-think", help="gen/<GEN> under --root")
+    parser.add_argument("--data", default="sft-8b-think", help="data/<DATA>")
+    parser.add_argument(
+        "--base", default="base-qwen3-8b-think", help="eval_final label"
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    result = collect(args.root, args.run)
+    result = collect(args.root, args.run, args.gen, args.data, args.base)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1) + "\n")
     print(
@@ -343,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
                 "data": sorted(result["data"]),
                 "training": sorted(result["training"]),
                 "evals": [r["label"] for r in result["evals"]],
+                "final": sorted(result["final"]["models"]),
             }
         )
     )
