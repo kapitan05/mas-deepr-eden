@@ -334,3 +334,14 @@ def test_resumable_checkpoints_need_both_states(tmp_path: Path) -> None:
     ]
     assert trained_steps(tmp_path) == 20
     assert EXIT_STOPPED == 75
+
+
+def test_model_dtype_follows_memory_mode(tmp_path: Path) -> None:
+    full = RunnerConfig.from_env(_env(tmp_path))
+    lora = RunnerConfig.from_env(_env(tmp_path, GRPO_MEMORY_MODE="lora"))
+    forced = RunnerConfig.from_env(
+        _env(tmp_path, GRPO_MEMORY_MODE="lora", GRPO_DTYPE="float32")
+    )
+    assert full.model_dtype() == "float32"
+    assert lora.model_dtype() == "bfloat16"
+    assert forced.model_dtype() == "float32"

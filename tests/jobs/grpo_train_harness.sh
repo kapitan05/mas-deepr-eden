@@ -51,6 +51,7 @@ fi
 args=("$@"); port=""
 for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --port ] && port=${args[$((i + 1))]}; done
 echo "gpu=${CUDA_VISIBLE_DEVICES:-} args=$*" >> "$STUB_LOG/served.txt"
+[ -n "${STUB_VLLM_DIE_S:-}" ] && exec timeout "$STUB_VLLM_DIE_S" python3 "$HOME/stub/server.py" "$port"
 exec python3 "$HOME/stub/server.py" "$port"
 EOF
 cat > "$STUB/accelerate" <<'EOF'
@@ -74,7 +75,8 @@ def note(s):
     with log.open("a") as f: f.write(s + "\n")
 note(f"start={start} out={out} url={os.environ.get('GRPO_VLLM_URL')} model={os.environ['GRPO_MODEL']} "
      f"profile={os.environ.get('GRPO_PROFILE')} ctx={os.environ.get('MAS_CONTEXT_WINDOW_TOKENS')} "
-     f"mcp={os.environ.get('MAS_MCP_SERVER_URL', '')[:16]}")
+     f"mcp={os.environ.get('MAS_MCP_SERVER_URL', '')[:16]} gpus={os.environ.get('CUDA_VISIBLE_DEVICES')} "
+     f"mode={os.environ.get('GRPO_MEMORY_MODE')} nl={os.environ.get('GRPO_N_LEARNERS')}")
 def save(step):
     c = out / f"checkpoint-{step}"; c.mkdir(parents=True, exist_ok=True)
     (c / "model.safetensors").write_text(f"w{step}"); (c / "config.json").write_text("{}")
@@ -137,6 +139,16 @@ run_pair() {  # run_pair TAG [ENV...]: both ranks; sets RC0 RC1
   done
 }
 wait_pair() { wait "${PID[0]}"; RC0=$?; wait "${PID[1]}"; RC1=$?; }
+run_single() {  # run_single TAG [ENV...]: one W2 node (2 GPUs); sets SPID
+  local tag=$1; shift
+  JOB=$((JOB + 1))
+  env SLURM_JOB_ID=$JOB TASK_NODE_RANK=0 TASK_NNODES=1 TASK_ATTEMPT=1 CUDA_VISIBLE_DEVICES=0,1 \
+    TASK_LOCAL="$T/local-s-$JOB" NODE_OUT="$T/nodeS" \
+    GRPO_RUN=grpo-h GRPO_MODEL=Qwen/Qwen3-8B GRPO_PROMPTS="$P" \
+    GRPO_MAX_STEPS="${MAXS:-4}" GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 "$@" \
+    bash "$SRC/jobs/grpo/train_grpo.sh" > "$T/$tag.log" 2>&1 &
+  SPID=$!
+}
 H=$R/runs/grpo/grpo-h
 NODE_DIR=("$T/nodeA" "$T/nodeB")
 
@@ -246,6 +258,41 @@ rm -rf "$H" "$T"/nodeA "$T"/nodeB; mkdir -p "$R/runs/sft/empty"
 run_pair t12 GRPO_MODEL=runs/sft/empty; wait_pair
 check "12: no weights -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
 check "12: reason logged" grep -q "no weights in $R/runs/sft/empty" "$H/events.log"
+
+# 13. W2 single node: vLLM DP=1 on gpu 0 (localhost url), learner on gpu 1 (1 process, lora)
+rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/train.txt"; : > "$STUB_LOG/served.txt"; : > "$STUB_LOG/accelerate.txt"
+run_single t13; wait "$SPID"; RC=$?
+check "13: W2 rc 0 (got $RC)" [ "$RC" = 0 ]
+check "13: role single" grep -q "role=single (vLLM gpu 0, learner gpu 1" "$T/t13.log"
+check "13: vLLM on gpu 0, DP=1" grep -q -- "^gpu=0 args=serve Qwen/Qwen3-8B .*--data-parallel-size 1 " "$STUB_LOG/served.txt"
+check "13: learner gpu 1, lora, 1 learner, local url" grep -q "url=http://127.0.0.1:[0-9]* .* gpus=1 mode=lora nl=1" "$STUB_LOG/train.txt"
+check "13: accelerate 1 process, no multi_gpu" grep -q -- "--num_processes 1 --main_process_port [0-9]* --mixed_precision bf16 -m" "$STUB_LOG/accelerate.txt"
+check "13: DONE + eval export" test -f "$H/DONE" -a -f "$H/evals/step-4/READY"
+check "13: servers stopped" bash -c "! pgrep -f '[s]tub/server.py' >/dev/null"
+
+# 14. W2: vLLM dies mid-run -> learner stopped (saves) -> failure, not a silent 75
+rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/train.txt"
+MAXS=400 run_single t14 STUB_STEP_S=0.5 STUB_VLLM_DIE_S=30; wait "$SPID"; RC=$?
+check "14: vLLM death -> rc 1 (got $RC)" [ "$RC" = 1 ]
+check "14: reason logged" grep -q "vLLM died (step [0-9]* saved)" "$H/events.log"
+check "14: learner saved before exit" bash -c "ls -d '$T'/nodeS/checkpoint-* >/dev/null 2>&1"
+
+# 15. W2: USR1 -> 75, then the next W2 job resumes and finishes
+rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/train.txt"
+MAXS=40 run_single t15 STUB_STEP_S=0.5
+for _ in $(seq 120); do [ -f "$T/nodeS/status.json" ] && break; sleep 0.5; done
+sleep 2; kill -USR1 "$SPID"; wait "$SPID"; RC=$?
+check "15: stop -> rc 75 (got $RC)" [ "$RC" = 75 ]
+STOPPED=$(sed -n 's/^stopped=//p' "$STUB_LOG/train.txt")
+: > "$STUB_LOG/train.txt"
+MAXS=40 run_single t15b; wait "$SPID"; RC=$?
+check "15b: resume rc 0 (got $RC)" [ "$RC" = 0 ]
+check "15b: resumed from step $STOPPED" grep -q "^start=$STOPPED " "$STUB_LOG/train.txt"
+
+# 16. W2 with one visible GPU -> failure
+rm -rf "$H" "$T/nodeS"
+run_single t16 CUDA_VISIBLE_DEVICES=0; wait "$SPID"; RC=$?
+check "16: one GPU -> rc 1 (got $RC)" [ "$RC" = 1 ]
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL OK"; else echo "$FAILS FAILED"; fi

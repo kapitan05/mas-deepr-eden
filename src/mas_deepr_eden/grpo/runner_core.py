@@ -89,7 +89,9 @@ class RunnerConfig(BaseModel):
     # memory / parallelism (Gate A picks; see jobs/grpo/spikes)
     memory_mode: MemoryMode = "fsdp2"
     n_learners: int = Field(default=2, ge=1)
-    dtype: Literal["bfloat16", "float32"] = "float32"  # master weights
+    # master weights; None = float32 (full-weight modes: bf16 updates at lr 1e-6
+    # round away), bfloat16 for lora (frozen base; PEFT keeps adapters fp32)
+    dtype: Literal["bfloat16", "float32"] | None = None
     gradient_checkpointing: bool = True
     # rollouts
     # whole pipeline run / one LLM call through the bridge (waits on vLLM)
@@ -145,6 +147,11 @@ class RunnerConfig(BaseModel):
         if unknown:
             raise ValueError(f"unknown GRPO_* settings: {', '.join(sorted(unknown))}")
         return cls.model_validate(raw)
+
+    def model_dtype(self) -> str:
+        if self.dtype is not None:
+            return self.dtype
+        return "bfloat16" if self.memory_mode == "lora" else "float32"
 
     def sampling(self, profile: ModelProfile) -> dict[str, Any]:
         """Per-turn sampling for TRL (profile values unless overridden)."""
@@ -510,7 +517,7 @@ def async_grpo_kwargs(
         "max_concurrent_rollouts": cfg.max_concurrent_rollouts,
         "epsilon": cfg.epsilon,
         "score_centering": False,
-        "dtype": cfg.dtype,
+        "dtype": cfg.model_dtype(),
         "gradient_checkpointing": cfg.gradient_checkpointing,
         "bf16": True,
         "logging_steps": 1,

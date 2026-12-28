@@ -1,9 +1,13 @@
 #!/bin/bash
-# Production GRPO board task (Milestone 3.4): W4 = 2 nodes x 2 GPUs.
+# Production GRPO board task (Milestone 3.4).
+# W4 = 2 nodes x 2 GPUs:
 #   policy node : vLLM serving the policy (DP=2) + NCCL weight-sync endpoint
 #   learner node: TRL AsyncGRPOTrainer on 2 GPUs (mas_deepr_eden.grpo.trl_train),
 #                 MCP tool server (+ stall watchdog), the multi-agent rollouts
-# Runs on both nodes (queue/worker.py run_multi: TASK_NODE_RANK, TASK_NNODES).
+# W2 = 1 node x 2 GPUs (TASK_NNODES=1): vLLM (DP=1) on the first GPU, the learner
+#   on the second (1 process; default GRPO_MEMORY_MODE=lora: an 8B full-weight
+#   fp32 optimizer state does not fit one 96 GB GPU). Merged-weight sync.
+# W4 runs on both nodes (queue/worker.py run_multi: TASK_NODE_RANK, TASK_NNODES).
 # Roles are agreed at start: the node holding the newer local checkpoint
 # trains (an 8B checkpoint with optimizer state is ~80 GB: never move it when
 # not needed); on a tie rank 1 trains. Resumable across W4 jobs:
@@ -76,7 +80,7 @@ if [ -f "$HOME_OUT/DONE" ]; then
   say "$HOME_OUT/DONE exists: nothing to do"
   exit 0
 fi
-[ "$NNODES" = 2 ] || fail "needs a W4 task (2 nodes), got TASK_NNODES=$NNODES"
+case "$NNODES" in 1|2) ;; *) fail "needs TASK_NNODES 1 (W2) or 2 (W4), got $NNODES" ;; esac
 if [ -n "${GRPO_MODEL_FILE:-}" ]; then
   MF=$(repo_path "$GRPO_MODEL_FILE")
   [ -s "$MF" ] || { say "GRPO_MODEL_FILE $MF missing: not ready"; touch "$RDV/fail"; exit 75; }
@@ -103,16 +107,27 @@ local_step() {
   echo "$best"
 }
 MY_STEP=$(local_step)
-echo "$MY_STEP $(hostname)" > "$RDV/ckpt.$RANK.tmp" && mv "$RDV/ckpt.$RANK.tmp" "$RDV/ckpt.$RANK"
-OTHER=$((1 - RANK))
-wait_rdv "$RDV/ckpt.$OTHER" 900 || fail "peer rank $OTHER never reported"
-OTHER_STEP=$(awk '{print $1}' "$RDV/ckpt.$OTHER")
-if [ "$MY_STEP" -gt "$OTHER_STEP" ] || { [ "$MY_STEP" = "$OTHER_STEP" ] && [ "$RANK" = 1 ]; }; then
-  ROLE=learner
+GPU_LIST=${CUDA_VISIBLE_DEVICES:-0,1}
+if [ "$NNODES" = 1 ]; then
+  ROLE=single
+  POLICY_GPUS=${GPU_LIST%%,*}; LEARNER_GPUS=${GPU_LIST#*,}
+  [ "$POLICY_GPUS" != "$LEARNER_GPUS" ] || fail "W2 layout needs 2 GPUs, got '$GPU_LIST'"
+  POLICY_DP=1; NPROC=1
+  export GRPO_N_LEARNERS=1 GRPO_MEMORY_MODE=${GRPO_MEMORY_MODE:-lora}
+  say "role=single (vLLM gpu $POLICY_GPUS, learner gpu $LEARNER_GPUS, local ckpt step $MY_STEP)"
 else
-  ROLE=policy
+  POLICY_GPUS=$GPU_LIST; LEARNER_GPUS=$GPU_LIST; POLICY_DP=2; NPROC=2
+  echo "$MY_STEP $(hostname)" > "$RDV/ckpt.$RANK.tmp" && mv "$RDV/ckpt.$RANK.tmp" "$RDV/ckpt.$RANK"
+  OTHER=$((1 - RANK))
+  wait_rdv "$RDV/ckpt.$OTHER" 900 || fail "peer rank $OTHER never reported"
+  OTHER_STEP=$(awk '{print $1}' "$RDV/ckpt.$OTHER")
+  if [ "$MY_STEP" -gt "$OTHER_STEP" ] || { [ "$MY_STEP" = "$OTHER_STEP" ] && [ "$RANK" = 1 ]; }; then
+    ROLE=learner
+  else
+    ROLE=policy
+  fi
+  say "role=$ROLE (local ckpt step $MY_STEP, peer $OTHER_STEP)"
 fi
-say "role=$ROLE (local ckpt step $MY_STEP, peer $OTHER_STEP)"
 
 # -- 2. environment (same on both nodes; proven in jobs/grpo/run.sh) -------------------
 load_profile_vars "$GRPO_PROFILE" || fail "bad profile $GRPO_PROFILE"
@@ -130,13 +145,15 @@ nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu --format=csv,
   -l 30 > "$LOGP-gpu-$ROLE.csv" 2>/dev/null &
 PIDS+=($!)
 
-# -- 3a. policy node --------------------------------------------------------------------
-if [ "$ROLE" = policy ]; then
+# -- 3a. policy server (W4: policy node, both GPUs; W2: first GPU) ---------------------
+VP=""
+start_policy() {  # -> VP (pid), $RDV/url
+  local P host
   "$VENV/bin/vllm" serve --help=all 2>/dev/null | grep -q -- "--return-sampling-mask" \
     || fail "vLLM $VLLM_SPEC lacks --return-sampling-mask (TRL top_k/top_p replay)"
   P=$(free_port)
-  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} VLLM_SERVER_DEV_MODE=1 "$VENV/bin/vllm" serve "$GRPO_MODEL" \
-    --host 0.0.0.0 --port "$P" --data-parallel-size 2 --enable-scale-out \
+  CUDA_VISIBLE_DEVICES=$POLICY_GPUS VLLM_SERVER_DEV_MODE=1 "$VENV/bin/vllm" serve "$GRPO_MODEL" \
+    --host 0.0.0.0 --port "$P" --data-parallel-size "$POLICY_DP" --enable-scale-out \
     --weight-transfer-config '{"backend":"nccl"}' \
     --logprobs-mode processed_logprobs --max-logprobs -1 --return-sampling-mask \
     --max-model-len "$MAX_MODEL_LEN" \
@@ -145,8 +162,13 @@ if [ "$ROLE" = policy ]; then
   PIDS+=("$VP")
   wait_http "http://127.0.0.1:$P/health" "$VP" 1800 \
     || { tail -30 "$LOGP-vllm.log"; fail "vLLM did not come up"; }
-  echo "http://$VLLM_HOST_IP:$P" > "$RDV/url.tmp" && mv "$RDV/url.tmp" "$RDV/url"
-  say "vLLM up at $(cat "$RDV/url"); waiting for the learner"
+  host=$VLLM_HOST_IP; [ "$ROLE" = single ] && host=127.0.0.1
+  echo "http://$host:$P" > "$RDV/url.tmp" && mv "$RDV/url.tmp" "$RDV/url"
+  say "vLLM up at $(cat "$RDV/url") (gpus $POLICY_GPUS, dp $POLICY_DP)"
+}
+if [ "$ROLE" = policy ]; then
+  start_policy
+  say "waiting for the learner"
   while :; do
     [ -e "$RDV/done" ] && break
     [ -e "$RDV/fail" ] && { say "learner failed"; exit 1; }
@@ -195,30 +217,40 @@ mirror_all() {  # serialized: the periodic loop and the final call never overlap
   ) 9>"$NODE_OUT/.mirror.lock"
 }
 grpo_start_mcp_with_watchdog "$PY" "$MAS_DIR" "$LOGD" || fail "MCP"
+[ "$ROLE" = single ] && start_policy
 wait_rdv "$RDV/url" 2400 || fail "no vLLM url from the policy node"
 
 export GRPO_VLLM_URL; GRPO_VLLM_URL=$(cat "$RDV/url")
 export GRPO_OUT_DIR=$NODE_OUT GRPO_STOP_FILE=$NODE_OUT/STOP GRPO_PROFILE
 export MAS_CONTEXT_WINDOW_TOKENS=$MAX_MODEL_LEN
 MODE=${GRPO_MEMORY_MODE:-fsdp2}
-ACC=(--num_processes 2 --main_process_port "$(free_port)")
+ACC=(--num_processes "$NPROC" --main_process_port "$(free_port)")
 if [ "$MODE" = fsdp2_offload ]; then
   "$PY" -c "from mas_deepr_eden.grpo.runner_core import fsdp2_accelerate_yaml as y; \
-print(y(num_processes=2, offload_params=True), end='')" > "$NODE_OUT/accelerate_fsdp2.yaml" \
+print(y(num_processes=$NPROC, offload_params=True), end='')" > "$NODE_OUT/accelerate_fsdp2.yaml" \
     || fail "accelerate config"
   ACC+=(--config_file "$NODE_OUT/accelerate_fsdp2.yaml")
-else
+elif [ "$NPROC" -gt 1 ]; then
   ACC+=(--multi_gpu --mixed_precision bf16)
+else
+  ACC+=(--mixed_precision bf16)
 fi
 ( while sleep "$MIRROR_S"; do mirror_all; done ) &
 MIRROR_PID=$!
 PIDS+=("$MIRROR_PID")
-grpo_event "learner start: model=$GRPO_MODEL steps=$GRPO_MAX_STEPS mode=$MODE vllm=$GRPO_VLLM_URL resume_step=$MY_STEP"
-CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1} "$VENV/bin/accelerate" launch "${ACC[@]}" \
+grpo_event "learner start ($ROLE): model=$GRPO_MODEL steps=$GRPO_MAX_STEPS mode=$MODE vllm=$GRPO_VLLM_URL resume_step=$MY_STEP"
+CUDA_VISIBLE_DEVICES=$LEARNER_GPUS "$VENV/bin/accelerate" launch "${ACC[@]}" \
   -m mas_deepr_eden.grpo.trl_train > "$LOGP-learner.log" 2>&1 &
 LP=$!
 PIDS+=("$LP")
 rc=""
+VLLM_DIED=0
+( # W2: the policy server shares this script; a dead server stops the learner
+  while [ -n "$VP" ] && sleep 15; do
+    kill -0 "$VP" 2>/dev/null || { touch "$RDV/vllm_died" "$NODE_OUT/STOP"; exit 0; }
+  done
+) &
+PIDS+=($!)
 while [ -z "$rc" ]; do
   wait "$LP"; r=$?
   kill -0 "$LP" 2>/dev/null || rc=$r   # wait returns early when USR1 arrives
@@ -226,6 +258,7 @@ while [ -z "$rc" ]; do
     say "policy node failed: stopping the learner"; touch "$NODE_OUT/STOP"
   fi
 done
+[ -e "$RDV/vllm_died" ] && { VLLM_DIED=1; tail -30 "$LOGP-vllm.log"; }
 grep -E "^GRPO " "$LOGP-learner.log" | cut -c1-400
 [ "$rc" = 0 ] || [ "$rc" = 75 ] || { grep -v -i warn "$LOGP-learner.log" | tail -40 | cut -c1-300; }
 kill "$MIRROR_PID" 2>/dev/null; wait "$MIRROR_PID" 2>/dev/null
@@ -241,6 +274,7 @@ case "$rc" in
     echo done > "$RDV/done"
     exit 0 ;;
   75)
+    [ "$VLLM_DIED" = 1 ] && fail "vLLM died (step $(_grpo_status_step "$NODE_OUT/status.json") saved)"
     grpo_event "stopped at step $(_grpo_status_step "$NODE_OUT/status.json"): resume next job"
     echo stopped > "$RDV/done"
     exit 75 ;;
