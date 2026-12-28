@@ -1,0 +1,42 @@
+{
+  "id": "grpo-pilot-s2-8b-think",
+  "cmd": "bash jobs/grpo/pilot_task.sh",
+  "priority": 44,
+  "code_rev": "night/grpo-runner",
+  "shape": "W2",
+  "kind": "grpo-pilot",
+  "profile": "qwen3-8b-think",
+  "retries": 1,
+  "timeout_min": 360,
+  "min_left_min": 360,
+  "min_tmp_gb": 110,
+  "cooldown_min": 10,
+  "env": {
+    "GRPO_RUN": "grpo-pilot-s2-8b-think",
+    "GRPO_PROMPTS": "runs/data/rl/rl_prompts_stage2.jsonl",
+    "GRPO_MAX_STEPS": "4",
+    "GRPO_SAVE_STEPS": "2",
+    "GRPO_NUM_GENERATIONS": "8",
+    "GRPO_MEMORY_MODE": "lora",
+    "GRPO_MIRROR_MODE": "full",
+    "GRPO_EVAL_EVERY": "0",
+    "GRPO_TEMPERATURE": "1.0",
+    "GRPO_TOP_P": "1.0",
+    "GRPO_REPORT_TO": "wandb",
+    "GRPO_STAGE": "stage2",
+    "GRPO_JUDGE_MODEL": "gemini-3.1-flash-lite",
+    "GRPO_JUDGE_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "GRPO_JUDGE_API_KEY_ENV": "GEMINI_API_KEY",
+    "GRPO_MAX_JUDGE_COST_USD": "2",
+    "PILOT_FROM_EPOCH": "1",
+    "GRPO_PROMPT_LIMIT": "32",
+    "GRPO_HF_PUSH": "0"
+  },
+  "requires": [
+    "runs/sft/qwen3-8b-think/evals/epoch-1",
+    "runs/grpo/grpo-pilot-s1-8b-think/DONE",
+    "runs/data/rl/rl_prompts_stage2.jsonl"
+  ],
+  "done_marker": "runs/grpo/grpo-pilot-s2-8b-think/DONE",
+  "note": "Plan 2026-12-28: stage-2 pilot on ONE node (W2, LoRA learner) from the SFT epoch-1 export, after the stage-1 pilot: real Gemini judge (gemini-3.1-flash-lite) with evolving rubrics, judge cost cap $2 (production $50), 4 steps on 32 real prompts, W&B. Production stage 2 = W4 fsdp2. Kind grpo-pilot: yields (USR1, resumes from its checkpoint) to SFT taking over this job (YIELD_KINDS)."
+}

@@ -311,6 +311,37 @@ rm -rf "$H" "$T/nodeS"
 run_single t16 CUDA_VISIBLE_DEVICES=0; wait "$SPID"; RC=$?
 check "16: one GPU -> rc 1 (got $RC)" [ "$RC" = 1 ]
 
+# 19. pilot (jobs/grpo/pilot_task.sh, W2): start weights = the SFT export named by
+#     evals/epoch-1; no marker -> 75; after DONE the export is listed, weights deleted
+rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/train.txt"
+pilot() {  # pilot TAG [ENV...]; sets RC
+  local tag=$1; shift
+  JOB=$((JOB + 1))
+  env -u GRPO_MODEL SLURM_JOB_ID=$JOB TASK_NODE_RANK=0 TASK_NNODES=1 TASK_ATTEMPT=1 \
+    CUDA_VISIBLE_DEVICES=0,1 TASK_LOCAL="$T/local-p-$JOB" NODE_OUT="$T/nodeS" \
+    GRPO_RUN=grpo-h GRPO_PROMPTS="$P" GRPO_MAX_STEPS=4 GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 \
+    PILOT_SFT_RUN=q8p "$@" bash "$SRC/jobs/grpo/pilot_task.sh" > "$T/$tag.log" 2>&1
+  RC=$?
+}
+pilot t19a
+check "19a: no epoch marker -> rc 75 (got $RC)" [ "$RC" = 75 ]
+check "19a: nothing started" test ! -e "$H/DONE" -a ! -s "$STUB_LOG/train.txt"
+E1=$R/runs/sft/q8p/evals/step-7; mkdir -p "$E1"; echo w > "$E1/model.safetensors"
+pilot t19x   # marker still missing although the dir exists
+check "19x: dir without marker -> rc 75 (got $RC)" [ "$RC" = 75 ]
+echo 7 > "$R/runs/sft/q8p/evals/epoch-1"
+pilot t19y   # marker, but the export is not READY yet
+check "19y: export not READY -> rc 75 (got $RC)" [ "$RC" = 75 ]
+touch "$E1/READY"
+pilot t19b
+check "19b: pilot rc 0 (got $RC)" [ "$RC" = 0 ]
+check "19b: learner starts from the epoch-1 export" grep -q "model=$E1 " "$STUB_LOG/train.txt"
+check "19b: DONE + export listed" bash -c "test -f $H/DONE && grep -q 'model.safetensors' $H/EXPORT_CHECK.txt"
+check "19b: export weights deleted, READY kept" bash -c "! ls $H/evals/step-4/*.safetensors >/dev/null 2>&1 && test -f $H/evals/step-4/READY"
+check "19b: SFT export untouched" test -f "$E1/model.safetensors"
+pilot t19c PILOT_KEEP_WEIGHTS=1   # DONE already: nothing to do, rc 0
+check "19c: rerun after DONE -> rc 0 (got $RC)" [ "$RC" = 0 ]
+
 # 18. HF backup: pushed by default when token + repo set; GRPO_HF_PUSH=0 (smokes) pushes nothing
 rm -rf "$H" "$T/nodeS"; : > "$STUB_LOG/hf.txt"
 run_single t18 HF_TOKEN=fake HF_BACKUP_REPO=own/runs; wait "$SPID"; RC=$?
