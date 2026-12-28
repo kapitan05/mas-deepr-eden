@@ -105,9 +105,14 @@ run_compare() {
   local log="$OUT_HOME/${mode}-cmp-${tag}.log"
   CUDA_VISIBLE_DEVICES=0 URL="$url" SERVED="$MODEL" REF="$ref" TAG="$tag" \
     STATE="$OUT_HOME/$mode" PROMPTS="$PROMPTS" REPLICAS="$N_VLLM" \
-    timeout 600 python "$SRC/jobs/diag/compare.py" > "$log" 2>&1 \
-    || { say "[$mode] compare $tag failed"; tail -20 "$log" | cut -c1-300; }
+    timeout 600 python "$SRC/jobs/diag/compare.py" > "$log" 2>&1
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    say "[$mode] compare $tag failed (rc=$rc)"
+    tail -20 "$log" | cut -c1-300
+  fi
   grep "^CMP" "$log" || true
+  return "$rc"
 }
 
 if [ "$NODE_RANK" = 0 ]; then
@@ -199,11 +204,16 @@ for mode in $SPIKE_MODES; do
     rc2=0
     CMP_REF=$(python -c "import json; print(json.load(open('$OUT_HOME/$mode/result-$mode.json'))['compare_ref'])" 2>/dev/null || echo "$MODE_OUT/final")
     spike_event "[$mode] p1: compare final ($CMP_REF)"
-    run_compare "$mode" final "$CMP_REF" "$URL1"
-    if grep -q "REPLICAS_MATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
-      SYNC_VERDICT="REPLICAS_MATCH"
-    elif grep -q "REPLICAS_MISMATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
-      SYNC_VERDICT="REPLICAS_MISMATCH"
+    if run_compare "$mode" final "$CMP_REF" "$URL1"; then
+      if grep -q "REPLICAS_MATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
+        SYNC_VERDICT="REPLICAS_MATCH"
+      elif grep -q "REPLICAS_MISMATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
+        SYNC_VERDICT="REPLICAS_MISMATCH"
+      else
+        SYNC_VERDICT="COMPARE_NO_VERDICT"
+      fi
+    else
+      SYNC_VERDICT="COMPARE_FAILED"
     fi
     if [ -z "$BEST_MODE" ] || [ "$SYNC_VERDICT" = "REPLICAS_MATCH" ]; then
       BEST_MODE=$mode
@@ -227,11 +237,16 @@ for mode in $SPIKE_MODES; do
         ANY_RESUME_OK=1
         CMP_REF=$(python -c "import json; print(json.load(open('$OUT_HOME/$mode/result-$mode.json'))['compare_ref'])" 2>/dev/null || echo "$MODE_OUT/final")
         spike_event "[$mode] p2: compare final ($CMP_REF)"
-        run_compare "$mode" final "$CMP_REF" "$URL2"
-        if grep -q "REPLICAS_MATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
-          SYNC_VERDICT="REPLICAS_MATCH"
-        elif grep -q "REPLICAS_MISMATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
-          SYNC_VERDICT="REPLICAS_MISMATCH"
+        if run_compare "$mode" final "$CMP_REF" "$URL2"; then
+          if grep -q "REPLICAS_MATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
+            SYNC_VERDICT="REPLICAS_MATCH"
+          elif grep -q "REPLICAS_MISMATCH" "$OUT_HOME/${mode}-cmp-final.log" 2>/dev/null; then
+            SYNC_VERDICT="REPLICAS_MISMATCH"
+          else
+            SYNC_VERDICT="COMPARE_NO_VERDICT"
+          fi
+        else
+          SYNC_VERDICT="COMPARE_FAILED"
         fi
         if [ -z "$BEST_MODE" ] || [ "$SYNC_VERDICT" = "REPLICAS_MATCH" ]; then
           BEST_MODE=$mode
@@ -279,6 +294,14 @@ stop_gpu_monitor
 cp "$GPU_CSV" "$OUT_HOME/gpu-node1.csv" 2>/dev/null || true
 rdv_wait "$RDV/node0_gpu_copied" 120 || true
 
+BEST_SYNC_S=""
+if [ -n "$BEST_MODE" ]; then
+  BEST_SYNC_S=$(python -c "import json; v=json.load(open('$OUT_HOME/$BEST_MODE/result-$BEST_MODE.json')).get('sync_seconds'); print('' if v is None else v)" 2>/dev/null || true)
+  if [ -z "$BEST_SYNC_S" ] && [ -f "$OUT_HOME/${BEST_MODE}-p2-learner.log" ]; then
+    BEST_SYNC_S=$(PYTHONPATH="$SRC/src" python -m mas_deepr_eden.grpo.spike_utils parse-sync-seconds --log "$OUT_HOME/${BEST_MODE}-p2-learner.log" 2>/dev/null || true)
+  fi
+fi
+
 SUM_ARGS=(
   --engine trl
   --model "$MODEL"
@@ -294,18 +317,19 @@ SUM_ARGS=(
   --wandb-group "spike-trl-${SLURM_JOB_ID:-manual}"
   --out "$OUT_HOME/summary.json"
 )
+[ -n "$BEST_SYNC_S" ] && SUM_ARGS+=(--sync-seconds "$BEST_SYNC_S")
 [ "$ANY_TRAIN_OK" = 1 ] && SUM_ARGS+=(--train-ok)
 [ "$ANY_RESUME_OK" = 1 ] && SUM_ARGS+=(--resume-ok)
 
 echo "=== SPIKE TRL SUMMARY ==="
 PYTHONPATH="$SRC/src" python -m mas_deepr_eden.grpo.spike_utils write-summary "${SUM_ARGS[@]}" || true
 
-if [ -n "$BEST_MODE" ] && [ "$BEST_SYNC" != "REPLICAS_MISMATCH" ]; then
+if spike_gate_a_passed python "$OUT_HOME/summary.json"; then
   touch "$OUT_HOME/DONE"
   spike_event "PASS ($BEST_MODE sync=$BEST_SYNC) -> $OUT_HOME/DONE"
   spike_hf_backup python "$OUT_HOME" "grpo/spikes/trl"
   exit 0
 fi
-spike_event "FAIL: no TRL 8B mode passed cleanly"
+spike_event "FAIL: Gate A did not pass (mode=${BEST_MODE:-failed} sync=$BEST_SYNC; see summary.json)"
 spike_hf_backup python "$OUT_HOME" "grpo/spikes/trl"
 exit 1

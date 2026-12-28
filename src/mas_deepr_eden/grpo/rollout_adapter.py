@@ -149,8 +149,13 @@ def build_training_examples(
         if drop_zero_std_groups and grp.reward_result.zero_std:
             dropped_zero_std += 1
             continue
-        for ro, adv in zip(grp.rollouts, grp.reward_result.advantages, strict=True):
+        vmask = grp.reward_result.valid_mask
+        for idx, (ro, adv) in enumerate(
+            zip(grp.rollouts, grp.reward_result.advantages, strict=True)
+        ):
             if ro.error:
+                continue
+            if vmask and idx < len(vmask) and not vmask[idx]:
                 continue
             for seq in ro.role_sequences:
                 if not seq.output_ids:
@@ -281,7 +286,15 @@ def aggregate_step_metrics(
     n_ro = max(1, len(all_rollouts))
     n_grp = max(1, len(groups))
 
-    rewards = [r for g in groups for r in g.reward_result.rewards]
+    rewards: list[float] = []
+    for g in groups:
+        vmask = g.reward_result.valid_mask
+        if vmask and len(vmask) == len(g.reward_result.rewards):
+            rewards.extend(
+                r for r, ok in zip(g.reward_result.rewards, vmask, strict=True) if ok
+            )
+        else:
+            rewards.extend(g.reward_result.rewards)
     role_tokens: dict[str, list[int]] = defaultdict(list)
     role_think_chars: dict[str, list[int]] = defaultdict(list)
     role_think_turns: dict[str, int] = defaultdict(int)
@@ -366,7 +379,7 @@ def aggregate_step_metrics(
                 100.0 * role_invalid[role] / rcalls, 2
             )
 
-    # Aggregate judge & rubric metrics across groups (latest totals + step sums).
+    # Aggregate per-group rubric, reward-breakdown, and judge metrics across ALL groups.
     new_pos = sum(g.reward_result.new_pos_rubrics for g in groups)
     new_neg = sum(g.reward_result.new_neg_rubrics for g in groups)
     pruned = sum(g.reward_result.pruned_rubrics for g in groups)
@@ -374,11 +387,111 @@ def aggregate_step_metrics(
     metrics["rubrics/new_neg_step"] = float(new_neg)
     metrics["rubrics/pruned_step"] = float(pruned)
 
-    if groups:
-        last_m = groups[-1].reward_result.metrics
-        for k, v in last_m.items():
-            if k.startswith(("judge/", "rubrics/")) and k not in metrics:
-                metrics[k] = v
+    _sum_keys = ("rubrics/new_pos", "rubrics/new_neg", "rubrics/pruned")
+    _mean_keys = (
+        "rubrics/kept_evolving",
+        "reward/base_mean",
+        "reward/penalty_mean",
+        "reward/short_em",
+        "reward/short_f1",
+        "reward/persistent_mean",
+        "reward/evolving_mean",
+        "reward/unseen_url_rate",
+    )
+    _judge_monotonic_keys = (
+        "judge/calls",
+        "judge/cache_hits",
+        "judge/errors",
+        "judge/parse_failures",
+        "judge/input_tokens",
+        "judge/cached_input_tokens",
+        "judge/output_tokens",
+        "judge/cost_usd",
+    )
+    _buffer_snapshot_keys = (
+        "rubrics/queries",
+        "rubrics/persistent_total",
+        "rubrics/active_total",
+        "rubrics/active_mean",
+        "rubrics/inactive_total",
+    )
+
+    for key in _sum_keys:
+        vals = [
+            float(g.reward_result.metrics[key])
+            for g in groups
+            if key in g.reward_result.metrics
+        ]
+        if vals:
+            metrics[key] = round(sum(vals), 4)
+
+    for key in _mean_keys:
+        vals = [
+            float(g.reward_result.metrics[key])
+            for g in groups
+            if key in g.reward_result.metrics
+        ]
+        if vals:
+            metrics[key] = round(statistics.fmean(vals), 4)
+
+    # Latest cumulative RubricBuffer snapshot across all groups (handles mixed
+    # steps whose last group is short_form and carries no rubric buffer stats).
+    buf_groups = [
+        g.reward_result.metrics
+        for g in groups
+        if any(k in g.reward_result.metrics for k in _buffer_snapshot_keys)
+    ]
+    if buf_groups:
+        latest_buf = max(
+            buf_groups,
+            key=lambda m: (
+                float(m.get("rubrics/queries", 0.0)),
+                float(m.get("rubrics/active_total", 0.0))
+                + float(m.get("rubrics/inactive_total", 0.0)),
+            ),
+        )
+        for key in _buffer_snapshot_keys:
+            if key in latest_buf:
+                metrics[key] = float(latest_buf[key])
+
+    # Monotonic cumulative JudgeTelemetry counters: take max across all groups
+    # (immune to out-of-order async completion and last-group omission without
+    # double-counting a shared JudgeTelemetry).
+    for key in _judge_monotonic_keys:
+        vals = [
+            float(g.reward_result.metrics[key])
+            for g in groups
+            if key in g.reward_result.metrics
+        ]
+        if vals:
+            metrics[key] = max(vals)
+
+    if "judge/calls" in metrics or "judge/cache_hits" in metrics:
+        j_calls = metrics.get("judge/calls", 0.0)
+        j_hits = metrics.get("judge/cache_hits", 0.0)
+        tot = j_calls + j_hits
+        metrics["judge/cache_hit_pct"] = (
+            round(100.0 * j_hits / tot, 2) if tot > 0 else 0.0
+        )
+    else:
+        pct_vals = [
+            float(g.reward_result.metrics["judge/cache_hit_pct"])
+            for g in groups
+            if "judge/cache_hit_pct" in g.reward_result.metrics
+        ]
+        if pct_vals:
+            metrics["judge/cache_hit_pct"] = round(statistics.fmean(pct_vals), 2)
+
+    lat_vals = [
+        float(g.reward_result.metrics["judge/latency_s_mean"])
+        for g in groups
+        if "judge/latency_s_mean" in g.reward_result.metrics
+    ]
+    if lat_vals:
+        pos_lat = [v for v in lat_vals if v > 0.0]
+        metrics["judge/latency_s_mean"] = round(
+            statistics.fmean(pos_lat or lat_vals), 3
+        )
 
     if batch_stats:
         metrics.update(batch_stats)
@@ -473,6 +586,8 @@ class MasRolloutAdapter:
         repo_root: Path | None = None,
         max_concurrent_rollouts: int = 16,
         memory: str | None = None,
+        rollout_timeout_s: float = 300.0,
+        http_timeout_s: float = 180.0,
     ) -> None:
         from mas_deepr.agents.topology import (  # type: ignore[import-untyped, unused-ignore]
             build_pipeline,
@@ -490,11 +605,18 @@ class MasRolloutAdapter:
         )
         from openai import AsyncOpenAI
 
+        from mas_deepr_eden.sft import mcp_patch
+
+        # Isolate MCP sessions per tool call before any rollout (jobs 2068687/88).
+        mcp_patch.apply()
+
         self.profile = profile
         self.reward_engine = reward_engine
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._sem = asyncio.Semaphore(max(1, max_concurrent_rollouts))
+        self.rollout_timeout_s = float(rollout_timeout_s)
+        self.http_timeout_s = float(http_timeout_s)
         self.memory = memory or profile.memory
         get_memory_strategy(self.memory)  # fail fast on unknown memory key
 
@@ -523,6 +645,8 @@ class MasRolloutAdapter:
             chat_template=chat_template,
         )
 
+        http_timeout = httpx.Timeout(self.http_timeout_s)
+
         def _bridged_client(
             *, api_key: str, base_url: str | None, settings: Any
         ) -> Any:
@@ -530,11 +654,13 @@ class MasRolloutAdapter:
                 api_key="bridge",
                 base_url="http://bridge/v1",
                 max_retries=0,
-                http_client=httpx.AsyncClient(transport=self.transport, timeout=None),
+                http_client=httpx.AsyncClient(
+                    transport=self.transport, timeout=http_timeout
+                ),
             )
 
         factory._build_async_client = _bridged_client
-        settings = Settings()
+        settings = Settings(context_window_tokens=profile.max_model_len)
         spec = ModelSpec(
             key="policy",
             model_id=profile.model_id,
@@ -547,6 +673,7 @@ class MasRolloutAdapter:
             self.state_dir / "telemetry.jsonl", run_id="grpo", phase="rl"
         )
         self.pipeline = build_pipeline(spec=spec, settings=settings, tracker=tracker)
+        self.settings = settings
         self.max_tool_calls = settings.max_tool_calls_per_query
 
     def close(self) -> None:
@@ -571,16 +698,22 @@ class MasRolloutAdapter:
         async with self._sem:
             with collect_rollout_trace() as trace:
                 try:
-                    result = await run_pipeline(
-                        self.pipeline,
-                        item.prompt,
-                        question_id=qid,
-                        max_tool_calls_per_query=self.max_tool_calls,
-                        memory=get_memory_strategy(self.memory),
-                        answer_mode=item.kind,
-                    )
+                    async with asyncio.timeout(self.rollout_timeout_s):
+                        result = await run_pipeline(
+                            self.pipeline,
+                            item.prompt,
+                            question_id=qid,
+                            max_tool_calls_per_query=self.max_tool_calls,
+                            memory=get_memory_strategy(self.memory),
+                            answer_mode=item.kind,
+                        )
                     final_answer = str(result.final_answer or "")
                     sub_qs = len(result.sub_questions)
+                except TimeoutError:
+                    err_msg = (
+                        f"TimeoutError: rollout exceeded {self.rollout_timeout_s:g}s"
+                    )
+                    logger.warning("rollout %s timed out: %s", qid, err_msg)
                 except Exception as exc:
                     err_msg = f"{type(exc).__name__}: {exc}"
                     logger.warning("rollout %s failed: %s", qid, err_msg)

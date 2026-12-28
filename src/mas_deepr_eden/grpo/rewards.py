@@ -37,12 +37,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import statistics
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -375,6 +376,96 @@ def build_chat_completion_kwargs(
     return kwargs
 
 
+def _parse_single_score(raw: str) -> float | None:
+    """Parse ``{"score": 0..2}`` -> normalized ``[0.0, 1.0]``, or ``None``."""
+    obj = extract_json_object(raw)
+    if obj is None or "score" not in obj:
+        return None
+    val = obj["score"]
+    if isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(num) or math.isinf(num):
+        return None
+    return max(0.0, min(1.0, num / 2.0))
+
+
+def _parse_batch_scores(raw: str, expected_count: int) -> list[float] | None:
+    """Parse ``{"scores": [{"index": i, "score": x}, ...]}`` for all criteria."""
+    obj = extract_json_object(raw)
+    items = obj.get("scores") if isinstance(obj, dict) else None
+    if not isinstance(items, list):
+        return None
+    by_idx: dict[int, float] = {}
+    for entry in items:
+        if not (isinstance(entry, dict) and "index" in entry and "score" in entry):
+            continue
+        raw_idx, raw_score = entry["index"], entry["score"]
+        if isinstance(raw_idx, bool) or isinstance(raw_score, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+            num = float(raw_score)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(num) or math.isinf(num):
+            continue
+        if 0 <= idx < expected_count:
+            by_idx[idx] = max(0.0, min(1.0, num / 2.0))
+    if len(by_idx) != expected_count:
+        return None
+    return [by_idx[i] for i in range(expected_count)]
+
+
+def _parse_semantic_equiv(raw: str) -> bool | None:
+    """Parse ``{"equivalent": true|false}`` -> ``bool``, or ``None``."""
+    obj = extract_json_object(raw)
+    if obj is None or not isinstance(obj.get("equivalent"), bool):
+        return None
+    return bool(obj["equivalent"])
+
+
+def _parse_evolving_rubrics(
+    raw: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Parse evolving-rubric generation JSON object, or ``None``."""
+    obj = extract_json_object(raw)
+    if not isinstance(obj, dict):
+        return None
+    pos = obj.get("positive_rubrics")
+    neg = obj.get("negative_rubrics")
+    if pos is not None and not isinstance(pos, list):
+        return None
+    if neg is not None and not isinstance(neg, list):
+        return None
+    if pos is None and neg is None:
+        return None
+    return (
+        [r for r in (pos or []) if isinstance(r, dict)],
+        [r for r in (neg or []) if isinstance(r, dict)],
+    )
+
+
+def _default_cache_validator(system_prompt: str, raw: str) -> bool:
+    """Only cache responses that match the prompt's expected parsed schema."""
+    if system_prompt == RUBRIC_SCORING_PROMPT:
+        return _parse_single_score(raw) is not None
+    if system_prompt == SHORT_SEMANTIC_JUDGE_PROMPT:
+        return _parse_semantic_equiv(raw) is not None
+    if system_prompt == INSTANCE_WISE_RUBRIC_GENERATION_PROMPT:
+        return _parse_evolving_rubrics(raw) is not None
+    if system_prompt == BATCH_RUBRIC_SCORING_PROMPT:
+        obj = extract_json_object(raw)
+        items = obj.get("scores") if isinstance(obj, dict) else None
+        if not isinstance(items, list) or not items:
+            return False
+        return _parse_batch_scores(raw, len(items)) is not None
+    return _parse_single_score(raw) is not None
+
+
 class OpenAIJudgeClient:
     """Async OpenAI-compatible judge with caching, pacing, retries & cost tracking."""
 
@@ -403,7 +494,11 @@ class OpenAIJudgeClient:
         system_prompt: str,
         user_prompt: str,
         reasoning_effort: ReasoningEffort | None = None,
+        cache_validator: Callable[[str], bool] | None = None,
     ) -> str:
+        validator = cache_validator or (
+            lambda raw: _default_cache_validator(system_prompt, raw)
+        )
         eff = (
             (reasoning_effort or self.config.reasoning_effort)
             if is_reasoning_model(self.config.model)
@@ -416,7 +511,7 @@ class OpenAIJudgeClient:
         )
         if self._cache and cache_key:
             cached = self._cache.get(cache_key)
-            if cached is not None:
+            if cached is not None and validator(cached):
                 self.telemetry.cache_hits += 1
                 return cached
 
@@ -428,14 +523,14 @@ class OpenAIJudgeClient:
         )
         t0 = time.monotonic()
         try:
-            async with self._sem:
-                async for attempt in AsyncRetrying(
-                    retry=retry_if_exception(_is_transient_exc),
-                    stop=stop_after_attempt(max(1, self.config.max_retries)),
-                    wait=wait_exponential_jitter(initial=1.0, max=30.0),
-                    reraise=True,
-                ):
-                    with attempt:
+            async for attempt in AsyncRetrying(
+                retry=retry_if_exception(_is_transient_exc),
+                stop=stop_after_attempt(max(1, self.config.max_retries)),
+                wait=wait_exponential_jitter(initial=1.0, max=30.0),
+                reraise=True,
+            ):
+                with attempt:
+                    async with self._sem:
                         resp = await self._client.chat.completions.create(**kwargs)
         except Exception as exc:
             self.telemetry.errors += 1
@@ -466,7 +561,8 @@ class OpenAIJudgeClient:
         content = ""
         if resp.choices:
             content = str(resp.choices[0].message.content or "")
-        if self._cache and cache_key and content:
+        # Only cache responses that actually parse into valid judge outputs.
+        if self._cache and cache_key and content and validator(content):
             self._cache.put(cache_key, content)
         return content
 
@@ -790,22 +886,32 @@ def compute_deterministic_gates(
 def compute_group_advantages(
     rewards: Sequence[float],
     *,
+    valid_mask: Sequence[bool] | None = None,
     ngu_floor_eps: float = 0.0,
 ) -> tuple[list[float], bool]:
-    """GRPO group-normalized advantages: ``(r_i - mean) / std``.
+    """GRPO group-normalized advantages: ``(r_i - mean) / std`` over valid items.
 
-    Returns ``(advantages, is_zero_std)``.
+    Errored or judge-failed rollouts (``valid_mask[i] is False``) are excluded
+    from mean/std and receive ``0.0`` advantage. If fewer than 2 valid rollouts
+    remain or ``stdev <= 1e-8``, returns all-zero advantages and ``zero_std=True``.
     """
     n = len(rewards)
-    if n < 2:
+    mask = [True] * n if valid_mask is None else list(valid_mask)
+    if len(mask) != n:
+        raise ValueError(f"valid_mask length {len(mask)} != rewards length {n}")
+    valid_rewards = [r for r, ok in zip(rewards, mask, strict=True) if ok]
+    if len(valid_rewards) < 2:
         return [0.0] * n, True
-    mean = statistics.fmean(rewards)
-    stdev = statistics.pstdev(rewards)
+    mean = statistics.fmean(valid_rewards)
+    stdev = statistics.pstdev(valid_rewards)
     if stdev <= 1e-8:
         if ngu_floor_eps > 0.0:
             return [0.0] * n, True
         return [0.0] * n, True
-    return [(r - mean) / stdev for r in rewards], False
+    advantages = [
+        (r - mean) / stdev if ok else 0.0 for r, ok in zip(rewards, mask, strict=True)
+    ]
+    return advantages, False
 
 
 # ---------------------------------------------------------------------------
@@ -841,6 +947,8 @@ class GroupRewardResult:
     new_pos_rubrics: int = 0
     new_neg_rubrics: int = 0
     pruned_rubrics: int = 0
+    valid_mask: list[bool] = field(default_factory=list)
+    excluded_count: int = 0
 
 
 def _subsample_responses_for_rubric_gen(
@@ -889,9 +997,31 @@ class PhasedRewardEngine:
         if target is not None:
             self.buffer.save(target)
 
+    async def _call_judge(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        reasoning_effort: ReasoningEffort | None = None,
+        cache_validator: Callable[[str], bool] | None = None,
+    ) -> str:
+        assert self.judge is not None
+        if isinstance(self.judge, OpenAIJudgeClient):
+            return await self.judge.complete(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                reasoning_effort=reasoning_effort,
+                cache_validator=cache_validator,
+            )
+        return await self.judge.complete(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            reasoning_effort=reasoning_effort,
+        )
+
     async def _score_one_criterion(
         self, question: str, response: str, spec: RubricSpec
-    ) -> float:
+    ) -> float | None:
         assert self.judge is not None
         user_prompt = (
             f"<question>{question}</question>\n"
@@ -899,33 +1029,35 @@ class PhasedRewardEngine:
             f"<criterion>{spec.description}</criterion>"
         )
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=RUBRIC_SCORING_PROMPT,
                 user_prompt=user_prompt,
+                cache_validator=lambda s: _parse_single_score(s) is not None,
             )
         except Exception:
-            return 0.0
-        obj = extract_json_object(raw)
-        if obj is None or "score" not in obj:
+            return None
+        parsed = _parse_single_score(raw)
+        if parsed is None:
             self.judge.telemetry.parse_failures += 1
-            return 0.0
-        try:
-            return max(0.0, min(1.0, float(obj["score"]) / 2.0))
-        except (TypeError, ValueError):
-            self.judge.telemetry.parse_failures += 1
-            return 0.0
+            return None
+        return parsed
 
     async def _score_rubric_list(
         self, question: str, response: str, rubrics: Sequence[RubricSpec]
-    ) -> list[float]:
-        if not rubrics or self.judge is None:
-            return [0.0] * len(rubrics)
+    ) -> list[float] | None:
+        if not rubrics:
+            return []
+        if self.judge is None:
+            return None
         if not self.config.batch_rubrics or len(rubrics) == 1:
-            return list(
+            indiv = list(
                 await asyncio.gather(
                     *[self._score_one_criterion(question, response, r) for r in rubrics]
                 )
             )
+            if any(v is None for v in indiv):
+                return None
+            return [float(v) for v in indiv if v is not None]
         criteria_lines = "\n".join(
             f"{i}. {r.description}" for i, r in enumerate(rubrics)
         )
@@ -934,37 +1066,30 @@ class PhasedRewardEngine:
             f"<response>{response}</response>\n"
             f"<criteria>\n{criteria_lines}\n</criteria>"
         )
+        n_rubrics = len(rubrics)
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=BATCH_RUBRIC_SCORING_PROMPT,
                 user_prompt=user_prompt,
+                cache_validator=lambda s: _parse_batch_scores(s, n_rubrics) is not None,
             )
-            obj = extract_json_object(raw)
-            items = obj.get("scores") if isinstance(obj, dict) else None
-            if isinstance(items, list):
-                by_idx: dict[int, float] = {}
-                for entry in items:
-                    if (
-                        isinstance(entry, dict)
-                        and "index" in entry
-                        and "score" in entry
-                    ):
-                        idx = int(entry["index"])
-                        if 0 <= idx < len(rubrics):
-                            by_idx[idx] = max(
-                                0.0, min(1.0, float(entry["score"]) / 2.0)
-                            )
-                if len(by_idx) == len(rubrics):
-                    return [by_idx[i] for i in range(len(rubrics))]
-            self.judge.telemetry.parse_failures += 1
         except Exception:
-            pass
-        # Fallback: score individually so a single malformed JSON never zeros a rollout.
-        return list(
+            # Outage / network failure: do not score as 0 and do not fan out N calls.
+            return None
+
+        parsed_batch = _parse_batch_scores(raw, n_rubrics)
+        if parsed_batch is not None:
+            return parsed_batch
+        self.judge.telemetry.parse_failures += 1
+        # Malformed batch JSON: score individually; fail rollout if any fails.
+        indiv = list(
             await asyncio.gather(
                 *[self._score_one_criterion(question, response, r) for r in rubrics]
             )
         )
+        if any(v is None for v in indiv):
+            return None
+        return [float(v) for v in indiv if v is not None]
 
     async def _generate_evolving_rubrics(
         self, item: PromptItem, responses: Sequence[str]
@@ -989,26 +1114,26 @@ class PhasedRewardEngine:
         if isinstance(self.judge, OpenAIJudgeClient):
             gen_effort = self.judge.config.generation_reasoning_effort
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=INSTANCE_WISE_RUBRIC_GENERATION_PROMPT,
                 user_prompt=user_prompt,
                 reasoning_effort=gen_effort,
+                cache_validator=lambda s: _parse_evolving_rubrics(s) is not None,
             )
         except Exception:
             return [], []
-        obj = extract_json_object(raw)
-        if not isinstance(obj, dict):
+        parsed = _parse_evolving_rubrics(raw)
+        if parsed is None:
             self.judge.telemetry.parse_failures += 1
             return [], []
-        pos = obj.get("positive_rubrics")
-        neg = obj.get("negative_rubrics")
-        return (
-            [r for r in pos if isinstance(r, dict)] if isinstance(pos, list) else [],
-            [r for r in neg if isinstance(r, dict)] if isinstance(neg, list) else [],
-        )
+        return parsed
 
-    async def _semantic_short_match(self, question: str, pred: str, gold: str) -> bool:
-        if self.judge is None or not pred.strip():
+    async def _semantic_short_match(
+        self, question: str, pred: str, gold: str
+    ) -> bool | None:
+        if self.judge is None:
+            return None
+        if not pred.strip():
             return False
         user_prompt = (
             f"<question>{question}</question>\n"
@@ -1016,14 +1141,18 @@ class PhasedRewardEngine:
             f"<candidate_answer>{pred}</candidate_answer>"
         )
         try:
-            raw = await self.judge.complete(
+            raw = await self._call_judge(
                 system_prompt=SHORT_SEMANTIC_JUDGE_PROMPT,
                 user_prompt=user_prompt,
+                cache_validator=lambda s: _parse_semantic_equiv(s) is not None,
             )
         except Exception:
-            return False
-        obj = extract_json_object(raw)
-        return bool(obj and obj.get("equivalent") is True)
+            return None
+        parsed = _parse_semantic_equiv(raw)
+        if parsed is None:
+            self.judge.telemetry.parse_failures += 1
+            return None
+        return parsed
 
     async def _score_short_group(
         self, item: PromptItem, rollouts: Sequence[RolloutInfo]
@@ -1033,6 +1162,7 @@ class PhasedRewardEngine:
         band = self.config.short_semantic_judge_band
 
         rewards: list[float] = []
+        valid_mask: list[bool] = []
         base_scores: list[float] = []
         em_hits = 0
         f1_vals: list[float] = []
@@ -1042,24 +1172,26 @@ class PhasedRewardEngine:
         for ro in rollouts:
             if ro.error:
                 rewards.append(0.0)
-                base_scores.append(0.0)
-                f1_vals.append(0.0)
-                penalties.append(0.0)
+                valid_mask.append(False)
                 continue
             pred = extract_final_answer(ro.final_answer or "")
             em = exact_match(pred, gold, aliases)
             f1 = best_f1(pred, gold, aliases)
-            f1_vals.append(f1)
             if em:
                 em_hits += 1
                 base = 1.0
-            elif f1 >= self.config.short_f1_full_threshold or (
-                band is not None
-                and self.judge is not None
-                and band[0] <= f1 < band[1]
-                and await self._semantic_short_match(item.prompt, pred, gold)
-            ):
+            elif f1 >= self.config.short_f1_full_threshold:
                 base = 1.0
+            elif (
+                band is not None and self.judge is not None and band[0] <= f1 < band[1]
+            ):
+                verdict = await self._semantic_short_match(item.prompt, pred, gold)
+                if verdict is None:
+                    # Judge outage / parse failure: exclude from group stats.
+                    rewards.append(0.0)
+                    valid_mask.append(False)
+                    continue
+                base = 1.0 if verdict else self.config.short_f1_partial_scale * f1
             else:
                 base = self.config.short_f1_partial_scale * f1
 
@@ -1070,27 +1202,35 @@ class PhasedRewardEngine:
             )
             if gate.unseen_url_count > 0:
                 unseen_hits += 1
+            f1_vals.append(f1)
             penalties.append(gate.total_penalty)
             base_scores.append(base)
             rewards.append(round(max(0.0, base - gate.total_penalty), 4))
+            valid_mask.append(True)
 
-        adv, zero_std = compute_group_advantages(rewards)
-        n = max(1, len(rollouts))
+        adv, zero_std = compute_group_advantages(rewards, valid_mask=valid_mask)
+        valid_rewards = [r for r, ok in zip(rewards, valid_mask, strict=True) if ok]
+        n_valid = len(valid_rewards)
+        denom = max(1, n_valid)
+        excluded = len(rollouts) - n_valid
         metrics = {
-            "reward/mean": round(sum(rewards) / n, 4),
-            "reward/base_mean": round(sum(base_scores) / n, 4),
-            "reward/penalty_mean": round(sum(penalties) / n, 4),
-            "reward/short_em": round(em_hits / n, 4),
-            "reward/short_f1": round(sum(f1_vals) / n, 4),
-            "reward/unseen_url_rate": round(unseen_hits / n, 4),
+            "reward/mean": round(sum(valid_rewards) / denom, 4) if n_valid else 0.0,
+            "reward/base_mean": round(sum(base_scores) / denom, 4) if n_valid else 0.0,
+            "reward/penalty_mean": round(sum(penalties) / denom, 4) if n_valid else 0.0,
+            "reward/short_em": round(em_hits / denom, 4) if n_valid else 0.0,
+            "reward/short_f1": round(sum(f1_vals) / denom, 4) if n_valid else 0.0,
+            "reward/unseen_url_rate": round(unseen_hits / denom, 4) if n_valid else 0.0,
             "reward/zero_std": float(zero_std),
+            "reward/excluded_rollouts": float(excluded),
         }
         return GroupRewardResult(
             rewards=rewards,
             advantages=adv,
             zero_std=zero_std,
-            all_zero=all(r <= 1e-8 for r in rewards),
+            all_zero=all(r <= 1e-8 for r in valid_rewards),
             metrics=metrics,
+            valid_mask=valid_mask,
+            excluded_count=excluded,
         )
 
     async def _score_long_group(
@@ -1113,38 +1253,59 @@ class PhasedRewardEngine:
         combined_specs = persistent + active
         n_pers = len(persistent)
 
-        # Score every non-error rollout against persistent + active criteria.
-        async def _eval_one(ro: RolloutInfo) -> list[float]:
-            if ro.error or not ro.final_answer.strip():
-                return [0.0] * len(combined_specs)
-            return await self._score_rubric_list(
+        # Score every non-error, non-empty rollout against persistent + active criteria.
+        # Returns:
+        #   None -> errored rollout or judge outage (exclude from group mean/std)
+        #   []   -> valid rollout with empty answer (scores lowest floor -1.0)
+        #   list -> valid judged criterion scores (len == len(combined_specs))
+        async def _eval_one(ro: RolloutInfo) -> tuple[str, list[float] | None]:
+            if ro.error:
+                return "error", None
+            if not ro.final_answer.strip():
+                return "empty", None
+            scored = await self._score_rubric_list(
                 item.prompt, ro.final_answer, combined_specs
             )
+            if scored is None:
+                return "judge_error", None
+            return "ok", scored
 
-        all_scores = list(await asyncio.gather(*[_eval_one(r) for r in rollouts]))
-        pers_scores_rows = [row[:n_pers] for row in all_scores]
-        act_scores_rows = [row[n_pers:] for row in all_scores]
-
+        eval_results = list(await asyncio.gather(*[_eval_one(r) for r in rollouts]))
+        # Prune zero-variance criteria using only successfully judged rollouts.
+        judged_act_rows = [
+            row[n_pers:]
+            for status, row in eval_results
+            if status == "ok" and row is not None
+        ]
         kept_idx, n_pruned = self.buffer.prune_zero_variance(
-            item.question_id, active, act_scores_rows
+            item.question_id, active, judged_act_rows
         )
         kept_active = [active[i] for i in kept_idx]
 
         rewards: list[float] = []
+        valid_mask: list[bool] = []
         pers_vals: list[float] = []
         evol_vals: list[float] = []
         penalties: list[float] = []
         unseen_hits = 0
 
-        for ro, p_row, a_row in zip(
-            rollouts, pers_scores_rows, act_scores_rows, strict=True
-        ):
-            if ro.error or not ro.final_answer.strip():
+        for ro, (status, row) in zip(rollouts, eval_results, strict=True):
+            if status in ("error", "judge_error"):
                 rewards.append(0.0)
+                valid_mask.append(False)
+                continue
+            if status == "empty":
+                # Empty/missing policy answer gets the lowest reward floor (-1.0)
+                # so it never outscores penalized real answers.
+                rewards.append(-1.0)
+                valid_mask.append(True)
                 pers_vals.append(0.0)
                 evol_vals.append(0.0)
                 penalties.append(0.0)
                 continue
+            assert row is not None
+            p_row = row[:n_pers]
+            a_row = row[n_pers:]
             p_score = weighted_rubric_score(persistent, p_row) if persistent else 0.0
             e_score = (
                 weighted_rubric_score(kept_active, [a_row[i] for i in kept_idx])
@@ -1172,16 +1333,25 @@ class PhasedRewardEngine:
                 raw_rubric * gate.grounding_multiplier if raw_rubric > 0 else raw_rubric
             )
             rewards.append(round(max(-1.0, gated - gate.total_penalty), 4))
+            valid_mask.append(True)
 
-        adv, zero_std = compute_group_advantages(rewards)
-        n = max(1, len(rollouts))
+        adv, zero_std = compute_group_advantages(rewards, valid_mask=valid_mask)
+        valid_rewards = [r for r, ok in zip(rewards, valid_mask, strict=True) if ok]
+        n_valid = len(valid_rewards)
+        denom = max(1, n_valid)
+        excluded = len(rollouts) - n_valid
         metrics = {
-            "reward/mean": round(sum(rewards) / n, 4),
-            "reward/persistent_mean": round(sum(pers_vals) / n, 4),
-            "reward/evolving_mean": round(sum(evol_vals) / n, 4),
-            "reward/penalty_mean": round(sum(penalties) / n, 4),
-            "reward/unseen_url_rate": round(unseen_hits / n, 4),
+            "reward/mean": round(sum(valid_rewards) / denom, 4) if n_valid else 0.0,
+            "reward/persistent_mean": round(sum(pers_vals) / denom, 4)
+            if n_valid
+            else 0.0,
+            "reward/evolving_mean": round(sum(evol_vals) / denom, 4)
+            if n_valid
+            else 0.0,
+            "reward/penalty_mean": round(sum(penalties) / denom, 4) if n_valid else 0.0,
+            "reward/unseen_url_rate": round(unseen_hits / denom, 4) if n_valid else 0.0,
             "reward/zero_std": float(zero_std),
+            "reward/excluded_rollouts": float(excluded),
             "rubrics/new_pos": float(new_pos),
             "rubrics/new_neg": float(new_neg),
             "rubrics/pruned": float(n_pruned),
@@ -1192,11 +1362,13 @@ class PhasedRewardEngine:
             rewards=rewards,
             advantages=adv,
             zero_std=zero_std,
-            all_zero=all(r <= 1e-8 for r in rewards),
+            all_zero=all(r <= 1e-8 for r in valid_rewards),
             metrics=metrics,
             new_pos_rubrics=new_pos,
             new_neg_rubrics=new_neg,
             pruned_rubrics=n_pruned,
+            valid_mask=valid_mask,
+            excluded_count=excluded,
         )
 
     async def score_group(

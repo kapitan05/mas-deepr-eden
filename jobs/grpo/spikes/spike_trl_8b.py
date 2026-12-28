@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
 _ANSWER_RE = re.compile(r"####\s*(-?\d+)")
 
 
@@ -134,6 +136,30 @@ def build_async_grpo_kwargs(
         raw["optim"] = "adamw_bnb_8bit"
     if parallelism_config is not None:
         raw["parallelism_config"] = parallelism_config
+
+    required = {"output_dir", "max_steps", "vllm_server_base_url"}
+    if mode == "bnb8bit":
+        required.add("optim")
+    if parallelism_config is not None:
+        required.add("parallelism_config")
+    missing_req = sorted(k for k in required if k not in supported)
+    if missing_req:
+        raise ValueError(
+            f"AsyncGRPOConfig missing required field(s) for mode={mode!r}: "
+            f"{missing_req}"
+        )
+
+    dropped = sorted(k for k in raw if k not in supported)
+    if dropped:
+        logger.warning(
+            "AsyncGRPOConfig (%s) does not support fields %s; dropping them",
+            config_cls.__name__,
+            dropped,
+        )
+        print(
+            f"SPIKE_WARN dropped_config_fields={','.join(dropped)}",
+            flush=True,
+        )
     return {k: v for k, v in raw.items() if k in supported}
 
 
@@ -359,6 +385,16 @@ def main() -> None:
             ),
             2,
         )
+        sync_times = [
+            float(v)
+            for entry in getattr(trainer.state, "log_history", ()) or ()
+            if isinstance(entry, dict)
+            for k, v in entry.items()
+            if "weight_sync" in k.lower() and isinstance(v, int | float)
+        ]
+        if sync_times:
+            prev_s = float(existing.get("sync_seconds") or 0.0)
+            existing["sync_seconds"] = round(max(prev_s, max(sync_times)), 3)
         existing["checkpoint_found"] = str(ckpt_after) if ckpt_after else None
         if resume_ckpt is not None:
             existing["resumed_from"] = str(resume_ckpt)

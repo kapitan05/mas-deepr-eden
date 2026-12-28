@@ -10,10 +10,16 @@ talks OpenAI chat JSON through MAF. This module sits in between as an
     turn.output_ids --decode + Hermes parse--> OpenAI response JSON for MAF
 
 So every role (Manager, Browser, Synthesizer) samples from the policy being
-trained, tokens are rendered exactly as the student sees them, and tool calls
+trained, tokens are rendered with the student chat template, and tool calls
 round-trip through the same ``<tool_call>`` format SFT trained on. Each turn
 is appended to ``current_turns`` (a context-local list set per rollout).
-No TRL import here; the TRL loop lives in ``jobs/grpo``.
+Exact token prefix continuity holds for canonical Qwen3 template formatting
+(spaced JSON keys/separators, non-empty ``<think>`` blocks, single newline
+before ``<tool_call>``); deviations such as compact JSON arguments, empty
+``<think></think>``, or blank lines before a tool call may break prefix
+merging across turns, which is harmless when training per turn (each
+``Turn`` carries its own exact ``prompt_ids``, ``output_ids``, and
+``output_log_probs``). No TRL import here; the TRL loop lives in ``jobs/grpo``.
 """
 
 import json
@@ -200,8 +206,8 @@ def render_prompt(
     tpl_kwargs: dict[str, Any] = {}
     if chat_template is not None:
         tpl_kwargs["chat_template"] = chat_template
-    elif enable_thinking:
-        tpl_kwargs["enable_thinking"] = True
+    else:
+        tpl_kwargs["enable_thinking"] = enable_thinking
     ids = tokenizer.apply_chat_template(
         to_template_messages(body["messages"], reasoning_cache=reasoning_cache),
         tools=tools,
@@ -345,15 +351,30 @@ def request_record(
     }
 
 
+_TOOL_FAILURE_PREFIXES = ("[fetch_failed:", "[mcp_call_failed:")
+
+
+def _is_failed_tool_result(text: str) -> bool:
+    stripped = text.strip()
+    return not stripped or stripped.startswith(_TOOL_FAILURE_PREFIXES)
+
+
 def _collect_shown_urls(body: dict[str, Any], target: set[str]) -> None:
-    """Record URLs present in user/tool messages or fetch_page call arguments."""
-    for message in body.get("messages") or []:
-        role = message.get("role")
-        if role in ("user", "tool"):
-            target.update(urls_in(_text(message.get("content"))))
+    """Record URLs present in successful tool results and successful fetches.
+
+    Never scans ``user`` messages (which carry folded Browser summaries to
+    Synthesizer, where an invented URL would otherwise appear grounded) or
+    unverified ``fetch_page`` call arguments before a successful tool reply.
+    """
+    fetch_urls_by_call_id: dict[str, str] = {}
+    messages = body.get("messages") or []
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
         for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
             fn = call.get("function") or {}
-            if fn.get("name") != "fetch_page":
+            if not call_id or fn.get("name") != "fetch_page":
                 continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
@@ -361,10 +382,25 @@ def _collect_shown_urls(body: dict[str, Any], target: set[str]) -> None:
                     parsed = json.loads(raw_args)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(parsed, dict) and parsed.get("url"):
-                    u = canonical_url(str(parsed["url"]))
-                    if u:
-                        target.add(u)
+            elif isinstance(raw_args, dict):
+                parsed = raw_args
+            else:
+                continue
+            if isinstance(parsed, dict) and parsed.get("url"):
+                u = canonical_url(str(parsed["url"]))
+                if u:
+                    fetch_urls_by_call_id[str(call_id)] = u
+
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        content = _text(message.get("content"))
+        if _is_failed_tool_result(content):
+            continue
+        target.update(urls_in(content))
+        call_id = message.get("tool_call_id")
+        if call_id and str(call_id) in fetch_urls_by_call_id:
+            target.add(fetch_urls_by_call_id[str(call_id)])
 
 
 class TokenBridgeTransport(httpx.AsyncBaseTransport):

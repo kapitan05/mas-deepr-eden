@@ -15,7 +15,6 @@ Prints counts only (no text).
 
 import argparse
 import json
-import sys
 from collections import Counter
 from typing import Any
 
@@ -71,7 +70,9 @@ def main() -> None:
     parser.add_argument("records")
     parser.add_argument("cutoff_pos", nargs="?", type=int, default=None)
     parser.add_argument("--model", default=MODEL)
-    parser.add_argument("--template", choices=("qwen3_nothink", "qwen3"), default="qwen3_nothink")
+    parser.add_argument(
+        "--template", choices=("qwen3_nothink", "qwen3"), default="qwen3_nothink"
+    )
     parser.add_argument("--cutoff", type=int, default=None)
     args = parser.parse_args()
     cutoff = args.cutoff or args.cutoff_pos or 24576
@@ -101,6 +102,7 @@ def main() -> None:
             ex["_prompt"], ex["_response"], ex["_system"], ex["_tools"], [], [], []
         )
         lf_text = tokenizer.decode(ids)
+        assert isinstance(lf_text, str)
         tpl_kwargs: dict[str, Any] = {"enable_thinking": True} if thinking else {}
         served = tokenizer.apply_chat_template(
             openai_messages(record),
@@ -108,6 +110,7 @@ def main() -> None:
             tokenize=False,
             **tpl_kwargs,
         )
+        assert isinstance(served, str)
         result["rows"] += 1
         if lf_text == served:
             result["text_equal"] += 1

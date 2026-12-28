@@ -17,12 +17,99 @@ NODE_OUT=${NODE_OUT:-/tmp/$USER-grpo/$GRPO_RUN}
 LOCK_LIVE_S=${LOCK_LIVE_S:-300}
 LOCK_STALE_S=${LOCK_STALE_S:-900}
 LOCK_BEAT_S=${LOCK_BEAT_S:-60}
+CKPT_QUIET_S=${CKPT_QUIET_S:-60}
+GRPO_WATCHDOG_POLL_S=${GRPO_WATCHDOG_POLL_S:-60}
+GRPO_MCP_STALL_DUMP_S=${GRPO_MCP_STALL_DUMP_S:-180}
+GRPO_MCP_STALL_RESTART_S=${GRPO_MCP_STALL_RESTART_S:-360}
 HF_MODEL_REPO=${HF_MODEL_REPO:-${HF_BACKUP_REPO:+${HF_BACKUP_REPO%%/*}/$GRPO_RUN}}
 
 GRPO_LOCK_HB=""
 GRPO_LOCK_HELD=0
 GRPO_MCP_PID=""
 GRPO_WATCHDOG_PID=""
+GRPO_MCP_PY=""
+GRPO_MCP_DIR=""
+GRPO_MCP_PORT=""
+GRPO_MCP_LOG=""
+GRPO_MCP_STACK_LOG=""
+GRPO_MCP_PID_FILE=""
+GRPO_MCP_PROBE_TIMEOUT_S=${GRPO_MCP_PROBE_TIMEOUT_S:-30}
+
+_grpo_mtime() {  # cross-platform mtime (Linux GNU stat + macOS BSD stat)
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
+}
+
+_grpo_timeout() {  # _grpo_timeout SECONDS CMD...
+  local sec=$1; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -s KILL "$sec" "$@"
+  else
+    "$@"
+  fi
+}
+
+_grpo_line_count() {
+  [ -f "$1" ] && wc -l < "$1" | tr -dc '0-9' || echo 0
+}
+
+_grpo_ckpt_step() {  # .../checkpoint-50 -> 50 (else 0)
+  local base
+  base=$(basename "${1:-}")
+  case "$base" in
+    checkpoint-[0-9]*) echo "${base#checkpoint-}" ;;
+    *) echo 0 ;;
+  esac
+}
+
+_grpo_file_step() {  # read integer step from <file>.step (else 0)
+  local sf="${1}.step" v=""
+  [ -s "$sf" ] && v=$(tr -dc '0-9' < "$sf" 2>/dev/null)
+  echo "${v:-0}"
+}
+
+_grpo_status_step() {  # read integer step from status.json (else 0)
+  [ -s "$1" ] || { echo 0; return 0; }
+  local py_bin=${GRPO_PY:-python3}
+  "$py_bin" - "$1" <<'PY' 2>/dev/null || echo 0
+import json, sys
+try:
+    s = int(json.load(open(sys.argv[1], encoding="utf-8")).get("step", 0))
+    print(max(0, s))
+except Exception:
+    print(0)
+PY
+}
+
+_grpo_max_int() {
+  local m=0 v
+  for v in "$@"; do
+    v=${v:-0}
+    [ "$v" -gt "$m" ] 2>/dev/null && m=$v
+  done
+  echo "$m"
+}
+
+_grpo_sqlite_backup() {  # _grpo_sqlite_backup SRC_DB DST_DB (WAL-safe atomic snapshot)
+  local src=$1 dst=$2 py_bin=${GRPO_PY:-python3}
+  [ -s "$src" ] || return 0
+  mkdir -p "$(dirname "$dst")" "$NODE_OUT"
+  local tmp="$NODE_OUT/.bak-$(basename "$src").$$"
+  rm -f "$tmp"
+  "$py_bin" - "$src" "$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
+import sqlite3, sys
+src_conn = sqlite3.connect(sys.argv[1], timeout=30.0)
+dst_conn = sqlite3.connect(sys.argv[2])
+try:
+    src_conn.backup(dst_conn)
+finally:
+    dst_conn.close()
+    src_conn.close()
+PY
+  _grpo_timeout 300 rsync -aI "$tmp" "$dst" 2>/dev/null
+  local rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
 
 grpo_log() { echo "$(date +%F' '%T) [grpo $GRPO_RUN] $*"; }
 
@@ -39,7 +126,8 @@ grpo_run_lock() {
   mkdir -p "$HOME_OUT"
   local L=$HOME_OUT/RUN_LOCK hb age
   while ! mkdir "$L" 2>/dev/null; do
-    hb=$(stat -c %Y "$L/heartbeat" 2>/dev/null || stat -c %Y "$L" 2>/dev/null || echo 0)
+    hb=$(_grpo_mtime "$L/heartbeat")
+    [ "$hb" = 0 ] && hb=$(_grpo_mtime "$L")
     age=$(( $(date +%s) - hb ))
     if [ "$age" -lt "$LOCK_LIVE_S" ]; then
       grpo_event "run lock held by $(cat "$L/owner" 2>/dev/null || echo ?) (hb ${age}s): exiting"
@@ -71,28 +159,78 @@ grpo_run_unlock() {
   GRPO_LOCK_HELD=0
 }
 
-# -- 2. MCP server + persistent SQLite cache + 3-min stall watchdog -----------
+# -- 2. MCP server + persistent SQLite cache + stall-restarting watchdog ------
+
+_grpo_launch_mcp() {  # _grpo_launch_mcp PY_BIN MAS_DIR PORT LOG_FILE STACK_LOG PID_FILE
+  local py_bin=$1 mas_dir=$2 mcp_port=$3 mcp_log=$4 stack_log=$5 pid_file=$6
+  # Register SIGUSR2 faulthandler to a SEPARATE stack_log so dumping stacks
+  # never touches mcp_log's mtime (otherwise a hung server resets its own timer).
+  (cd "$mas_dir" && exec "$py_bin" -c \
+    "import faulthandler, runpy, signal, sys; _sf = open(sys.argv[1], 'a', buffering=1); faulthandler.register(signal.SIGUSR2, file=_sf, all_threads=True); sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')" \
+    "$stack_log" scripts/run_mcp_server.py --transport http --host 127.0.0.1 --port "$mcp_port") \
+    >> "$mcp_log" 2>&1 &
+  GRPO_MCP_PID=$!
+  echo "$GRPO_MCP_PID" > "$pid_file"
+}
+
+_grpo_probe_mcp() {  # _grpo_probe_mcp PY_BIN -> 0 iff live MCP server answers preflight
+  local py_bin=${1:-${GRPO_MCP_PY:-${GRPO_PY:-python3}}}
+  [ -n "${MAS_MCP_SERVER_URL:-}" ] || return 1
+  PYTHONPATH="$SRC/src${PYTHONPATH:+:$PYTHONPATH}" _grpo_timeout "$GRPO_MCP_PROBE_TIMEOUT_S" \
+    "$py_bin" -m mas_deepr_eden.sft.preflight mcp --url "$MAS_MCP_SERVER_URL" >/dev/null 2>&1
+}
+
+grpo_ensure_mcp() {  # probe MCP; restart on same port if failing
+  local py_bin=${1:-${GRPO_MCP_PY:-${GRPO_PY:-python3}}}
+  if _grpo_probe_mcp "$py_bin"; then
+    return 0
+  fi
+  [ -n "$GRPO_MCP_DIR" ] && [ -n "$GRPO_MCP_PORT" ] || return 1
+  local cur_pid=""
+  [ -s "$GRPO_MCP_PID_FILE" ] && cur_pid=$(cat "$GRPO_MCP_PID_FILE" 2>/dev/null || true)
+  cur_pid=${cur_pid:-$GRPO_MCP_PID}
+  if [ -n "$cur_pid" ]; then
+    grpo_event "MCP preflight failed -> restarting pid=$cur_pid on port $GRPO_MCP_PORT"
+    kill "$cur_pid" 2>/dev/null || true
+    sleep 2
+    kill -9 "$cur_pid" 2>/dev/null || true
+  fi
+  _grpo_launch_mcp "$py_bin" "$GRPO_MCP_DIR" "$GRPO_MCP_PORT" "$GRPO_MCP_LOG" \
+    "$GRPO_MCP_STACK_LOG" "$GRPO_MCP_PID_FILE"
+  sleep "${GRPO_MCP_BOOT_S:-20}"
+  kill -0 "$GRPO_MCP_PID" 2>/dev/null || return 1
+  PYTHONPATH="$SRC/src${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" \
+    -m mas_deepr_eden.sft.preflight --out "$HOME_OUT/preflight.jsonl" mcp \
+    --url "$MAS_MCP_SERVER_URL"
+}
 
 grpo_start_mcp_with_watchdog() {  # grpo_start_mcp_with_watchdog PY_BIN MAS_DIR LOG_DIR
   local py_bin=$1 mas_dir=$2 log_dir=$3
   mkdir -p "$log_dir" "$NODE_OUT"
-  local mcp_port mcp_log stall_log
+  local mcp_port mcp_log stack_log stall_log pid_file
   mcp_port=$(free_port)
   mcp_log="$log_dir/mcp-${SLURM_JOB_ID:-manual}.log"
+  stack_log="$log_dir/mcp-stacks-${SLURM_JOB_ID:-manual}.log"
   stall_log="$log_dir/mcp-stall-${SLURM_JOB_ID:-manual}.log"
+  pid_file="$NODE_OUT/mcp.pid"
+
+  GRPO_MCP_PY=$py_bin
+  GRPO_MCP_DIR=$mas_dir
+  GRPO_MCP_PORT=$mcp_port
+  GRPO_MCP_LOG=$mcp_log
+  GRPO_MCP_STACK_LOG=$stack_log
+  GRPO_MCP_PID_FILE=$pid_file
 
   # Persistent SQLite web/search cache on node-local /tmp, seeded from Lustre resume/.
-  export MAS_CACHE_PATH="$NODE_OUT/mcp_cache.sqlite"
-  if [ ! -s "$MAS_CACHE_PATH" ] && [ -s "$HOME_OUT/resume/mcp_cache.sqlite" ]; then
-    cp "$HOME_OUT/resume/mcp_cache.sqlite" "$MAS_CACHE_PATH" 2>/dev/null || true
+  # mas-deepr reads MAS_CACHE_DB (Settings.cache_db).
+  export MAS_CACHE_DB="$NODE_OUT/mcp_cache.sqlite"
+  if [ ! -s "$MAS_CACHE_DB" ] && [ -s "$HOME_OUT/resume/mcp_cache.sqlite" ]; then
+    rm -f "${MAS_CACHE_DB}-wal" "${MAS_CACHE_DB}-shm"
+    cp "$HOME_OUT/resume/mcp_cache.sqlite" "$MAS_CACHE_DB" 2>/dev/null || true
   fi
 
-  (cd "$mas_dir" && exec "$py_bin" -c \
-    "import faulthandler, runpy, signal, sys; faulthandler.register(signal.SIGUSR2, all_threads=True); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')" \
-    scripts/run_mcp_server.py --transport http --host 127.0.0.1 --port "$mcp_port") \
-    > "$mcp_log" 2>&1 &
-  GRPO_MCP_PID=$!
-  sleep 20
+  _grpo_launch_mcp "$py_bin" "$mas_dir" "$mcp_port" "$mcp_log" "$stack_log" "$pid_file"
+  sleep "${GRPO_MCP_BOOT_S:-20}"
   kill -0 "$GRPO_MCP_PID" 2>/dev/null || {
     grpo_event "MCP server died at startup"
     tail -30 "$mcp_log" 2>/dev/null || true
@@ -110,79 +248,277 @@ grpo_start_mcp_with_watchdog() {  # grpo_start_mcp_with_watchdog PY_BIN MAS_DIR 
       return 1
     }
 
-  # Stall watchdog (learned from generation 2070934): dump thread stacks if silent >3 min.
+  # Stall & crash watchdog:
+  #   - process dead -> immediate restart on same port
+  #   - silent > GRPO_MCP_STALL_DUMP_S (180s) -> SIGUSR2 stack dump to separate stack_log
+  #   - still silent > GRPO_MCP_STALL_RESTART_S (360s) -> probe first:
+  #       probe OK  -> healthy idle server, do NOT kill
+  #       probe FAIL -> genuinely hung, kill & restart on same port
   ( dumped=0
-    while sleep 60; do
+    while sleep "$GRPO_WATCHDOG_POLL_S"; do
+      cur_pid=$(cat "$pid_file" 2>/dev/null || echo "$GRPO_MCP_PID")
+      if [ -z "$cur_pid" ] || ! kill -0 "$cur_pid" 2>/dev/null; then
+        echo "MCP pid=${cur_pid:-?} dead at $(date +%T): restarting on port $mcp_port" >> "$stall_log"
+        grpo_event "MCP watchdog: pid=${cur_pid:-?} died -> restarting on port $mcp_port"
+        _grpo_launch_mcp "$py_bin" "$mas_dir" "$mcp_port" "$mcp_log" "$stack_log" "$pid_file"
+        dumped=0
+        continue
+      fi
       [ -f "$mcp_log" ] || continue
-      age=$(( $(date +%s) - $(stat -c %Y "$mcp_log" 2>/dev/null || date +%s) ))
-      if [ "$age" -gt 180 ] && [ "$dumped" = 0 ]; then
-        echo "MCP log silent ${age}s at $(date +%T): dumping stacks" >> "$stall_log"
-        kill -USR2 "$GRPO_MCP_PID" 2>/dev/null || true
+      age=$(( $(date +%s) - $(_grpo_mtime "$mcp_log") ))
+      if [ "$age" -gt "$GRPO_MCP_STALL_RESTART_S" ] && [ "$dumped" = 1 ]; then
+        if _grpo_probe_mcp "$py_bin"; then
+          echo "MCP log silent ${age}s at $(date +%T): probe OK (healthy idle), keeping pid=$cur_pid" >> "$stall_log"
+          touch "$mcp_log" 2>/dev/null || true
+          dumped=0
+          continue
+        fi
+        echo "MCP log still silent ${age}s and probe FAILED at $(date +%T): restarting pid=$cur_pid" >> "$stall_log"
+        grpo_event "MCP watchdog: stalled ${age}s (probe failed) -> restarting pid=$cur_pid on port $mcp_port"
+        kill "$cur_pid" 2>/dev/null || true
+        sleep 2
+        kill -9 "$cur_pid" 2>/dev/null || true
+        _grpo_launch_mcp "$py_bin" "$mas_dir" "$mcp_port" "$mcp_log" "$stack_log" "$pid_file"
+        touch "$mcp_log" 2>/dev/null || true
+        dumped=0
+      elif [ "$age" -gt "$GRPO_MCP_STALL_DUMP_S" ] && [ "$dumped" = 0 ]; then
+        echo "MCP log silent ${age}s at $(date +%T): dumping stacks -> $stack_log" >> "$stall_log"
+        kill -USR2 "$cur_pid" 2>/dev/null || true
         dumped=1
-      elif [ "$age" -le 180 ]; then
+      elif [ "$age" -le "$GRPO_MCP_STALL_DUMP_S" ]; then
         dumped=0
       fi
     done ) &
   GRPO_WATCHDOG_PID=$!
-  grpo_event "MCP up at $MAS_MCP_SERVER_URL (cache=$MAS_CACHE_PATH)"
+  grpo_event "MCP up at $MAS_MCP_SERVER_URL (cache=$MAS_CACHE_DB)"
   return 0
 }
 
 grpo_stop_mcp() {
   kill "${GRPO_WATCHDOG_PID:-}" 2>/dev/null || true
   wait "${GRPO_WATCHDOG_PID:-}" 2>/dev/null || true
-  kill "${GRPO_MCP_PID:-}" 2>/dev/null || true
-  wait "${GRPO_MCP_PID:-}" 2>/dev/null || true
+  local cur_pid=""
+  if [ -n "${GRPO_MCP_PID_FILE:-}" ] && [ -s "$GRPO_MCP_PID_FILE" ]; then
+    cur_pid=$(cat "$GRPO_MCP_PID_FILE" 2>/dev/null || true)
+    rm -f "$GRPO_MCP_PID_FILE"
+  fi
+  for p in "$cur_pid" "${GRPO_MCP_PID:-}"; do
+    [ -n "$p" ] || continue
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  done
   GRPO_WATCHDOG_PID=""
   GRPO_MCP_PID=""
 }
 
 # -- 3. State restore & Lustre mirroring (checkpoints + rubrics + caches) -----
 
-grpo_latest_ckpt() {  # grpo_latest_ckpt DIR -> newest complete checkpoint-*
-  ls -d "$1"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -V | tail -1
+grpo_ckpt_complete() {  # grpo_ckpt_complete CKPT_DIR [quiet]
+  # Marker file (COMPLETE or trainer_state.json) is sufficient for restore,
+  # resume, and final mirror at job stop. Pass "quiet" ONLY from the background
+  # periodic mirror during active training so in-flight writes settle for
+  # CKPT_QUIET_S seconds before copying.
+  local d=$1 mode=${2:-} marker=""
+  [ -n "$d" ] && [ -d "$d" ] || return 1
+  if [ -f "$d/COMPLETE" ]; then
+    marker="$d/COMPLETE"
+  elif [ -f "$d/trainer_state.json" ]; then
+    marker="$d/trainer_state.json"
+  else
+    return 1
+  fi
+  if [ "$mode" = "quiet" ]; then
+    local age=$(( $(date +%s) - $(_grpo_mtime "$marker") ))
+    [ "$age" -ge "${CKPT_QUIET_S:-60}" ]
+  fi
+}
+
+grpo_prune_cut_checkpoints() {  # remove incomplete checkpoint-* saves before resume
+  local dir=${1:-$NODE_OUT} c
+  for c in "$dir"/checkpoint-*; do
+    [ -d "$c" ] || continue
+    case "$c" in
+      *.part)
+        grpo_event "removing partial $(basename "$c")"
+        rm -rf "$c"
+        continue
+        ;;
+    esac
+    if [ ! -f "$c/trainer_state.json" ] && [ ! -f "$c/COMPLETE" ]; then
+      grpo_event "removing incomplete $(basename "$c") (save was cut)"
+      rm -rf "$c"
+    fi
+  done
+}
+
+grpo_latest_ckpt() {  # grpo_latest_ckpt DIR [COMPLETE|quiet] -> newest complete checkpoint-*
+  local dir=$1 mode=${2:-} candidates c
+  candidates=$(ls -d "$dir"/checkpoint-* 2>/dev/null | grep -v '\.part$' | sort -Vr || true)
+  for c in $candidates; do
+    [ -d "$c" ] || continue
+    if [ "$mode" = "COMPLETE" ]; then
+      [ -f "$c/COMPLETE" ] && { echo "$c"; return 0; }
+    elif [ "$mode" = "quiet" ]; then
+      grpo_ckpt_complete "$c" quiet && { echo "$c"; return 0; }
+    else
+      grpo_ckpt_complete "$c" && { echo "$c"; return 0; }
+    fi
+  done
+  return 0
 }
 
 grpo_restore_state() {
   mkdir -p "$NODE_OUT" "$HOME_OUT/resume" "$HOME_OUT/evals"
-  # Restore persistent RLER rubric buffer & judge SQLite cache.
-  for f in rubric_buffer.json judge_cache.sqlite mcp_cache.sqlite step_metrics.jsonl progress.tsv; do
+  # 1. Remove any cut/incomplete checkpoint saves on this node first.
+  grpo_prune_cut_checkpoints "$NODE_OUT"
+
+  # 2. Restore newest complete checkpoint + step-matched rubric buffer from home.
+  # Marker check only (no quiet wait): a node checkpoint saved 20s before stop
+  # is valid and must NEVER be deleted or rolled back to an older home copy.
+  local hc nc hs ns
+  hc=$(grpo_latest_ckpt "$HOME_OUT/resume" COMPLETE)
+  nc=$(grpo_latest_ckpt "$NODE_OUT")
+  hs=$(_grpo_ckpt_step "$hc")
+  ns=$(_grpo_ckpt_step "$nc")
+
+  if [ -n "$hc" ] && [ "$hs" -gt "$ns" ]; then
+    if [ -n "$nc" ]; then
+      grpo_event "node has $(basename "$nc"), home has newer $(basename "$hc"): replacing older node checkpoints"
+      local old_c old_s
+      for old_c in "$NODE_OUT"/checkpoint-*; do
+        [ -d "$old_c" ] || continue
+        old_s=$(_grpo_ckpt_step "$old_c")
+        [ "$old_s" -lt "$hs" ] && rm -rf "$old_c"
+      done
+    fi
+    grpo_event "restoring $(basename "$hc") from home -> node"
+    rm -rf "$NODE_OUT/.restore"
+    cp -r "$hc" "$NODE_OUT/.restore" && mv "$NODE_OUT/.restore" "$NODE_OUT/$(basename "$hc")" \
+      || { rm -rf "$NODE_OUT/.restore"; grpo_event "checkpoint restore FAILED"; return 1; }
+    # Restore rubric_buffer.json locked to the restored checkpoint step.
+    if [ -s "$hc/rubric_buffer.json" ]; then
+      cp "$hc/rubric_buffer.json" "$NODE_OUT/rubric_buffer.json"
+      echo "$hs" > "$NODE_OUT/rubric_buffer.json.step"
+    elif [ -s "$HOME_OUT/resume/rubric_buffer.json" ]; then
+      cp "$HOME_OUT/resume/rubric_buffer.json" "$NODE_OUT/rubric_buffer.json"
+      echo "$hs" > "$NODE_OUT/rubric_buffer.json.step"
+    fi
+    ns=$hs
+  elif [ -n "$hc" ]; then
+    grpo_log "node checkpoint $(basename "$nc") >= home $(basename "$hc")"
+  fi
+
+  # Also sync rubric_buffer.json when home's recorded step exceeds node's step
+  # (e.g. step-25 rubric state without a checkpoint, or fresh node).
+  local home_rb_step node_rb_step
+  home_rb_step=$(_grpo_max_int "$hs" "$(_grpo_file_step "$HOME_OUT/resume/rubric_buffer.json")")
+  node_rb_step=$(_grpo_max_int "$ns" "$(_grpo_file_step "$NODE_OUT/rubric_buffer.json")")
+  if [ -s "$HOME_OUT/resume/rubric_buffer.json" ]; then
+    if [ ! -s "$NODE_OUT/rubric_buffer.json" ] || [ "$home_rb_step" -gt "$node_rb_step" ]; then
+      cp "$HOME_OUT/resume/rubric_buffer.json" "$NODE_OUT/rubric_buffer.json" 2>/dev/null || true
+      echo "$home_rb_step" > "$NODE_OUT/rubric_buffer.json.step"
+    fi
+  fi
+
+  # 3. Restore SQLite caches (clean stale WAL/SHM before replacing).
+  local f
+  for f in judge_cache.sqlite mcp_cache.sqlite; do
     if [ -s "$HOME_OUT/resume/$f" ] && [ ! -s "$NODE_OUT/$f" ]; then
+      rm -f "$NODE_OUT/${f}-wal" "$NODE_OUT/${f}-shm"
       cp "$HOME_OUT/resume/$f" "$NODE_OUT/$f" 2>/dev/null || true
     fi
   done
-  # Restore newest complete checkpoint if node is behind Lustre resume/.
-  local hc nc
-  hc=$(grpo_latest_ckpt "$HOME_OUT/resume")
-  [ -n "$hc" ] && [ -f "$hc/COMPLETE" ] || return 0
-  nc=$(grpo_latest_ckpt "$NODE_OUT")
-  if [ -n "$nc" ] && [ "${nc##*-}" -ge "${hc##*-}" ]; then
-    grpo_log "node checkpoint $(basename "$nc") >= home $(basename "$hc")"
-    return 0
+
+  # 4. Restore append-only telemetry from $HOME_OUT/$f (same path as mirror)
+  # whenever home has more lines than node, so node switches never lose history.
+  local h_lines n_lines
+  for f in step_metrics.jsonl progress.tsv rollouts.jsonl requests.jsonl; do
+    if [ -s "$HOME_OUT/$f" ]; then
+      h_lines=$(_grpo_line_count "$HOME_OUT/$f")
+      n_lines=$(_grpo_line_count "$NODE_OUT/$f")
+      if [ "$h_lines" -gt "$n_lines" ]; then
+        cp "$HOME_OUT/$f" "$NODE_OUT/$f" 2>/dev/null || true
+      fi
+    fi
+  done
+  if [ -s "$HOME_OUT/status.json" ]; then
+    local h_st n_st
+    h_st=$(_grpo_status_step "$HOME_OUT/status.json")
+    n_st=$(_grpo_status_step "$NODE_OUT/status.json")
+    if [ ! -s "$NODE_OUT/status.json" ] || [ "$h_st" -gt "$n_st" ]; then
+      cp "$HOME_OUT/status.json" "$NODE_OUT/status.json" 2>/dev/null || true
+    fi
   fi
-  grpo_event "restoring $(basename "$hc") from home -> node"
-  rm -rf "$NODE_OUT/.restore"
-  cp -r "$hc" "$NODE_OUT/.restore" && mv "$NODE_OUT/.restore" "$NODE_OUT/$(basename "$hc")" \
-    || { rm -rf "$NODE_OUT/.restore"; grpo_event "checkpoint restore FAILED"; return 1; }
   return 0
 }
 
-grpo_mirror_state() {  # grpo_mirror_state [CKPT_DIR]
+grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
+  # Pass --quiet from the background periodic watcher during active training so
+  # freshly written checkpoints wait CKPT_QUIET_S seconds. Omit --quiet for the
+  # final mirror at job stop so a recently finished checkpoint is never skipped.
+  local ckpt_mode=""
+  if [ "${1:-}" = "--quiet" ]; then
+    ckpt_mode="quiet"
+    shift
+  fi
   mkdir -p "$HOME_OUT/resume"
-  # Mirror small persistent state first (fast, protects rubric buffer & judge cache).
-  for f in rubric_buffer.json judge_cache.sqlite mcp_cache.sqlite; do
-    [ -s "$NODE_OUT/$f" ] && timeout -s KILL 300 rsync -a "$NODE_OUT/$f" "$HOME_OUT/resume/$f" 2>/dev/null || true
+  local ckpt=${1:-$(grpo_latest_ckpt "$NODE_OUT" "$ckpt_mode")}
+  local hc node_step home_step
+  hc=$(grpo_latest_ckpt "$HOME_OUT/resume" COMPLETE)
+  node_step=$(_grpo_max_int \
+    "$(_grpo_ckpt_step "$ckpt")" \
+    "$(_grpo_file_step "$NODE_OUT/rubric_buffer.json")" \
+    "$(_grpo_status_step "$NODE_OUT/status.json")")
+  home_step=$(_grpo_max_int \
+    "$(_grpo_ckpt_step "$hc")" \
+    "$(_grpo_file_step "$HOME_OUT/resume/rubric_buffer.json")")
+
+  # 1. Mirror rubric_buffer.json ONLY if node step >= home step.
+  if [ -s "$NODE_OUT/rubric_buffer.json" ] && [ "$node_step" -ge "$home_step" ]; then
+    if _grpo_timeout 300 rsync -aI "$NODE_OUT/rubric_buffer.json" \
+        "$HOME_OUT/resume/rubric_buffer.json" 2>/dev/null; then
+      echo "$node_step" > "$HOME_OUT/resume/rubric_buffer.json.step"
+      echo "$node_step" > "$NODE_OUT/rubric_buffer.json.step"
+    fi
+  fi
+
+  # 2. Mirror live WAL SQLite databases via sqlite3 backup API (never raw rsync).
+  local f
+  for f in judge_cache.sqlite mcp_cache.sqlite; do
+    [ -s "$NODE_OUT/$f" ] && _grpo_sqlite_backup "$NODE_OUT/$f" "$HOME_OUT/resume/$f" || true
   done
-  for f in status.json progress.tsv step_metrics.jsonl rollouts.jsonl requests.jsonl; do
-    [ -s "$NODE_OUT/$f" ] && timeout -s KILL 180 rsync -a "$NODE_OUT/$f" "$HOME_OUT/$f" 2>/dev/null || true
+
+  # 3. Mirror append-only telemetry to $HOME_OUT/$f ONLY when not shrinking home.
+  local h_lines n_lines
+  for f in progress.tsv step_metrics.jsonl rollouts.jsonl requests.jsonl; do
+    if [ -s "$NODE_OUT/$f" ]; then
+      n_lines=$(_grpo_line_count "$NODE_OUT/$f")
+      h_lines=$(_grpo_line_count "$HOME_OUT/$f")
+      if [ "$n_lines" -ge "$h_lines" ]; then
+        _grpo_timeout 180 rsync -a "$NODE_OUT/$f" "$HOME_OUT/$f" 2>/dev/null || true
+      fi
+    fi
   done
-  # Mirror newest checkpoint atomically if supplied.
-  local ckpt=${1:-$(grpo_latest_ckpt "$NODE_OUT")}
-  [ -n "$ckpt" ] && [ -d "$ckpt" ] || return 0
+  if [ -s "$NODE_OUT/status.json" ]; then
+    local n_st h_st
+    n_st=$(_grpo_status_step "$NODE_OUT/status.json")
+    h_st=$(_grpo_status_step "$HOME_OUT/status.json")
+    if [ "$n_st" -ge "$h_st" ]; then
+      _grpo_timeout 180 rsync -aI "$NODE_OUT/status.json" "$HOME_OUT/status.json" 2>/dev/null || true
+    fi
+  fi
+
+  # 4. Mirror newest COMPLETE checkpoint atomically (never mirror a cut or older save!).
+  [ -n "$ckpt" ] && grpo_ckpt_complete "$ckpt" "$ckpt_mode" || return 0
+  local ckpt_step home_ckpt_step
+  ckpt_step=$(_grpo_ckpt_step "$ckpt")
+  home_ckpt_step=$(_grpo_ckpt_step "$hc")
+  [ "$ckpt_step" -gt "$home_ckpt_step" ] || return 0
   local n; n=$(basename "$ckpt")
   [ -f "$HOME_OUT/resume/$n/COMPLETE" ] && return 0
   rm -rf "$HOME_OUT/resume/$n.part"
-  if timeout -s KILL 3600 cp -r "$ckpt" "$HOME_OUT/resume/$n.part" \
+  if _grpo_timeout 3600 cp -r "$ckpt" "$HOME_OUT/resume/$n.part" \
+      && { [ ! -s "$NODE_OUT/rubric_buffer.json" ] || cp "$NODE_OUT/rubric_buffer.json" "$HOME_OUT/resume/$n.part/rubric_buffer.json"; } \
       && touch "$HOME_OUT/resume/$n.part/COMPLETE" \
       && mv "$HOME_OUT/resume/$n.part" "$HOME_OUT/resume/$n"; then
     local o

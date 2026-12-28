@@ -14,28 +14,54 @@ set -uo pipefail
 SRC=${SRC:-${CODE:-$HOME/mas-deepr-eden}}
 . "$SRC/jobs/sft/_common.sh"
 
+# Every required SFT & eval exclusion file MUST exist and be non-empty; never
+# silently skip a missing exclude file (which would leak SFT/eval prompts into RL).
+REQUIRED_EXCLUDES=(
+  "$REPO/runs/data/prompts.jsonl"
+  "$REPO/runs/data/prompts_v2.jsonl"
+  "$REPO/runs/data/prompts_think.jsonl"
+  "$REPO/runs/data/eval/indomain.jsonl"
+  "$REPO/runs/data/eval/train_exclude_neardup.jsonl"
+  "$REPO/runs/data/eval/train_exclude_sqav2.jsonl"
+)
+MISSING_EXCLUDES=()
+EXCLUDES=()
+for candidate in "${REQUIRED_EXCLUDES[@]}"; do
+  if [ ! -s "$candidate" ]; then
+    MISSING_EXCLUDES+=("$candidate")
+  else
+    EXCLUDES+=("$candidate")
+  fi
+done
+if [ "${#MISSING_EXCLUDES[@]}" -gt 0 ]; then
+  echo "prep_rl_pool: ERROR missing or empty required exclude file(s):" >&2
+  printf '  - %s\n' "${MISSING_EXCLUDES[@]}" >&2
+  exit 1
+fi
+# Also include any additional runs/data/eval/train_exclude_*.jsonl files.
+for extra in "$REPO"/runs/data/eval/train_exclude_*.jsonl; do
+  [ -e "$extra" ] || continue
+  if [ ! -s "$extra" ]; then
+    echo "prep_rl_pool: ERROR empty exclude file: $extra" >&2
+    exit 1
+  fi
+  seen=0
+  for existing in "${EXCLUDES[@]}"; do
+    [ "$existing" = "$extra" ] && { seen=1; break; }
+  done
+  [ "$seen" = 0 ] && EXCLUDES+=("$extra")
+done
+
 OUT_DIR=${OUT_DIR:-$REPO/runs/data/rl}
 case "$OUT_DIR" in /*) ;; *) OUT_DIR=$REPO/$OUT_DIR ;; esac
 N_SHORT=${N_SHORT:-2000}
-N_LONG=${N_LONG:-2000}
+N_LONG=${N_LONG:-1800}
 SEED=${SEED:-1}
 mkdir -p "$OUT_DIR"
 
 export UV_PROJECT_ENVIRONMENT=$LOCAL/venv
 (cd "$SRC" && uv sync --frozen) || exit 1
 PY=$UV_PROJECT_ENVIRONMENT/bin/python
-
-# Exclude every SFT & eval-in-domain question file present on Eden.
-EXCLUDES=()
-for candidate in \
-  "$REPO/runs/data/prompts.jsonl" \
-  "$REPO/runs/data/prompts_v2.jsonl" \
-  "$REPO/runs/data/prompts_think.jsonl" \
-  "$REPO/runs/data/eval/indomain.jsonl" \
-  "$REPO/runs/data/eval/train_exclude_neardup.jsonl" \
-  "$REPO/runs/data/eval/train_exclude_sqav2.jsonl"; do
-  [ -s "$candidate" ] && EXCLUDES+=("$candidate")
-done
 
 echo "prep_rl_pool: out=$OUT_DIR n_short=$N_SHORT n_long=$N_LONG seed=$SEED excludes=${#EXCLUDES[@]}"
 "$PY" -m mas_deepr_eden.grpo.prompts build \
@@ -44,7 +70,7 @@ echo "prep_rl_pool: out=$OUT_DIR n_short=$N_SHORT n_long=$N_LONG seed=$SEED excl
   --n-long "$N_LONG" \
   --seed "$SEED" \
   --eval-index-cache "$OUT_DIR/eval_index.json" \
-  ${EXCLUDES:+--exclude "${EXCLUDES[@]}"} || exit 1
+  --exclude "${EXCLUDES[@]}" || exit 1
 
 test -s "$OUT_DIR/rl_prompts_stage1.jsonl" || { echo "empty stage1 pool"; exit 1; }
 test -s "$OUT_DIR/rl_prompts_stage2.jsonl" || { echo "empty stage2 pool"; exit 1; }

@@ -46,7 +46,10 @@ from pydantic import BaseModel, Field
 
 from mas_deepr_eden.data.decontam import (
     DEFAULT_NGRAM,
+    DEFAULT_SHORT_JACCARD,
     EvalIndex,
+    build_index,
+    check_text,
     decontaminate,
     load_eval_index,
     normalize_text,
@@ -55,9 +58,11 @@ from mas_deepr_eden.data.prompt_pool import (
     DRTULU_RL_REPO_ID,
     V2_MIN_MUSIQUE_HOPS,
     is_english,
+    multihop_items,
     musique_hops,
     source_group,
 )
+from mas_deepr_eden.sft.preflight import ToolCaller, fastmcp_caller
 from mas_deepr_eden.sft.schema import PromptItem, RubricItem
 
 logger = logging.getLogger(__name__)
@@ -66,6 +71,17 @@ logger = logging.getLogger(__name__)
 # Excludes rl_rag_train_sa_3k_longform_rubrics_adaptive_rubric (SearchArena open-web).
 DRTULU_RL_ACADEMIC_SUBSTRINGS: tuple[str, ...] = ("sqa_1k", "os_0915")
 DRTULU_RL_SOURCE = "dr_tulu_rl"
+# Final thesis benchmarks that MUST be present in the eval decontamination index.
+REQUIRED_EVAL_SOURCES: tuple[str, ...] = (
+    "frames",
+    "research_qa",
+    "health_bench",
+    "simpleqa",
+)
+# Safe default below the ~1,892 post-decontam academic rows in dr-tulu-rl-data.
+DEFAULT_N_LONG = 1800
+DEFAULT_EXCLUDE_NGRAM = 8
+DEFAULT_EXCLUDE_MIN_OVERLAP = 0.5
 
 
 class RLPoolReport(BaseModel):
@@ -197,14 +213,17 @@ def rl_group(item: PromptItem) -> str:
 
 
 def load_exclusions(paths: Sequence[Path]) -> tuple[set[str], set[str], dict[str, int]]:
-    """Read ``(question_ids, normalized_prompts, file_counts)`` from JSONL files."""
+    """Read ``(question_ids, normalized_prompts, file_counts)`` from JSONL files.
+
+    Raises ``FileNotFoundError`` if any explicitly provided path is missing
+    (never silently treats a missing exclude file as empty).
+    """
     ids: set[str] = set()
     norms: set[str] = set()
     counts: dict[str, int] = {}
     for path in paths:
         if not path.is_file():
-            logger.warning("exclude file not found, skipping: %s", path)
-            continue
+            raise FileNotFoundError(f"exclude file not found: {path}")
         n = 0
         with path.open(encoding="utf-8") as handle:
             for line in handle:
@@ -277,15 +296,20 @@ def build_rl_pools(
     exclude_norms: set[str] | None = None,
     excluded_file_counts: Mapping[str, int] | None = None,
     n_short: int = 2000,
-    n_long: int = 2000,
+    n_long: int = DEFAULT_N_LONG,
     short_ratio_stage2: float = 0.5,
     min_musique_hops: int = V2_MIN_MUSIQUE_HOPS,
+    exclude_ngram: int = DEFAULT_EXCLUDE_NGRAM,
+    exclude_min_overlap: float = DEFAULT_EXCLUDE_MIN_OVERLAP,
     english_only: bool = True,
     seed: int = 1,
 ) -> tuple[list[PromptItem], list[PromptItem], RLPoolReport]:
     """Pure, deterministic RL pool construction for Stage 1 & Stage 2."""
     ex_ids = exclude_ids or set()
     ex_norms = exclude_norms or set()
+    exclude_index = (
+        build_index({"excluded": ex_norms}, n=exclude_ngram) if ex_norms else None
+    )
 
     all_candidates = list(short_candidates) + list(long_candidates)
     cand_counts = Counter(rl_group(item) for item in all_candidates)
@@ -302,11 +326,23 @@ def build_rl_pools(
         seen_norms.add(norm)
         deduped.append(item)
 
-    # 2. Exclude SFT / eval-in-domain questions (by id OR normalized prompt).
+    # 2. Exclude SFT / eval-in-domain questions (by id, exact text, OR n-gram overlap).
     after_exclude: list[PromptItem] = []
     excl_counts: Counter[str] = Counter()
     for item in deduped:
-        if item.question_id in ex_ids or normalize_text(item.prompt) in ex_norms:
+        norm = normalize_text(item.prompt)
+        if item.question_id in ex_ids or norm in ex_norms:
+            excl_counts[rl_group(item)] += 1
+            continue
+        if (
+            exclude_index is not None
+            and check_text(
+                item.prompt,
+                exclude_index,
+                min_overlap=exclude_min_overlap,
+                short_jaccard=DEFAULT_SHORT_JACCARD,
+            ).contaminated
+        ):
             excl_counts[rl_group(item)] += 1
             continue
         after_exclude.append(item)
@@ -408,7 +444,6 @@ def load_short_rl_candidates(
     """Load short-form multi-hop + biomedical train candidates."""
     from mas_deepr.config import Settings  # type: ignore[import-untyped, unused-ignore]
     from mas_deepr.data import (  # type: ignore[import-untyped, unused-ignore]
-        Question,
         load_hotpotqa,
         load_musique,
     )
@@ -416,32 +451,13 @@ def load_short_rl_candidates(
     from mas_deepr_eden.data.extra_sources import load_bioasq, load_twowiki
 
     settings = Settings()
-
-    def _convert(questions: Sequence[Question], source: str) -> list[PromptItem]:
-        out: list[PromptItem] = []
-        for q in questions:
-            if not q.gold_answer:
-                continue
-            out.append(
-                PromptItem(
-                    question_id=f"{source}-{q.id}",
-                    source=source,
-                    prompt=q.prompt,
-                    kind="short_form",
-                    answer=q.gold_answer,
-                    answer_aliases=list(q.answer_aliases),
-                    metadata=dict(q.metadata),
-                )
-            )
-        return out
-
-    items: list[PromptItem] = []
-    items.extend(_convert(load_musique(settings, split="train"), "musique"))
-    items.extend(load_twowiki(settings))
-    items.extend(load_bioasq(settings))
-    if include_hotpotqa:
-        items.extend(_convert(load_hotpotqa(settings, split="train"), "hotpotqa"))
-    return items
+    questions = [
+        *load_musique(settings),
+        *load_twowiki(settings),
+        *load_bioasq(settings),
+        *(load_hotpotqa(settings) if include_hotpotqa else []),
+    ]
+    return multihop_items(questions)
 
 
 def write_prompt_jsonl(path: Path, items: Sequence[PromptItem]) -> None:
@@ -453,6 +469,30 @@ def write_prompt_jsonl(path: Path, items: Sequence[PromptItem]) -> None:
     tmp.replace(path)
 
 
+def _has_search_hit(result: object) -> bool:
+    """True when an MCP academic search result returned at least one paper hit."""
+    if result is None:
+        return False
+    if isinstance(result, str):
+        text = result.strip()
+        if not text or text in ("[]", "{}", "null", '""'):
+            return False
+        if text.startswith(("[mcp_call_failed", "[fetch_failed")):
+            return False
+        return '"url"' in text or "http://" in text or "https://" in text
+    if isinstance(result, list):
+        return len(result) > 0
+    if isinstance(result, dict):
+        if result.get("error"):
+            return False
+        for key in ("results", "papers", "data", "items"):
+            val = result.get(key)
+            if isinstance(val, list):
+                return len(val) > 0
+        return bool(result.get("url") or result.get("doi"))
+    return False
+
+
 async def check_reachability(
     prompts_path: Path,
     *,
@@ -460,14 +500,13 @@ async def check_reachability(
     n: int = 100,
     seed: int = 0,
     concurrency: int = 8,
+    caller: ToolCaller | None = None,
 ) -> dict[str, Any]:
     """Probe ``n`` long-form prompts against live MCP academic search tools.
 
-    Checks whether ``semantic_scholar_search`` or ``pubmed_search`` returns at
-    least one hit for a short query extracted from each prompt.
+    Uses ``fastmcp_caller(mcp_url)`` (proper MCP ``initialize`` + session ID)
+    by default so HTTP MCP servers accept tool calls instead of returning 400.
     """
-    import httpx
-
     rows = [
         PromptItem.model_validate_json(line)
         for line in prompts_path.read_text(encoding="utf-8").splitlines()
@@ -477,35 +516,38 @@ async def check_reachability(
     rng = random.Random(seed)
     sample = rng.sample(long_rows, min(n, len(long_rows)))
 
+    call = caller or fastmcp_caller(mcp_url)
     sem = asyncio.Semaphore(max(1, concurrency))
     hits_by_group: Counter[str] = Counter()
     total_by_group: Counter[str] = Counter()
     errors = 0
 
-    async def _probe_one(client: httpx.AsyncClient, item: PromptItem) -> None:
+    async def _probe_one(item: PromptItem) -> None:
         nonlocal errors
         grp = rl_group(item)
         total_by_group[grp] += 1
         query = " ".join(item.prompt.split()[:14])
-        payload = {
-            "jsonrpc": "2.0",
-            "id": item.question_id,
-            "method": "tools/call",
-            "params": {
-                "name": "semantic_scholar_search",
-                "arguments": {"query": query, "max_results": 3},
-            },
-        }
         async with sem:
             try:
-                resp = await client.post(mcp_url, json=payload, timeout=30.0)
-                if resp.status_code == 200 and '"url"' in resp.text:
-                    hits_by_group[grp] += 1
+                res = await asyncio.wait_for(
+                    call(
+                        "semantic_scholar_search",
+                        {"query": query, "max_results": 3},
+                    ),
+                    timeout=30.0,
+                )
             except Exception:
                 errors += 1
+                return
+            if isinstance(res, str) and res.strip().startswith(
+                ("[mcp_call_failed", "[fetch_failed")
+            ):
+                errors += 1
+                return
+            if _has_search_hit(res):
+                hits_by_group[grp] += 1
 
-    async with httpx.AsyncClient() as client:
-        await asyncio.gather(*[_probe_one(client, item) for item in sample])
+    await asyncio.gather(*[_probe_one(item) for item in sample])
 
     total = sum(total_by_group.values())
     total_hits = sum(hits_by_group.values())
@@ -533,9 +575,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_build.add_argument("--out-dir", type=Path, required=True)
     p_build.add_argument("--exclude", type=Path, nargs="*", default=[])
     p_build.add_argument("--n-short", type=int, default=2000)
-    p_build.add_argument("--n-long", type=int, default=2000)
+    p_build.add_argument("--n-long", type=int, default=DEFAULT_N_LONG)
     p_build.add_argument("--short-ratio-stage2", type=float, default=0.5)
     p_build.add_argument("--min-musique-hops", type=int, default=V2_MIN_MUSIQUE_HOPS)
+    p_build.add_argument("--exclude-ngram", type=int, default=DEFAULT_EXCLUDE_NGRAM)
+    p_build.add_argument(
+        "--exclude-min-overlap", type=float, default=DEFAULT_EXCLUDE_MIN_OVERLAP
+    )
     p_build.add_argument("--no-hotpotqa", action="store_true")
     p_build.add_argument("--seed", type=int, default=1)
     p_build.add_argument("--ngram", type=int, default=DEFAULT_NGRAM)
@@ -572,15 +618,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(text)
         return 0
 
-    ex_ids, ex_norms, ex_counts = load_exclusions(args.exclude)
-    if args.eval_index_cache and args.eval_index_cache.is_file():
-        eval_index = EvalIndex.load(args.eval_index_cache)
-    else:
-        from mas_deepr.config import Settings  # type: ignore[import-untyped, unused-ignore]
+    from mas_deepr.config import Settings  # type: ignore[import-untyped, unused-ignore]
 
-        eval_index = load_eval_index(Settings(), n=args.ngram)
-        if args.eval_index_cache:
-            eval_index.save(args.eval_index_cache)
+    ex_ids, ex_norms, ex_counts = load_exclusions(args.exclude)
+    eval_index = load_eval_index(
+        Settings(),
+        n=args.ngram,
+        cache_path=args.eval_index_cache,
+        strict_sources=REQUIRED_EVAL_SOURCES,
+    )
 
     short_cands = load_short_rl_candidates(include_hotpotqa=not args.no_hotpotqa)
     long_cands, dropped_sub = load_drtulu_rl_long_candidates()
@@ -595,6 +641,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_long=args.n_long,
         short_ratio_stage2=args.short_ratio_stage2,
         min_musique_hops=args.min_musique_hops,
+        exclude_ngram=args.exclude_ngram,
+        exclude_min_overlap=args.exclude_min_overlap,
         seed=args.seed,
     )
     report.dropped_subsource = dropped_sub
