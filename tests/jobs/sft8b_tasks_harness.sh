@@ -135,7 +135,7 @@ if mod == "filter":
     lines = [l for p in sorted(g.glob("records-*.jsonl")) for l in open(p)]
     out.write_text("".join(lines))
     (g / "filtered.stats.json").write_text(json.dumps({
-        "records_fingerprint": records_fingerprint(shard_files(g)),
+        "records_fingerprint": records_fingerprint(shard_files(g)), "filter_policy": "step_drop",
         "out_bytes": out.stat().st_size, "out_sha256": file_sha256(out),
         "input_questions": len(lines) // 3, "kept_questions": len(lines) // 3,
         "kept_records": len(lines), "question_yield": 1.0,

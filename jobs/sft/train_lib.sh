@@ -258,10 +258,40 @@ run_unlock() {  # only our own lock
 
 # -- 1. data ------------------------------------------------------------------
 
+# Extra (prompt pool : generation dir) sets filtered + exported with the main one:
+# EXTRA_GEN="P:G ..." and/or lines of $GEN_DIR/extra_candidates.txt (paths
+# relative to $REPO or absolute). Pinned at the first filter in
+# $GEN_DIR/extra_sets.txt: a set whose generation is complete then is in for good,
+# one that finishes later never changes the data of a started SFT run.
+FILTER_POLICY=${FILTER_POLICY-step_drop}
+abs_path() { case $1 in /*) echo "$1" ;; *) echo "$REPO/$1" ;; esac; }
+pinned_extras() { [ -f "$GEN_DIR/extra_sets.txt" ] && grep -v '^[[:space:]]*$' "$GEN_DIR/extra_sets.txt"; return 0; }
+pin_extras() {
+  local f=$GEN_DIR/extra_sets.txt pair p g rc cands
+  [ -f "$f" ] && return 0
+  cands="${EXTRA_GEN:-} $(cat "$GEN_DIR/extra_candidates.txt" 2>/dev/null)"
+  : > "$f.tmp" || return 1
+  for pair in $cands; do
+    case $pair in *:*) ;; *) event "extra set '$pair': not PROMPTS:GEN_DIR, ignored"; continue ;; esac
+    p=$(abs_path "${pair%%:*}"); g=$(abs_path "${pair#*:}")
+    grep -qxF "$p:$g" "$f.tmp" && continue
+    python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$p" --gen-dir "$g" \
+      --filtered "$g/.none.jsonl" --data-dir "$g/.none" > /dev/null; rc=$?
+    if [ "$rc" -eq 11 ]; then
+      echo "$p:$g" >> "$f.tmp"; event "extra set $g: generation complete -> filtered + exported with $GEN_DIR"
+    else
+      event "extra set $g: not ready (data_ready rc=$rc) -> left out of this SFT data"
+    fi
+  done
+  mv "$f.tmp" "$f"
+}
 data_ready() {
+  local pair extra=()
+  while read -r pair; do extra+=(--extra "$pair"); done < <(pinned_extras)
+  # shellcheck disable=SC2086
   python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$PROMPTS" \
     --gen-dir "$GEN_DIR" --filtered "$GEN_DIR/filtered.jsonl" --data-dir "$DATA_DIR" \
-    --exclude $EXCLUDE  # word-split: one or more files
+    --exclude $EXCLUDE "${extra[@]}" ${FILTER_POLICY:+--filter-policy "$FILTER_POLICY"}
 }
 
 project_env() {  # project venv + mas-deepr clone + eval helpers (once per job)
@@ -286,7 +316,14 @@ export_data() {
 
 filter_data() {  # judge on GPU 0, resumable filter (score cache)
   project_env || return 1
-  local url pid rc extra=()
+  local url pid rc extra=() pair recs=$GEN_DIR prompts=$PROMPTS pools=()
+  pin_extras || return 1
+  while read -r pair; do recs="$recs,${pair#*:}"; pools+=("${pair%%:*}"); done < <(pinned_extras)
+  if [ ${#pools[@]} -gt 0 ]; then  # one prompt map for all sets (awk 1: newline-safe)
+    prompts=$GEN_DIR/prompts_filter.jsonl
+    awk 1 "$PROMPTS" "${pools[@]}" > "$prompts.tmp" && mv "$prompts.tmp" "$prompts" || return 1
+    event "filter: main + ${#pools[@]} extra set(s): $(wc -l < "$prompts") questions"
+  fi
   extra=(--set max_tokens="${CUTOFF_LEN:-16384}" --set tokenizer="${TOKENIZER:-Qwen/Qwen3-4B-Instruct-2507}" --set thinking="${THINKING_BOOL:-false}")
   [ -n "${CHAT_TEMPLATE:-}" ] && extra+=(--set chat_template="$SRC/$CHAT_TEMPLATE")
   event "filter: serving judge $JUDGE_MODEL"
@@ -295,7 +332,7 @@ filter_data() {  # judge on GPU 0, resumable filter (score cache)
     --gpu-memory-utilization 0.92 $(attn_flag) || return 1
   url=$SERVE_URL; pid=$SERVE_PID
   run_bg "$PYP" -m mas_deepr_eden.sft.filter --config "$SRC/sft/configs/filter.yaml" \
-    --set records="[$GEN_DIR]" --set prompts="$PROMPTS" --set out="$GEN_DIR/filtered.jsonl" \
+    --set records="[$recs]" --set prompts="$prompts" --set out="$GEN_DIR/filtered.jsonl" \
     "${extra[@]}" --set judge_model="$JUDGE_MODEL" --set judge_base_url="$url" \
     --set judge_self_hosted=true --set judge_concurrency=32
   rc=$?; stop_server "$pid"; event "filter rc=$rc"

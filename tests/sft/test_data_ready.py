@@ -216,3 +216,62 @@ def test_cli_prints_status_and_returns_code(
     ]
     assert data_ready.main(args) == NEED_FILTER
     assert json.loads(capsys.readouterr().out)["stage"] == "need_filter"
+
+
+def test_extra_set_and_filter_policy(layout: dict[str, Path], tmp_path: Path) -> None:
+    """An extra (pool, gen dir) set must be fully generated and filtered with the
+    main one; a filter output from another policy is filtered again."""
+    xprompts = _jsonl(tmp_path / "xprompts.jsonl", [{"question_id": "x1"}])
+    xgen = tmp_path / "xgen"
+    xgen.mkdir()
+    xshard = xgen / "records-00000.jsonl"
+    xshard.write_text(_record("x1").model_dump_json() + "\n")
+
+    def run(policy: str | None = "step_drop") -> tuple[int, dict[str, object]]:
+        return check(
+            prompts=layout["prompts"],
+            gen_dir=layout["gen"],
+            filtered=layout["filtered"],
+            data_dir=layout["data"],
+            exclude=[layout["exclude"]],
+            extra=[(xprompts, xgen)],
+            filter_policy=policy,
+        )
+
+    code, status = run()
+    assert code == GEN_INCOMPLETE and "generation:xgen" in status
+    _jsonl(xgen / "done.jsonl", [{"question_id": "x1", "status": "ok"}])
+    assert run()[0] == NEED_FILTER
+    # filtered over the main shards only: the extra set's shards are missing
+    _fake_filter(layout)
+    code, status = run()
+    assert code == NEED_FILTER and status["filter"] == {
+        "filtered": False,
+        "reason": "records changed",
+    }
+    stats_path = layout["filtered"].with_suffix(".stats.json")
+    stats = json.loads(stats_path.read_text())
+    stats["records_fingerprint"] = records_fingerprint(
+        [*shard_files(layout["gen"]), xshard]
+    )
+    stats_path.write_text(json.dumps(stats))
+    code, status = run()
+    assert code == NEED_FILTER
+    assert status["filter"]["reason"] == "filter policy None != step_drop"  # type: ignore[index]
+    assert run(policy=None)[0] == NEED_EXPORT
+    stats["filter_policy"] = "step_drop"
+    stats_path.write_text(json.dumps(stats))
+    assert run()[0] == NEED_EXPORT
+
+
+def test_cli_extra_needs_pair(layout: dict[str, Path]) -> None:
+    with pytest.raises(SystemExit):
+        data_ready.main(
+            [
+                "--prompts", str(layout["prompts"]),
+                "--gen-dir", str(layout["gen"]),
+                "--filtered", str(layout["filtered"]),
+                "--data-dir", str(layout["data"]),
+                "--extra", "no-colon",
+            ]
+        )  # fmt: skip

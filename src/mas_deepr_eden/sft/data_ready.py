@@ -17,7 +17,13 @@ judged from files alone:
 Usage::
 
     python3 src/mas_deepr_eden/sft/data_ready.py --prompts P --gen-dir G \\
-        --filtered G/filtered.jsonl --data-dir D --exclude E
+        --filtered G/filtered.jsonl --data-dir D --exclude E \\
+        [--extra P2:G2 ...] [--filter-policy step_drop]
+
+``--extra``: more (prompt pool, generation dir) sets filtered together with
+the main one (their generation must be complete; their shards count in the
+fingerprint). ``--filter-policy``: the filter output must say it used this
+policy, else the filter is run again (from its score cache).
 
 Prints one JSON status line (counts and file names only). Exit codes:
 0 ready, 10 export needed, 11 filter needed, 12 generation incomplete,
@@ -109,16 +115,27 @@ def generation_status(prompts: Path, gen_dir: Path) -> dict[str, object]:
     }
 
 
-def filter_status(filtered: Path, gen_dir: Path) -> dict[str, object]:
+def filter_status(
+    filtered: Path,
+    gen_dir: Path,
+    extra_dirs: Sequence[Path] = (),
+    policy: str | None = None,
+) -> dict[str, object]:
     stats_path = filtered.with_suffix(".stats.json")
     if not filtered.exists() or not stats_path.exists():
         return {"filtered": False, "reason": "no filter output"}
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
-    want = records_fingerprint(shard_files(gen_dir))
+    shards = shard_files(gen_dir) + [s for d in extra_dirs for s in shard_files(d)]
+    want = records_fingerprint(shards)
     got = stats.get("records_fingerprint")
     if got != want:
         reason = "no records_fingerprint" if got is None else "records changed"
         return {"filtered": False, "reason": reason}
+    if policy is not None and stats.get("filter_policy") != policy:
+        return {
+            "filtered": False,
+            "reason": f"filter policy {stats.get('filter_policy')} != {policy}",
+        }
     size, digest = stats.get("out_bytes"), stats.get("out_sha256")
     if size is None or digest is None:
         return {"filtered": False, "reason": "no out_sha256 in stats"}
@@ -163,17 +180,27 @@ def check(
     filtered: Path,
     data_dir: Path,
     exclude: Sequence[Path] = (),
+    extra: Sequence[tuple[Path, Path]] = (),
+    filter_policy: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """(exit code, status) for the earliest stage that is not done."""
     status: dict[str, object] = {}
-    for path in (prompts, gen_dir, *exclude):
+    extra_paths = [p for pair in extra for p in pair]
+    for path in (prompts, gen_dir, *exclude, *extra_paths):
         if not path.exists():
             status["missing"] = str(path)
             return MISSING_INPUT, {"stage": _STAGE[MISSING_INPUT], **status}
     status["generation"] = gen = generation_status(prompts, gen_dir)
     if gen["missing"]:
         return GEN_INCOMPLETE, {"stage": _STAGE[GEN_INCOMPLETE], **status}
-    status["filter"] = filt = filter_status(filtered, gen_dir)
+    for extra_prompts, extra_dir in extra:
+        part = generation_status(extra_prompts, extra_dir)
+        status[f"generation:{extra_dir.name}"] = part
+        if part["missing"]:
+            return GEN_INCOMPLETE, {"stage": _STAGE[GEN_INCOMPLETE], **status}
+    status["filter"] = filt = filter_status(
+        filtered, gen_dir, [d for _, d in extra], filter_policy
+    )
     if not filt["filtered"]:
         return NEED_FILTER, {"stage": _STAGE[NEED_FILTER], **status}
     status["export"] = exp = export_status(data_dir, filtered, exclude)
@@ -189,13 +216,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--filtered", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--exclude", type=Path, nargs="*", default=[])
+    parser.add_argument(
+        "--extra", action="append", default=[], metavar="PROMPTS:GEN_DIR"
+    )
+    parser.add_argument("--filter-policy", default=None)
     args = parser.parse_args(argv)
+    extra: list[tuple[Path, Path]] = []
+    for pair in args.extra:
+        prompts_part, sep, dir_part = pair.partition(":")
+        if not sep or not prompts_part or not dir_part:
+            parser.error(f"--extra wants PROMPTS:GEN_DIR, got {pair!r}")
+        extra.append((Path(prompts_part), Path(dir_part)))
     code, status = check(
         prompts=args.prompts,
         gen_dir=args.gen_dir,
         filtered=args.filtered,
         data_dir=args.data_dir,
         exclude=args.exclude,
+        extra=extra,
+        filter_policy=args.filter_policy or None,
     )
     print(json.dumps(status, sort_keys=True))
     return code

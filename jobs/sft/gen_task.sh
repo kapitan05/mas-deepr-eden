@@ -54,6 +54,7 @@ POOL_EXCLUDE=${POOL_EXCLUDE:-$EXCLUDE$([ -s "$REPO/runs/data/rl_prompts.jsonl" ]
 GEN_LIMIT=${GEN_LIMIT:-}
 MIN_GEN_LEFT_S=${MIN_GEN_LEFT_S:-5400}           # teacher load ~20-40 min: not worth less
 MIN_DATA_LEFT_S=${MIN_DATA_LEFT_S:-2400}
+FILTER_POLICY=${FILTER_POLICY-step_drop}        # filter output must use it (data_ready)
 MIN_ROWS=${MIN_ROWS:-1000}                       # export sanity floor
 MIN_THINK_FRAC=${MIN_THINK_FRAC:-0.5}            # assistant turns with <think> (export check)
 GEN_SBATCH=${GEN_SBATCH:-$SRC/jobs/sft/generate.sbatch}
@@ -77,9 +78,12 @@ wait_child() {  # wait_child PID -> its rc (signal-safe)
   CHILD=; return "$rc"
 }
 data_ready() {  # -> data_ready.py rc (0 ready, 10 export, 11 filter, 12 gen, 13 missing)
+  local pair extra=()  # extra sets pinned by the filter (train_lib.sh pin_extras)
+  [ -f "$OUT/extra_sets.txt" ] && while read -r pair; do [ -n "$pair" ] && extra+=(--extra "$pair"); done < "$OUT/extra_sets.txt"
   # shellcheck disable=SC2086
   python3 "$SRC/src/mas_deepr_eden/sft/data_ready.py" --prompts "$PROMPTS_EFF" \
-    --gen-dir "$OUT" --filtered "$OUT/filtered.jsonl" --data-dir "$SFT_OUT" --exclude $EXCLUDE
+    --gen-dir "$OUT" --filtered "$OUT/filtered.jsonl" --data-dir "$SFT_OUT" --exclude $EXCLUDE \
+    "${extra[@]}" ${FILTER_POLICY:+--filter-policy "$FILTER_POLICY"}
 }
 venv() {  # project venv (node-local; generate.sbatch reuses it: same LOCAL)
   [ -x "$LOCAL/venv/bin/python" ] && return 0

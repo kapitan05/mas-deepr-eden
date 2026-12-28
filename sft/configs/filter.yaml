@@ -22,6 +22,10 @@ require_call_reasons: true
 # Facts must come from the evidence, not the teacher's memory. Browser: every
 # number (year, count) in a finding must be in its tool results or prompt.
 require_grounded_numbers: true
+# Step drop (user decision 2026-12-28): a flagged row is dropped alone, plus a
+# Manager / Synthesizer row repeating a flagged number or URL; the question
+# stays with >= 1 clean Browser row. Replaces whole-trajectory rejection.
+step_drop: true
 # Short final answer: found in the tool results as text (exact phrase or all
 # words), else prompts/judge_grounded.yaml decides; unsupported -> dropped.
 require_grounded_answer: true

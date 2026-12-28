@@ -65,7 +65,9 @@ from mas_deepr_eden.sft.generate import atomic_write_text, is_transient
 from mas_deepr_eden.sft.grounding import (
     citation_problems,
     find_in_evidence,
+    numbers_in,
     plain_text,
+    unseen_urls,
     unsupported_numbers,
     urls_in,
 )
@@ -189,6 +191,11 @@ class FilterConfig(BaseModel):
     require_grounded_answer: bool = False
     grounding_evidence_chars: int = Field(default=80_000, ge=1000)
     reject_trajectory_on_browser_error: bool = True
+    # Step drop (replaces the two trajectory-level rejects above): a row with
+    # its own reject reasons is dropped alone; a Manager / Synthesizer row is
+    # also dropped when its output repeats a number or URL of a dropped
+    # Browser row; the question stays if >= 1 clean Browser row is left.
+    step_drop: bool = False
     max_removed_invalid_calls: int | None = 0
     tokenizer: str | None = None  # HF id; fills n_tokens when missing
     thinking: bool = False  # count reasoning_content with Qwen3 thinking template
@@ -463,6 +470,48 @@ def record_reject_reasons(
     ):
         reasons.append("too_many_tokens")
     return reasons
+
+
+def _output_text(record: SFTRecord) -> str:
+    """What the row trains the model to write: assistant contents and tool-call
+    arguments (not the thinking, which sees the Browser findings as input)."""
+    parts: list[str] = []
+    for m in record.messages:
+        if m.role != "assistant":
+            continue
+        parts.append(m.content or "")
+        parts.extend(c.function.arguments for c in m.tool_calls or [])
+    return "\n".join(parts)
+
+
+def step_drop(
+    evaluated: Sequence[tuple[SFTRecord, list[str]]],
+) -> tuple[list[SFTRecord], dict[str, str]]:
+    """Rows of one trajectory to keep, and dropped record_id -> why.
+
+    ``own``: the row has record-level reasons. A dropped Browser row's
+    numbers / URLs from no evidence (``unsupported_numbers``, ``unseen_urls``)
+    are flagged; a Manager or Synthesizer row whose output repeats one is
+    dropped too (``repeats_flagged``): it would teach the unsupported fact."""
+    drops: dict[str, str] = {}
+    numbers: set[str] = set()
+    urls: set[str] = set()
+    for record, reasons in evaluated:
+        if reasons:
+            drops[record.record_id] = f"{record.role}:own"
+            if record.role == "browser":
+                numbers |= unsupported_numbers(record)
+                urls |= unseen_urls(record)
+    for record, reasons in evaluated:
+        if reasons or record.role not in ("manager", "synthesizer"):
+            continue
+        if not numbers and not urls:
+            break
+        out = _output_text(record)
+        if numbers_in(out) & numbers or urls_in(out) & urls:
+            drops[record.record_id] = f"{record.role}:repeats_flagged"
+    kept = [r for r, _ in evaluated if r.record_id not in drops]
+    return kept, drops
 
 
 def score_short_form(answer_text: str, gold: str, aliases: Sequence[str] = ()) -> float:
@@ -931,6 +980,14 @@ class FilterStats(BaseModel):
     cache_hits: int = 0
     judge_calls: int | None = None
     records_fingerprint: str | None = None
+    # "step_drop" or "trajectory" (data_ready.py --filter-policy checks it)
+    filter_policy: str | None = None
+    # step_drop: questions by kind, and those whose Synthesizer answer is kept
+    input_by_kind: dict[str, int] = Field(default_factory=dict)
+    kept_by_kind: dict[str, int] = Field(default_factory=dict)
+    kept_with_answer: int = 0
+    kept_with_answer_by_kind: dict[str, int] = Field(default_factory=dict)
+    step_drops: dict[str, int] = Field(default_factory=dict)
     # The kept-records file as written: a copy cut short (node -> home
     # mirror) is caught by data_ready.py before anything is exported from it.
     out_bytes: int | None = None
@@ -1254,6 +1311,9 @@ async def filter_records(
     kept_scores: defaultdict[str, list[float]] = defaultdict(list)
     methods: Counter[str] = Counter()
     groundings: Counter[str] = Counter()
+    step_counts: Counter[str] = Counter()
+    kept_kinds: Counter[str] = Counter()
+    answer_kinds: Counter[str] = Counter()
     for question_id, candidates in scored.items():
         threshold = _threshold(items[question_id], cfg)
         best = select_best(candidates, threshold=threshold)
@@ -1291,6 +1351,26 @@ async def filter_records(
                 verdict.record_rejects[record.record_id] = reasons
             evaluated.append((record, reasons))
 
+        if cfg.step_drop:
+            survivors, drops = step_drop(evaluated)
+            step_counts.update(drops.values())
+            for record_id, why in drops.items():
+                if record_id not in verdict.record_rejects:
+                    verdict.record_rejects[record_id] = [why]
+            if any(r.role == "browser" for r in survivors):
+                kept.extend(survivors)
+                kept_scores[best.trajectory.source].append(best.score)
+                if best.grounding:
+                    groundings[best.grounding] += 1
+                verdict.kept = True
+                kind = items[question_id].kind
+                kept_kinds[kind] += 1
+                if any(r.role == "synthesizer" for r in survivors):
+                    answer_kinds[kind] += 1
+            else:
+                traj_rejects["no_clean_browser"] += 1
+                verdict.reason = "no_clean_browser"
+            continue
         synth_rejected = any(r.role == "synthesizer" and rs for r, rs in evaluated)
         browser_tainted = cfg.reject_trajectory_on_browser_error and any(
             r.role == "browser" and bool(set(rs) & _TAINTING_RECORD_REASONS)
@@ -1364,6 +1444,14 @@ async def filter_records(
     stats.trajectory_rejects = {k: v for k, v in traj_rejects.items() if v}
     stats.record_rejects = dict(rec_rejects)
     stats.balance_drops = balance
+    stats.filter_policy = "step_drop" if cfg.step_drop else "trajectory"
+    if cfg.step_drop:
+        regen_ids = {t.question_id for t in trajectories if t.question_id in items}
+        stats.input_by_kind = dict(Counter(items[q].kind for q in regen_ids))
+        stats.kept_by_kind = dict(kept_kinds)
+        stats.kept_with_answer = sum(answer_kinds.values())
+        stats.kept_with_answer_by_kind = dict(answer_kinds)
+        stats.step_drops = dict(step_counts)
     notes: Mapping[str, list[str]] = getattr(judge, "notes", {})
     for verdict in verdicts.values():
         verdict.judge_notes = list(
