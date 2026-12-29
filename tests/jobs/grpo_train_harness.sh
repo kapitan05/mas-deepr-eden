@@ -398,14 +398,14 @@ NODE_DIR=("$T/nodeA" "$T/nodeB")
 # 23. home quota: no room for a checkpoint copy -> skipped (one event per checkpoint), run DONE
 rm -rf "$H" "$T"/nodeA "$T"/nodeB
 echo 0 > "$T/homefree0"
-run_pair t23 GRPO_FAKE_HOME_FREE_MB="$T/homefree0" GRPO_MIRROR_MARGIN_MB=0; wait_pair
+run_pair t23 GRPO_FAKE_HOME_FREE_MB="$T/homefree0" GRPO_MIRROR_MARGIN_MB=0 GRPO_EXPORT_MB=0; wait_pair
 check "23: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
 check "23: DONE" test -f "$H/DONE"
 check "23: no resume copy" bash -c "! ls -d $H/resume/checkpoint-* >/dev/null 2>&1"
 check "23: skip logged once for checkpoint-4" test "$(grep -c 'checkpoint mirror of checkpoint-4 skipped: home quota' "$H/events.log")" = 1
 # 23b. an older home copy makes room only if it goes first -> removed, newer copy made
 rm -f "$H/DONE"; mkdir -p "$H/resume/checkpoint-2"; echo old > "$H/resume/checkpoint-2/w"; touch "$H/resume/checkpoint-2/COMPLETE"
-MAXS=6 run_pair t23b GRPO_FAKE_HOME_FREE_MB="$T/homefree0" GRPO_MIRROR_MARGIN_MB=0; wait_pair
+MAXS=6 run_pair t23b GRPO_FAKE_HOME_FREE_MB="$T/homefree0" GRPO_MIRROR_MARGIN_MB=0 GRPO_EXPORT_MB=0; wait_pair
 check "23b: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
 check "23b: newest checkpoint mirrored" test -f "$H/resume/checkpoint-6/COMPLETE"
 check "23b: older copy removed first" test ! -e "$H/resume/checkpoint-2"
@@ -416,6 +416,45 @@ rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/accelerate.txt"
 run_pair t24 GRPO_ALLOC_CONF=expandable_segments:True; wait_pair
 check "24: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
 check "24: alloc conf passed to the learner" grep -q "trl_train alloc=expandable_segments:True" "$STUB_LOG/accelerate.txt"
+# 25. export reserve: exports still to come are kept free first; the final copy waits for none
+LIBR() { HOME_OUT=$T/rsv/h NODE_OUT=$T/rsv/n GRPO_MAX_STEPS=$1 GRPO_EVAL_EVERY=$2 GRPO_EXPORT_MB=1 \
+  bash -c ". '$SRC/jobs/grpo/grpo_lib.sh'; _grpo_export_reserve_mb $3"; }
+rm -rf "$T/rsv"; mkdir -p "$T/rsv/h" "$T/rsv/n"
+check "25: stage 1 at step 10 keeps 2 exports" [ "$(LIBR 100 50 10)" = 2 ]
+check "25: stage 2 at step 10 keeps 5 exports" [ "$(LIBR 500 100 10)" = 5 ]
+check "25: off-grid final counted (7/3 at 6)" [ "$(LIBR 7 3 6)" = 1 ]
+mkdir -p "$T/rsv/n/eval-export/step-50"
+check "25: snapshot on node not yet exported counted" [ "$(LIBR 100 50 50)" = 2 ]
+mkdir -p "$T/rsv/h/evals/step-50" "$T/rsv/h/evals/step-100"; touch "$T/rsv/h/evals/step-50/READY"
+check "25: exported snapshot not counted" [ "$(LIBR 100 50 50)" = 1 ]
+touch "$T/rsv/h/evals/step-100/READY"
+check "25: all exported -> 0" [ "$(LIBR 100 50 100)" = 0 ]
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; echo 1000 > "$T/homefree1k"
+run_pair t25 GRPO_FAKE_HOME_FREE_MB="$T/homefree1k" GRPO_MIRROR_MARGIN_MB=0 GRPO_EXPORT_MB=2000; wait_pair
+check "25: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "25: final export made" test -f "$H/evals/step-4/READY"
+check "25: copy skipped (final export pending)" bash -c "! ls -d $H/resume/checkpoint-* >/dev/null 2>&1"
+check "25: reserve logged" grep -q "kept for exports to come" "$H/events.log"
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+run_pair t25b GRPO_FAKE_HOME_FREE_MB="$T/homefree1k" GRPO_MIRROR_MARGIN_MB=0 GRPO_EXPORT_MB=500; wait_pair
+check "25b: room for copy + export -> mirrored" test -f "$H/resume/checkpoint-4/COMPLETE"
+
+# 26. home room + SFT node dirs: dead copies of finished runs go at learner start
+rm -rf "$H" "$T"/nodeA "$T"/nodeB "$T/sftB"
+for n in grpo-fin grpo-run; do mkdir -p "$R/runs/grpo/$n/resume/checkpoint-9"; echo w > "$R/runs/grpo/$n/resume/checkpoint-9/w"; done
+touch "$R/runs/grpo/grpo-fin/DONE"
+for n in sft-fin sft-nofinal sft-run; do mkdir -p "$T/sftB/$n/checkpoint-91" "$R/runs/sft/$n"; done
+touch "$R/runs/sft/sft-fin/TRAIN_DONE" "$R/runs/sft/sft-nofinal/TRAIN_DONE"
+echo "runs/sft/sft-fin/evals/step-80" > "$R/runs/sft/sft-fin/FINAL_MODEL"
+run_pair t26 GRPO_SFT_NODE_BASE="$T/sftB" GRPO_TMP_NEED_GB=1 FAKE_FREE_GB="$T/fakefree"; wait_pair
+check "26: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "26: finished GRPO run's home copy removed" test ! -e "$R/runs/grpo/grpo-fin/resume/checkpoint-9"
+check "26: unfinished GRPO run's home copy kept" test -f "$R/runs/grpo/grpo-run/resume/checkpoint-9/w"
+check "26: finished SFT node dir removed" test ! -e "$T/sftB/sft-fin"
+check "26: SFT without FINAL_MODEL kept" test -d "$T/sftB/sft-nofinal/checkpoint-91"
+check "26: SFT still training kept" test -d "$T/sftB/sft-run/checkpoint-91"
+check "26: logged" bash -c "grep -q 'removed resume copy of finished run grpo-fin' $H/events.log && grep -q 'removed SFT node dir of finished run sft-fin' $H/events.log"
+rm -rf "$R/runs/grpo/grpo-fin" "$R/runs/grpo/grpo-run" "$R/runs/sft/sft-fin" "$R/runs/sft/sft-nofinal" "$R/runs/sft/sft-run"
 NODE_DIR=("${ND_SAVED[@]}")
 
 echo

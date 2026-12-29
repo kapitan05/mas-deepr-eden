@@ -216,6 +216,8 @@ _WRAPPER_ONLY_VARS = frozenset(
         "GRPO_TMP_EVICT_HF",
         "GRPO_CKPT_GB",
         "GRPO_NODE_BASE",
+        "GRPO_SFT_NODE_BASE",
+        "GRPO_EXPORT_MB",
         "GRPO_HOME_LIMIT_GB",
         "GRPO_HOME_FS",
         "GRPO_FAKE_HOME_FREE_MB",

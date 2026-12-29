@@ -133,6 +133,7 @@ else
   say "role=$ROLE (local ckpt step $MY_STEP, peer $OTHER_STEP)"
 fi
 if [ "$ROLE" != policy ]; then   # this node writes the checkpoints
+  grpo_home_room
   grpo_node_room "${GRPO_MEMORY_MODE:-fsdp2}" \
     || fail "node disk too small for checkpoints (save_total_limit ${GRPO_SAVE_TOTAL_LIMIT:-2} + 1 x ${GRPO_CKPT_GB:-110} GiB)"
 fi
@@ -205,17 +206,18 @@ mirror_all() {  # serialized: the periodic loop and the final call never overlap
       _grpo_timeout 180 cp "$NODE_OUT/$f" "$HOME_OUT/$f.tmp" && mv "$HOME_OUT/$f.tmp" "$HOME_OUT/$f"
     done
     [ -s "$NODE_OUT/run_config.json" ] && cp "$NODE_OUT/run_config.json" "$HOME_OUT/run_config.json"
+    # exports first: they have priority over the resume copy for home quota
+    for c in "$NODE_OUT"/eval-export/step-*; do   # trainer: bf16 snapshot + READY
+      s=${c##*-}
+      [[ $s =~ ^[0-9]+$ ]] && [ -f "$c/READY" ] || continue
+      grpo_export_eval_ckpt "$c" "$s" "$PY" && rm -rf "$c"
+    done
     if [ "$MIRROR_MODE" = full ]; then
       # --quiet: a checkpoint must be CKPT_QUIET_S old (the final call sets 0)
       grpo_mirror_state --quiet || true
     else  # telemetry/status/rubrics only: no checkpoint qualifies
       grpo_mirror_state "$NODE_OUT/.no-checkpoint" || true
     fi
-    for c in "$NODE_OUT"/eval-export/step-*; do   # trainer: bf16 snapshot + READY
-      s=${c##*-}
-      [[ $s =~ ^[0-9]+$ ]] && [ -f "$c/READY" ] || continue
-      grpo_export_eval_ckpt "$c" "$s" "$PY" && rm -rf "$c"
-    done
   ) 9>"$NODE_OUT/.mirror.lock"
 }
 grpo_start_mcp_with_watchdog "$PY" "$MAS_DIR" "$LOGD" || fail "MCP"

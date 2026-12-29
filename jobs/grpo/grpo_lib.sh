@@ -500,6 +500,17 @@ _grpo_home_free_mb() {  # MB left under the home quota; empty = unknown (no chec
 # oldest, so save_total_limit + 1 must fit beside our HF caches on node /tmp).
 # Removes node dirs of finished GRPO runs, then evicts re-downloadable model
 # caches (tmp_room.sh). 0 = room ok or not needed | other = still short.
+grpo_home_room() {  # home quota: resume copies of OTHER finished GRPO runs (DONE) are dead weight
+  local d n
+  for d in "$REPO"/runs/grpo/*/resume; do
+    [ -d "$d" ] || continue
+    n=$(basename "$(dirname "$d")")
+    [ "$n" != "$GRPO_RUN" ] && [ -f "$REPO/runs/grpo/$n/DONE" ] || continue
+    compgen -G "$d/checkpoint-*" > /dev/null || continue
+    rm -rf "$d"/checkpoint-* && grpo_event "home room: removed resume copy of finished run $n"
+  done
+}
+
 grpo_node_room() {  # grpo_node_room MEMORY_MODE
   case "$1" in fsdp2|fsdp2_offload) ;; *) return 0 ;; esac
   local need base d n
@@ -514,9 +525,35 @@ grpo_node_room() {  # grpo_node_room MEMORY_MODE
       rm -rf "$d" && grpo_event "node room: removed node dir of finished run $n"
     done
   fi
+  # SFT node dirs (LF output_dir: 1-2 full 107 GiB checkpoints) of runs whose
+  # training is done and final model chosen (weights at home): dead weight
+  for d in "${GRPO_SFT_NODE_BASE:-/tmp/$USER-sft}"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ -f "$REPO/runs/sft/$n/TRAIN_DONE" ] && [ -s "$REPO/runs/sft/$n/FINAL_MODEL" ] || continue
+    rm -rf "$d" && grpo_event "node room: removed SFT node dir of finished run $n"
+  done
   NEED_GB=$need TMP_ROOM_DIR=$(dirname "$NODE_OUT") HF_HUB_CACHE=${HF_HOME:-/tmp/$USER-hf}/hub \
     EVICT_HF=${GRPO_TMP_EVICT_HF-QuantTrio/Qwen3-235B-A22B-Thinking-2507-AWQ openai/gpt-oss-120b} \
     bash "$SRC/jobs/sft/tmp_room.sh"
+}
+
+_grpo_export_reserve_mb() {  # _grpo_export_reserve_mb STEP: home MB this stage's exports after STEP need
+  # exports: every GRPO_EVAL_EVERY steps (trainer) + the final model at GRPO_MAX_STEPS
+  local s=${1:-0} e=${GRPO_EVAL_EVERY:-0} m=${GRPO_MAX_STEPS:-0} n=0
+  [ -n "$s" ] || s=0
+  if [ "$e" -gt 0 ]; then n=$(( m / e - s / e )); [ "$n" -lt 0 ] && n=0; fi
+  local c cs   # snapshots on the node not yet exported (still being written)
+  for c in "${NODE_OUT:-/nonexistent}"/eval-export/step-*; do
+    cs=${c##*-}
+    [ -d "$c" ] && [[ $cs =~ ^[0-9]+$ ]] && [ "$cs" -le "$s" ] \
+      && [ ! -f "$HOME_OUT/evals/step-$cs/READY" ] && n=$((n + 1))
+  done
+  if [ ! -f "$HOME_OUT/evals/step-$m/READY" ] \
+      && { [ "$e" -le 0 ] || [ $(( m % e )) -ne 0 ] || [ "$n" -eq 0 ]; }; then
+    n=$((n + 1))
+  fi
+  echo $(( n * ${GRPO_EXPORT_MB:-16384} ))
 }
 
 grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
@@ -587,15 +624,18 @@ grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
   # home quota: the new copy must fit, counting the older copies it replaces;
   # if it fits only without them they go first (the node keeps the newest);
   # if not even then, keep the older copy and skip (one event per checkpoint).
-  local need_mb free_mb old_mb=0 o
-  need_mb=$(( $(du -sm "$ckpt" | cut -f1) + ${GRPO_MIRROR_MARGIN_MB:-5120} ))
+  # The exports still to come (evals/step-N, read by tracking/final evals and
+  # the next stage) have priority: their room is reserved first.
+  local need_mb free_mb old_mb=0 o reserve_mb
+  reserve_mb=$(_grpo_export_reserve_mb "$ckpt_step")
+  need_mb=$(( $(du -sm "$ckpt" | cut -f1) + ${GRPO_MIRROR_MARGIN_MB:-5120} + reserve_mb ))
   free_mb=$(_grpo_home_free_mb)
   if [ -n "$free_mb" ] && [ "$free_mb" -lt "$need_mb" ]; then
     for o in "$HOME_OUT"/resume/checkpoint-*; do
       [ -d "$o" ] && old_mb=$(( old_mb + $(du -sm "$o" | cut -f1) ))
     done
     if [ $(( free_mb + old_mb )) -lt "$need_mb" ]; then
-      [ -e "$NODE_OUT/.mirror-skipped-$n" ] || grpo_event "checkpoint mirror of $n skipped: home quota (need ${need_mb} MB, free ${free_mb} MB + older copies ${old_mb} MB)"
+      [ -e "$NODE_OUT/.mirror-skipped-$n" ] || grpo_event "checkpoint mirror of $n skipped: home quota (need ${need_mb} MB incl. ${reserve_mb} MB kept for exports to come, free ${free_mb} MB + older copies ${old_mb} MB)"
       touch "$NODE_OUT/.mirror-skipped-$n"
       return 0
     fi
