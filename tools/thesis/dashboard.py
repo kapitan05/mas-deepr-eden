@@ -40,6 +40,10 @@ FIGURES = [
     ("eval_by_checkpoint", "Tracking eval per checkpoint (subsets)"),
     ("eval_usage", "Tool calls and generated tokens per question (subsets)"),
     ("eval_tool_mix", "Tool mix per eval set (subsets)"),
+    ("grpo_reward", "GRPO: mean reward by step"),
+    ("grpo_rubrics", "GRPO stage 2: fixed and new rubrics"),
+    ("grpo_health", "GRPO: learning signal, lost answers, model calls"),
+    ("grpo_eval", "GRPO: tracking eval per checkpoint (subsets)"),
 ]
 SETS = ("indomain", "frames", "research_qa")
 

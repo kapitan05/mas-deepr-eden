@@ -4,10 +4,13 @@ model against the base model on the same questions.
 
 Input: ``<eval_root>/<model>/<bench>/{results.json, per_question.jsonl}`` as
 written by ``mas_deepr_eden.sft.eval_final grade``. Read-only. Smoke labels
-(``smoke-*``) are skipped. Single runs: counts and means, no intervals.
+(``smoke-*``) are skipped. Single runs: the 95% intervals are bootstrap over
+questions (percentile, fixed seed). They show how much a score depends on which
+questions were asked, not how much a second run would differ.
 """
 
 import json
+import random
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -32,6 +35,7 @@ TOOL_BUCKETS = (
 )
 CORRECT_AT = 0.5  # short-form: score >= this counts as correct (scores are 0/1)
 RUBRIC_TIE = 0.05  # long-form: |a - b| below this per question is a tie
+BOOTSTRAP = 2000  # resamples for the 95% intervals
 
 
 def _rows(path: Path) -> list[Row]:
@@ -50,6 +54,47 @@ def _rows(path: Path) -> list[Row]:
     return out
 
 
+def _calls(path: Path) -> list[Row]:
+    """A telemetry log (one JSON object per line); [] when it is not there."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[Row] = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def usage(rows: Sequence[Row], telemetry: Path) -> Row:
+    """Means per question. Model calls, tokens and the tool names come from the
+    run's own logs, so published answers of other systems do not have them."""
+    n = len(rows)
+    if not n:
+        return {}
+    out: Row = {
+        "tool_calls": _mean(_num(r.get("n_tool_calls")) or 0.0 for r in rows),
+        "answer_chars": _mean(_num(r.get("answer_chars")) or 0.0 for r in rows),
+    }
+    llm = _calls(telemetry / "llm_calls.jsonl")
+    if llm:
+        out["model_calls"] = round(len(llm) / n, 2)
+        for key, field in (("written", "output_tokens"), ("read", "input_tokens")):
+            total = sum(_num(c.get(field)) or 0.0 for c in llm)
+            out[f"tokens_{key}"] = round(total / n)
+    tools = Counter(
+        str(c.get("tool_name")) for c in _calls(telemetry / "tool_calls.jsonl")
+    )
+    if tools:
+        out["tools"] = dict(tools.most_common())
+    return out
+
+
 def _num(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -58,11 +103,32 @@ def _num(value: object) -> float | None:
 
 def _mean(values: Iterable[float]) -> float | None:
     vals = list(values)
-    return round(statistics.fmean(vals), 4) if vals else None
+    # 6 digits: tables round once more, 4 would turn 43.845 into 43.9
+    return round(statistics.fmean(vals), 6) if vals else None
 
 
 def _frac(count: int, n: int) -> float | None:
     return round(count / n, 4) if n else None
+
+
+def question_scores(path: Path) -> dict[str, float]:
+    """Score of every question in one per_question.jsonl."""
+    return {str(r.get("question_id")): _num(r.get("score")) or 0.0 for r in _rows(path)}
+
+
+def bootstrap_ci(values: Sequence[float]) -> list[float] | None:
+    """95% percentile interval of the mean over resampled questions."""
+    n = len(values)
+    if n < 2:
+        return None
+    rng = random.Random(0)
+    means = sorted(statistics.fmean(rng.choices(values, k=n)) for _ in range(BOOTSTRAP))
+    lo, hi = int(0.025 * BOOTSTRAP), int(0.975 * BOOTSTRAP) - 1
+    return [round(means[lo], 4), round(means[hi], 4)]
+
+
+# ResearchQA rubric levels, worst to best
+RQA_LEVELS = ("Not at all", "Barely", "Moderately", "Mostly", "Completely")
 
 
 def tool_bucket(n: int) -> str:
@@ -78,7 +144,7 @@ def breakdown(rows: Sequence[Row], bench: str) -> Row:
     if not n:
         return {"n": 0}
     scores = [_num(r.get("score")) or 0.0 for r in rows]
-    out: Row = {"n": n, "score_mean": _mean(scores)}
+    out: Row = {"n": n, "score_mean": _mean(scores), "ci95": bootstrap_ci(scores)}
     status = Counter(str(r.get("status")) for r in rows)
     out["status"] = {k: _frac(v, n) for k, v in sorted(status.items())}
     if bench in GRADED_SHORT:
@@ -110,6 +176,10 @@ def breakdown(rows: Sequence[Row], bench: str) -> Row:
         out["coverage_mean"] = _mean(
             c for r in rows if (c := _num(r.get("coverage"))) is not None
         )
+        levels = Counter(str(x) for r in rows for x in r.get("labels") or [])
+        out["rubric_levels"] = {
+            k: _frac(levels[k], sum(levels.values())) for k in RQA_LEVELS
+        }
     if bench == "sqav2":
         for key in SQAV2_METRICS:
             out[key] = _mean(_num(r.get(key)) or 0.0 for r in rows)
@@ -122,6 +192,10 @@ def breakdown(rows: Sequence[Row], bench: str) -> Row:
         out["cited_urls_seen"] = _frac(seen, urls)
     if bench == "healthbench":
         out["negative"] = _frac(sum(s < 0 for s in scores), n)
+        criteria = [c for r in rows for c in r.get("rubric") or []]
+        for key, sign in (("wanted_met", 1), ("unwanted_met", -1)):
+            met = [bool(c["met"]) for c in criteria if c["points"] * sign > 0]
+            out[key] = _frac(sum(met), len(met))
         themes: dict[str, list[float]] = defaultdict(list)
         for r, s in zip(rows, scores, strict=True):
             for tag in r.get("tags") or []:
@@ -145,7 +219,8 @@ def paired(model: Sequence[Row], base: Sequence[Row], bench: str) -> Row:
         "model_mean": _mean(a[q] for q in common),
         "base_mean": _mean(b[q] for q in common),
     }
-    out["diff"] = round((out["model_mean"] or 0.0) - (out["base_mean"] or 0.0), 4)
+    out["diff"] = round((out["model_mean"] or 0.0) - (out["base_mean"] or 0.0), 6)
+    out["diff_ci95"] = bootstrap_ci([a[q] - b[q] for q in common])
     if bench in GRADED_SHORT:
         cells = Counter((a[q] >= CORRECT_AT, b[q] >= CORRECT_AT) for q in common)
         out["both_correct"] = cells.get((True, True), 0)
@@ -202,6 +277,7 @@ def final_section(eval_root: Path, base: str = "base-qwen3-8b-think") -> Row:
                 continue
             entry: Row = _headline(results) if isinstance(results, Mapping) else {}
             entry["breakdown"] = breakdown(rows, bench)
+            entry["usage"] = usage(rows, d / "gen" / "telemetry")
             models.setdefault(label, {})[bench] = entry
             per_q.setdefault(label, {})[bench] = rows
     comparisons: Row = {}
