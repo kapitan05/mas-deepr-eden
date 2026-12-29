@@ -132,6 +132,10 @@ else
   fi
   say "role=$ROLE (local ckpt step $MY_STEP, peer $OTHER_STEP)"
 fi
+if [ "$ROLE" != policy ]; then   # this node writes the checkpoints
+  grpo_node_room "${GRPO_MEMORY_MODE:-fsdp2}" \
+    || fail "node disk too small for checkpoints (save_total_limit ${GRPO_SAVE_TOTAL_LIMIT:-2} + 1 x ${GRPO_CKPT_GB:-110} GiB)"
+fi
 
 # -- 2. environment (same on both nodes; proven in jobs/grpo/run.sh) -------------------
 load_profile_vars "$GRPO_PROFILE" || fail "bad profile $GRPO_PROFILE"
@@ -229,10 +233,10 @@ ACC=("${GRPO_ACC[@]}")
 MIRROR_PID=$!
 PIDS+=("$MIRROR_PID")
 grpo_event "learner start ($ROLE): model=$GRPO_MODEL steps=$GRPO_MAX_STEPS mode=$MODE vllm=$GRPO_VLLM_URL resume_step=$MY_STEP"
-# learner only (not vLLM): expandable segments cut fragmentation (memory probe
-# 12-29, 8B fsdp2: 80.3 GiB allocated but 94.0 of 95 reserved). GRPO_ALLOC_CONF=
-# (empty) = PyTorch default.
-CUDA_VISIBLE_DEVICES=$LEARNER_GPUS PYTORCH_CUDA_ALLOC_CONF=${GRPO_ALLOC_CONF-expandable_segments:True} \
+# GRPO_ALLOC_CONF (learner only): PYTORCH_CUDA_ALLOC_CONF; unset = PyTorch default.
+# expandable_segments:True tested 12-29 on 8B fsdp2: no gain (94.0 of 95 GiB
+# reserved either way, same step times), so the proven default stays.
+CUDA_VISIBLE_DEVICES=$LEARNER_GPUS env ${GRPO_ALLOC_CONF:+PYTORCH_CUDA_ALLOC_CONF=$GRPO_ALLOC_CONF} \
   "$VENV/bin/accelerate" launch "${ACC[@]}" \
   -m mas_deepr_eden.grpo.trl_train > "$LOGP-learner.log" 2>&1 &
 LP=$!

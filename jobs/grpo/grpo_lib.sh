@@ -483,6 +483,42 @@ grpo_restore_state() {
   return 0
 }
 
+_grpo_home_free_mb() {  # MB left under the home quota; empty = unknown (no check)
+  # GRPO_HOME_LIMIT_GB: the soft quota (Eden 12-29: 200 GiB soft / 220 hard; the
+  # project quota's usage reads wrong while an OST is down, the user one works).
+  if [ -n "${GRPO_FAKE_HOME_FREE_MB:-}" ]; then cat "$GRPO_FAKE_HOME_FREE_MB"; return 0; fi
+  command -v lfs >/dev/null 2>&1 || return 0
+  local used
+  used=$(_grpo_timeout 60 lfs quota -q -u "$USER" "${GRPO_HOME_FS:-/mnt/evafs}" 2>/dev/null \
+    | awk 'NR == 1 {gsub(/[^0-9]/, "", $2); print $2}')
+  [[ $used =~ ^[0-9]+$ ]] || return 0
+  echo $(( ${GRPO_HOME_LIMIT_GB:-200} * 1024 - used / 1024 ))
+}
+
+# Node disk room for full-weight checkpoints (memory probe 12-29: one 8B fsdp2
+# checkpoint = 107 GiB; the trainer writes the new one before it deletes the
+# oldest, so save_total_limit + 1 must fit beside our HF caches on node /tmp).
+# Removes node dirs of finished GRPO runs, then evicts re-downloadable model
+# caches (tmp_room.sh). 0 = room ok or not needed | other = still short.
+grpo_node_room() {  # grpo_node_room MEMORY_MODE
+  case "$1" in fsdp2|fsdp2_offload) ;; *) return 0 ;; esac
+  local need base d n
+  need=${GRPO_TMP_NEED_GB:-$(( (${GRPO_SAVE_TOTAL_LIMIT:-2} + 1) * ${GRPO_CKPT_GB:-110} + 10 ))}
+  [ "$need" -gt 0 ] || return 0
+  base=${GRPO_NODE_BASE:-/tmp/$USER-grpo}
+  if [ "$(dirname "$NODE_OUT")" = "$base" ]; then
+    for d in "$base"/*/; do
+      [ -d "$d" ] || continue
+      n=$(basename "$d")
+      [ "$n" != "$GRPO_RUN" ] && [ -f "$REPO/runs/grpo/$n/DONE" ] || continue
+      rm -rf "$d" && grpo_event "node room: removed node dir of finished run $n"
+    done
+  fi
+  NEED_GB=$need TMP_ROOM_DIR=$(dirname "$NODE_OUT") HF_HUB_CACHE=${HF_HOME:-/tmp/$USER-hf}/hub \
+    EVICT_HF=${GRPO_TMP_EVICT_HF-QuantTrio/Qwen3-235B-A22B-Thinking-2507-AWQ openai/gpt-oss-120b} \
+    bash "$SRC/jobs/sft/tmp_room.sh"
+}
+
 grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
   # Pass --quiet from the background periodic watcher during active training so
   # freshly written checkpoints wait CKPT_QUIET_S seconds. Omit --quiet for the
@@ -548,6 +584,24 @@ grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
   local n; n=$(basename "$ckpt")
   [ -f "$HOME_OUT/resume/$n/COMPLETE" ] && return 0
   rm -rf "$HOME_OUT/resume/$n.part"
+  # home quota: the new copy must fit, counting the older copies it replaces;
+  # if it fits only without them they go first (the node keeps the newest);
+  # if not even then, keep the older copy and skip (one event per checkpoint).
+  local need_mb free_mb old_mb=0 o
+  need_mb=$(( $(du -sm "$ckpt" | cut -f1) + ${GRPO_MIRROR_MARGIN_MB:-5120} ))
+  free_mb=$(_grpo_home_free_mb)
+  if [ -n "$free_mb" ] && [ "$free_mb" -lt "$need_mb" ]; then
+    for o in "$HOME_OUT"/resume/checkpoint-*; do
+      [ -d "$o" ] && old_mb=$(( old_mb + $(du -sm "$o" | cut -f1) ))
+    done
+    if [ $(( free_mb + old_mb )) -lt "$need_mb" ]; then
+      [ -e "$NODE_OUT/.mirror-skipped-$n" ] || grpo_event "checkpoint mirror of $n skipped: home quota (need ${need_mb} MB, free ${free_mb} MB + older copies ${old_mb} MB)"
+      touch "$NODE_OUT/.mirror-skipped-$n"
+      return 0
+    fi
+    for o in "$HOME_OUT"/resume/checkpoint-*; do rm -rf "$o"; done
+    grpo_event "home quota: older resume copies removed before mirroring $n (need ${need_mb} MB, free ${free_mb} MB)"
+  fi
   if _grpo_timeout 3600 cp -r "$ckpt" "$HOME_OUT/resume/$n.part" \
       && { [ ! -s "$NODE_OUT/rubric_buffer.json" ] || cp "$NODE_OUT/rubric_buffer.json" "$HOME_OUT/resume/$n.part/rubric_buffer.json"; } \
       && touch "$HOME_OUT/resume/$n.part/COMPLETE" \

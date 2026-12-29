@@ -21,7 +21,8 @@
     "GRPO_LEARNING_RATE": "5e-7",
     "GRPO_EPSILON_HIGH": "0.2",
     "GRPO_INITIAL_CONCURRENCY": "64",
-    "GRPO_GRADIENT_ACCUMULATION_STEPS": "32"
+    "GRPO_GRADIENT_ACCUMULATION_STEPS": "32",
+    "GRPO_SAVE_TOTAL_LIMIT": "1"
   },
   "requires": [
     "runs/data/rl/rl_prompts_stage1.jsonl"
@@ -33,5 +34,5 @@
   "min_tmp_gb": 200,
   "code_rev": "night/grpo-runner",
   "cooldown_min": 10,
-  "note": "M3.4 runner smoke (TRL AsyncGRPO, base Qwen3-8B thinking, Stage 1 verifiable): 4 steps x 4 rollouts, save every 2 -> proves vLLM DP=2 + NCCL weight sync + multi-agent rollouts + FSDP2 8B memory + checkpoint + DONE/eval export. step_metrics.jsonl (peak GPU GiB, step time) sizes the real run. Needs no SFT model. code_rev: switch to sft-train-eval once merged. 12-29 user: DR-Tulu batch = 32 questions x 8 answers per optimizer step (open-instruct num_unique_prompts_rollout 32, num_mini_batches 1). TRL sizes a step in tokens (2 learners x GA x ~31k-token rows), so GA is set from measured tokens per group (pilot s1 62k -> GA 32; pilot s2 mix 73-76k -> GA 40); actual groups/step = W&B batch/groups_per_step. lr 5e-7 and symmetric clip 0.2 as DR-Tulu; concurrency 128 (start 64) so rollouts keep up."
+  "note": "M3.4 runner smoke (TRL AsyncGRPO, base Qwen3-8B thinking, Stage 1 verifiable): 4 steps x 4 rollouts, save every 2 -> proves vLLM DP=2 + NCCL weight sync + multi-agent rollouts + FSDP2 8B memory + checkpoint + DONE/eval export. step_metrics.jsonl (peak GPU GiB, step time) sizes the real run. Needs no SFT model. code_rev: switch to sft-train-eval once merged. 12-29 user: DR-Tulu batch = 32 questions x 8 answers per optimizer step (open-instruct num_unique_prompts_rollout 32, num_mini_batches 1). TRL sizes a step in tokens (2 learners x GA x ~31k-token rows), so GA is set from measured tokens per group (pilot s1 62k -> GA 32; pilot s2 mix 73-76k -> GA 40); actual groups/step = W&B batch/groups_per_step. lr 5e-7 and symmetric clip 0.2 as DR-Tulu; concurrency 128 (start 64) so rollouts keep up. 12-29: save_total_limit 1 (an 8B checkpoint = 107 GiB; a save briefly holds 2 = 214 GiB on node /tmp); train_grpo.sh frees node /tmp first (finished runs' node dirs, then the teacher/judge HF caches) or fails fast. Home copy (resume/) only if the home quota has room (older copy goes first), else skipped with an event."
 }

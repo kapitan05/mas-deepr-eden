@@ -14,6 +14,8 @@ SRC=$(cd "$(dirname "$0")/../.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/grpo-harness.XXXXXX")
 export USER=${USER:-t} HOME=$T UV_CACHE_DIR=$T/uvc CODE=$SRC
 export STUB_LOG=$T/stublog GRPO_MCP_BOOT_S=1 GRPO_WATCHDOG_POLL_S=5 LOCK_BEAT_S=5
+# home quota (lfs) faked: plenty of room unless a test says otherwise
+echo 1000000 > "$T/homefree"; export GRPO_FAKE_HOME_FREE_MB=$T/homefree
 trap 'pkill -f "$T/stub/" 2>/dev/null; rm -rf "$T"' EXIT
 FAILS=0
 ok() { echo "ok   $*"; }
@@ -58,7 +60,7 @@ exec python3 "$HOME/stub/server.py" "$port"
 EOF
 cat > "$STUB/accelerate" <<'EOF'
 #!/bin/bash
-echo "accelerate $*" >> "$STUB_LOG/accelerate.txt"
+echo "accelerate $* alloc=${PYTORCH_CUDA_ALLOC_CONF:-unset}" >> "$STUB_LOG/accelerate.txt"
 exec python3 "$HOME/stub/trainer.py"
 EOF
 cat > "$STUB/trainer.py" <<'EOF'
@@ -142,7 +144,7 @@ run_pair() {  # run_pair TAG [ENV...]: both ranks; sets RC0 RC1
     env SLURM_JOB_ID=$JOB TASK_NODE_RANK=$r TASK_NNODES=2 TASK_ATTEMPT=1 \
       TASK_LOCAL="$T/local$r-$JOB" NODE_OUT="${NODE_DIR[$r]}" \
       GRPO_RUN=grpo-h GRPO_MODEL=Qwen/Qwen3-8B GRPO_PROMPTS="$P" \
-      GRPO_MAX_STEPS="${MAXS:-4}" GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 "$@" \
+      GRPO_MAX_STEPS="${MAXS:-4}" GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 GRPO_TMP_NEED_GB=0 "$@" \
       bash "$SRC/jobs/grpo/train_grpo.sh" > "$T/$tag.$r.log" 2>&1 &
     PID[$r]=$!
   done
@@ -154,7 +156,7 @@ run_single() {  # run_single TAG [ENV...]: one W2 node (2 GPUs); sets SPID
   env SLURM_JOB_ID=$JOB TASK_NODE_RANK=0 TASK_NNODES=1 TASK_ATTEMPT=1 CUDA_VISIBLE_DEVICES=0,1 \
     TASK_LOCAL="$T/local-s-$JOB" NODE_OUT="$T/nodeS" \
     GRPO_RUN=grpo-h GRPO_MODEL=Qwen/Qwen3-8B GRPO_PROMPTS="$P" \
-    GRPO_MAX_STEPS="${MAXS:-4}" GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 "$@" \
+    GRPO_MAX_STEPS="${MAXS:-4}" GRPO_SAVE_STEPS=2 GRPO_MIRROR_S=1 GRPO_TMP_NEED_GB=0 "$@" \
     bash "$SRC/jobs/grpo/train_grpo.sh" > "$T/$tag.log" 2>&1 &
   SPID=$!
 }
@@ -175,6 +177,7 @@ check "1: learner got vLLM url, MCP, ctx" grep -q "start=0 out=$T/nodeB url=http
 check "1: default memory mode -> FSDP2 config file (not DDP)" grep -q -- "--num_processes 2 --main_process_port [0-9]* --config_file .*accelerate_fsdp2.yaml -m mas_deepr_eden.grpo.trl_train" "$STUB_LOG/accelerate.txt"
 check "1: no --multi_gpu (DDP = 8B OOM)" bash -c "! grep -q -- --multi_gpu $STUB_LOG/accelerate.txt"
 check "1: default yaml without offload" grep -q "fsdp_offload_params: false" "${NODE_DIR[1]}/accelerate_fsdp2.yaml"
+check "1: learner: PyTorch default allocator (no PYTORCH_CUDA_ALLOC_CONF)" grep -q "trl_train alloc=unset" "$STUB_LOG/accelerate.txt"
 check "1: checkpoint mirrored home (COMPLETE)" test -f "$H/resume/checkpoint-4/COMPLETE"
 check "1: groups.jsonl mirrored" test "$(wc -l < "$H/groups.jsonl")" = 4
 check "1: run lock released" test ! -e "$H/RUN_LOCK"
@@ -356,6 +359,64 @@ run_single t18b HF_TOKEN=fake HF_BACKUP_REPO=own/runs GRPO_HF_PUSH=0; wait "$SPI
 check "18b: push off: rc 0 (got $RC)" [ "$RC" = 0 ]
 check "18b: push off: no hf_backup call" test ! -s "$STUB_LOG/hf.txt"
 check "18b: push off: no ON_HF, export still READY" test ! -e "$H/evals/step-4/ON_HF" -a -f "$H/evals/step-4/READY"
+
+ND_SAVED=("${NODE_DIR[@]}"); NODE_DIR=("$T/nodeA" "$T/nodeB")
+# 20. node disk: learner node still short after eviction -> fail fast (rc 1 both)
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/train.txt"
+echo 10 > "$T/fakefree"
+run_pair t20 GRPO_TMP_NEED_GB=50 FAKE_FREE_GB="$T/fakefree" GRPO_TMP_EVICT_HF=; wait_pair
+check "20: node disk short -> rc 1/1 (got $RC0/$RC1)" [ "$RC0" = 1 ] && [ "$RC1" = 1 ]
+check "20: reason logged" grep -q "node disk too small for checkpoints" "$H/events.log"
+check "20: learner never launched" test ! -s "$STUB_LOG/train.txt"
+
+# 21. node disk: evicting our own re-downloadable model cache makes room -> run proceeds
+rm -rf "$H" "$T"/nodeA "$T"/nodeB "$T/hf"
+M=$T/hf/hub/models--zzorg--zz-evict-me; mkdir -p "$M/snapshots/s1" "$T/hf/hub/blobs"
+printf 'xx' > "$T/hf/hub/blobs/b1"; ln -s "$T/hf/hub/blobs/b1" "$M/snapshots/s1/w.safetensors"
+echo 49 > "$T/fakefree"
+run_pair t21 GRPO_HF_HOME="$T/hf" GRPO_TMP_NEED_GB=50 FAKE_FREE_GB="$T/fakefree" GB_BYTES=1 \
+  GRPO_TMP_EVICT_HF=zzorg/zz-evict-me; wait_pair
+check "21: room after eviction -> rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "21: model cache evicted" test ! -e "$M" -a ! -e "$T/hf/hub/blobs/b1"
+check "21: eviction in the learner log" grep -q "zzorg/zz-evict-me: evicted" "$T/t21.1.log"
+check "21: policy node does not check (no room log)" bash -c "! grep -q tmp-room $T/t21.0.log"
+
+# 22. node room: node dirs of finished runs (DONE at home) removed, others kept
+rm -rf "$H" "$T"/nodeA "$T"/nodeB "$T/baseB"
+mkdir -p "$T/baseB/grpo-old" "$T/baseB/grpo-live" "$R/runs/grpo/grpo-old"
+touch "$R/runs/grpo/grpo-old/DONE" "$T/baseB/grpo-old/x" "$T/baseB/grpo-live/x"
+echo 100 > "$T/fakefree"
+NODE_DIR=("$T/nodeA" "$T/baseB/grpo-h")
+run_pair t22 GRPO_NODE_BASE="$T/baseB" GRPO_TMP_NEED_GB=1 FAKE_FREE_GB="$T/fakefree"; wait_pair
+check "22: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "22: finished run's node dir removed" test ! -e "$T/baseB/grpo-old"
+check "22: unfinished run's node dir kept" test -e "$T/baseB/grpo-live/x"
+check "22: own node dir kept (checkpoints)" bash -c "ls -d $T/baseB/grpo-h/checkpoint-* >/dev/null"
+check "22: removal logged" grep -q "removed node dir of finished run grpo-old" "$H/events.log"
+NODE_DIR=("$T/nodeA" "$T/nodeB")
+
+# 23. home quota: no room for a checkpoint copy -> skipped (one event per checkpoint), run DONE
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+echo 0 > "$T/homefree0"
+run_pair t23 GRPO_FAKE_HOME_FREE_MB="$T/homefree0" GRPO_MIRROR_MARGIN_MB=0; wait_pair
+check "23: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "23: DONE" test -f "$H/DONE"
+check "23: no resume copy" bash -c "! ls -d $H/resume/checkpoint-* >/dev/null 2>&1"
+check "23: skip logged once for checkpoint-4" test "$(grep -c 'checkpoint mirror of checkpoint-4 skipped: home quota' "$H/events.log")" = 1
+# 23b. an older home copy makes room only if it goes first -> removed, newer copy made
+rm -f "$H/DONE"; mkdir -p "$H/resume/checkpoint-2"; echo old > "$H/resume/checkpoint-2/w"; touch "$H/resume/checkpoint-2/COMPLETE"
+MAXS=6 run_pair t23b GRPO_FAKE_HOME_FREE_MB="$T/homefree0" GRPO_MIRROR_MARGIN_MB=0; wait_pair
+check "23b: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "23b: newest checkpoint mirrored" test -f "$H/resume/checkpoint-6/COMPLETE"
+check "23b: older copy removed first" test ! -e "$H/resume/checkpoint-2"
+check "23b: logged" grep -q "older resume copies removed before mirroring" "$H/events.log"
+
+# 24. GRPO_ALLOC_CONF reaches the learner only when set
+rm -rf "$H" "$T"/nodeA "$T"/nodeB; : > "$STUB_LOG/accelerate.txt"
+run_pair t24 GRPO_ALLOC_CONF=expandable_segments:True; wait_pair
+check "24: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "24: alloc conf passed to the learner" grep -q "trl_train alloc=expandable_segments:True" "$STUB_LOG/accelerate.txt"
+NODE_DIR=("${ND_SAVED[@]}")
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL OK"; else echo "$FAILS FAILED"; fi
