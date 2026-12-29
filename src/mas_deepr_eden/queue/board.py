@@ -74,6 +74,28 @@ DEFAULT_CONFIG: dict[str, str] = {
     "POOL_CPU": "0",
     "POOL_EVERY_S": "600",
     "BOARD_EVERY_S": "300",
+    # Parked workers (keeper.arm_jobs, plan 2026-12-28): pending worker jobs the
+    # user parked with `scontrol update nice=PARK_NICE` keep their queue age
+    # (nice is subtracted from the priority, age still grows) and are un-parked
+    # (nice 0) just in time. Lists are comma-separated task ids / board paths.
+    "ARM_ENABLE": "0",  # 1: the keeper un-parks jobs by the rules below
+    "PARK_NICE": "150000",  # pending wk-* jobs with nice >= this are parked
+    "ARM_LEAD_MIN": "180",  # an ARM_CONTINUE task's job has < this left -> arm next
+    "ARM_CONFIRM_S": "120",  # a rule must hold this long before a job is armed
+    "ARM_READY_S": "600",  # a task ready this long without a taker -> arm
+    "ARM_W1_MIN_PRIO": "60",  # ready W1 tasks from this priority arm W1 jobs
+    "ARM_W1_MAX": "2",  # at most this many W1 jobs armed + running
+    "ARM_CONTINUE": "",  # long tasks that move from job to job (SFT, GRPO)
+    "ARM_W4_WHEN": "",  # any of these files exists -> arm a W4 job (GRPO start)
+    # A lane with nothing to do stays (until the job end) while one of these
+    # tasks runs in another job that ends STANDBY_MARGIN_S before this one: it
+    # takes the task over when that job's time is up.
+    "STANDBY_TASKS": "",
+    "STANDBY_MARGIN_S": "1800",
+    # Kinds of running regular tasks that yield (USR1, resumable) to a ready
+    # STANDBY_TASKS task of higher priority, e.g. "eval,eval-final".
+    "YIELD_KINDS": "",
+    "W4_WAITING_FRESH_S": "600",  # keeper flag age: an armed W4 job is pending
 }
 
 

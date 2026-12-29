@@ -4,12 +4,12 @@ User decision 2026-12-28 #5: train 5 epochs, export epoch 3 (+ epoch 1 and the
 final step); after the tracking eval, ``FINAL_MODEL`` = the better of epoch 3
 and the final step (epoch 5), so the final-benchmark tasks start on it.
 
-Score of a step = mean of the tracking metrics both candidates have, among:
-FRAMES subset accuracy, ResearchQA subset rubric score, in-domain short
-accuracy, in-domain long score (graded.json over metrics.json). A tie keeps
-the final step. Writes ``<run>/FINAL_MODEL`` (first line: the step's weights
-dir, repo-relative) and ``FINAL_MODEL.json`` (scores, rule); never overwrites
-an existing FINAL_MODEL (a human choice wins).
+Score of a step = mean over the tracking benches both candidates have fully
+graded (track_final.py, user 2026-12-28: FRAMES 100, ResearchQA 100,
+HealthBench 100, SimpleQA 100, SQAv2 100 with the final protocol; no
+in-domain set). A tie keeps the final step. Writes ``<run>/FINAL_MODEL``
+(first line: the step's weights dir, repo-relative) and ``FINAL_MODEL.json``
+(scores, rule); never overwrites an existing FINAL_MODEL (a human choice wins).
 
 Usage::
 
@@ -28,29 +28,17 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-# (name, keys in order of preference)
-METRICS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("frames_acc", ("graded/frames/short/acc", "eval/frames/short/acc")),
-    ("rqa_score", ("graded/research_qa/long/score",)),
-    ("indomain_short", ("graded/indomain/short/acc", "eval/indomain/short/acc")),
-    ("indomain_long", ("graded/indomain/long/score",)),
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mas_deepr_eden.sft.track_final import BENCHES, model_scores, subset_ids
+
+SETS = Path("runs/data/eval_final/track")
 
 
-def step_metrics(step_dir: Path) -> dict[str, float]:
-    merged: dict[str, float] = {}
-    for name in ("metrics.json", "graded.json"):  # graded wins
-        path = step_dir / name
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            merged.update({k: v for k, v in data.items() if isinstance(v, int | float)})
-    out: dict[str, float] = {}
-    for name, keys in METRICS:
-        for key in keys:
-            if key in merged:
-                out[name] = float(merged[key])
-                break
-    return out
+def step_metrics(step_dir: Path, sets: Path) -> dict[str, float]:
+    """{bench: subset score} of the benches fully graded in step_dir/track."""
+    if not (sets / "manifest.json").exists():
+        return {}
+    return model_scores(step_dir / "track", subset_ids(sets))
 
 
 def final_step(eval_root: Path) -> int | None:
@@ -67,7 +55,7 @@ def choose(
     candidates: Sequence[tuple[str, int, dict[str, float]]],
 ) -> tuple[tuple[str, int, dict[str, float]], list[str], dict[str, float]]:
     """(winner, compared metric names, score per label). Last candidate wins ties."""
-    common = [name for name, _ in METRICS if all(name in m for _, _, m in candidates)]
+    common = [name for name in BENCHES if all(name in m for _, _, m in candidates)]
     if not common:
         raise ValueError("no tracking metric common to all candidates")
     scores = {
@@ -106,7 +94,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     early = int(marker.read_text().split()[0])
     candidates = []
     for label, step in ((f"epoch-{args.epoch}", early), ("final", last)):
-        metrics = step_metrics(eval_root / f"step-{step}")
+        metrics = step_metrics(eval_root / f"step-{step}", args.repo / SETS)
         if not metrics:
             print(
                 json.dumps({"error": f"step-{step} ({label}) has no tracking metrics"})
@@ -126,7 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "chosen": label,
         "step": step,
         "weights": str(rel),
-        "rule": "mean of common tracking metrics; tie -> final step",
+        "rule": "mean of the tracking benches both have; tie -> final step",
         "metrics_compared": common,
         "scores": {k: round(v, 4) for k, v in scores.items()},
         "candidates": {lbl: {"step": s, **m} for lbl, s, m in candidates},

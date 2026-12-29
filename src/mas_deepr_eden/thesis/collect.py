@@ -14,21 +14,25 @@ missing file leaves its section out (results arrive over days)::
     sft/<run>/evals/step-N/{metrics.json, graded.json, KEEP,
                             gen/<set>/telemetry/tool_calls.jsonl}
     eval_final/<model>/<bench>/{results.json, per_question.jsonl}   (thesis.final)
+    grpo/<run>/{step_metrics.jsonl, groups.jsonl, ..., evals/step-N/}   (thesis.grpo)
 
 Defaults are the 8B thinking run (gen/v3-think, data/sft-8b-think,
 sft/qwen3-8b-think); the 4B run: ``--run qwen3-4b --gen v2 --data sft``.
 """
 
 import argparse
+import csv
 import json
 import re
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from mas_deepr_eden.thesis.final import final_section
+from mas_deepr_eden.thesis.grpo import DEFAULT_RUNS, grpo_section
+from mas_deepr_eden.thesis.tracking import tracking_rows
 
 Row = dict[str, Any]
 EVAL_SETS = ("indomain", "frames", "research_qa")
@@ -69,8 +73,40 @@ def _ratio(num: object, den: object) -> float | None:
 # -- data ----------------------------------------------------------------------
 
 
+def source_table(path: Path) -> list[Row]:
+    """Kept questions per source and type, with the size of the teacher's runs
+    (means per kept question), from ``every-question.csv``."""
+    try:
+        with path.open(encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError:
+        return []
+    groups: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for r in rows:
+        groups.setdefault((r["source"], r["type"]), []).append(r)
+    out: list[Row] = []
+    for (source, kind), all_rows in sorted(groups.items()):
+        kept = [r for r in all_rows if r["kept"] == "True"]
+        means = {
+            key: _ratio(sum(int(r[key]) for r in kept), len(kept))
+            for key in ("tool_calls", "words_written", "words_from_tools")
+        }
+        out.append(
+            {
+                "source": source,
+                "type": kind,
+                "questions": len(all_rows),
+                "kept": len(kept),
+                **means,
+            }
+        )
+    return out
+
+
 def data_section(gen_dir: Path, data_dir: Path) -> Row:
     out: Row = {}
+    if sources := source_table(gen_dir / "every-question.csv"):
+        out["sources"] = sources
     stats = _json(gen_dir / "filtered.stats.json")
     report = _json(gen_dir / "report" / "filter_report.json")
     if stats:
@@ -324,6 +360,7 @@ def collect(
     gen: str = "v3-think",
     data: str = "sft-8b-think",
     base: str = "base-qwen3-8b-think",
+    grpo_runs: Sequence[str] = DEFAULT_RUNS,
 ) -> Row:
     sft_dir = root / "sft" / run
     training = training_section(sft_dir)
@@ -331,12 +368,32 @@ def collect(
     for point in training.get("train_curve", []) + training.get("val_curve", []):
         if isinstance(point.get("step"), int) and point.get("epoch") is not None:
             epochs[point["step"]] = float(point["epoch"])
+    evals = eval_section(sft_dir, epochs)
+    base_dir = root / "eval_final" / base
+    tracking = tracking_rows(sft_dir, base_dir, epochs)
+    grpo = grpo_section(root / "grpo", grpo_runs)
+    for entry in grpo:
+        run_dir = root / "grpo" / entry["run"]
+        entry["evals"] = eval_section(run_dir, {})
+        entry["tracking"] = [
+            r for r in tracking_rows(run_dir, base_dir, {}) if r["step"] > 0
+        ]
+    # GRPO starts from this SFT checkpoint: its tracking eval is GRPO step 0
+    chosen = (_json(sft_dir / "FINAL_MODEL.json") or {}).get("step")
+    start = [e for e in evals if chosen is not None and e["step"] == chosen]
+    start_tracking = [r for r in tracking if chosen is not None and r["step"] == chosen]
     return {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "run": run,
         "data": data_section(root / "gen" / gen, root / "data" / data),
         "training": training,
-        "evals": eval_section(sft_dir, epochs),
+        "evals": evals,
+        "tracking": tracking,
+        "grpo": {
+            "start_eval": start[0] if start else None,
+            "start_tracking": start_tracking[0] if start_tracking else None,
+            "runs": grpo,
+        },
         "final": final_section(root / "eval_final", base),
     }
 
@@ -350,9 +407,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--base", default="base-qwen3-8b-think", help="eval_final label"
     )
+    parser.add_argument(
+        "--grpo",
+        default=",".join(DEFAULT_RUNS),
+        help="grpo/<RUN>s in training order, comma-separated",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    result = collect(args.root, args.run, args.gen, args.data, args.base)
+    grpo_runs = [r for r in args.grpo.split(",") if r]
+    result = collect(args.root, args.run, args.gen, args.data, args.base, grpo_runs)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1) + "\n")
     print(
@@ -362,6 +425,9 @@ def main(argv: list[str] | None = None) -> int:
                 "training": sorted(result["training"]),
                 "evals": [r["label"] for r in result["evals"]],
                 "final": sorted(result["final"]["models"]),
+                "grpo": {
+                    r["run"]: r["summary"]["steps"] for r in result["grpo"]["runs"]
+                },
             }
         )
     )

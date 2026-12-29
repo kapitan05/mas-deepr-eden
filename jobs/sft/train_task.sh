@@ -48,6 +48,14 @@ if [ -f "$HOME_OUT/TRAIN_FAILED" ]; then
   echo "TRAIN_FAILED: $(cat "$HOME_OUT/TRAIN_FAILED") -- fix, remove the file, qctl release"; exit 1
 fi
 
+# Node /tmp: an 8B save briefly holds two ~112 GB checkpoints. The board's
+# min_tmp_gb is lower, so a node where our own model caches (EVICT_HF: the
+# teacher, the judge) can be evicted still qualifies; tmp_room.sh evicts them
+# or the attempt stops (75) without training.
+if [ -n "${NEED_TMP_GB:-}" ]; then
+  NEED_GB=$NEED_TMP_GB bash "$SRC/jobs/sft/tmp_room.sh" || { echo "/tmp too small: stop"; exit 75; }
+fi
+
 # train_main sets its own USR1/TERM/EXIT traps; it runs in a child shell and
 # the worker's USR1 (sent to this leader only) is forwarded to it.
 ( . "$SRC/jobs/sft/train_lib.sh"; train_main ) &

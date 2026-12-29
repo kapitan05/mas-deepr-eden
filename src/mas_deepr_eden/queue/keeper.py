@@ -14,6 +14,18 @@ Each tick, for every board (runs/queue, test boards runs/queue-test-*):
      (the 2nd would see the run lock and exit) and the next member inherits N
      the moment the previous one ends. Pending members pinned to a node that
      is down/drained while no member runs are unpinned.
+  5. parked workers (ARM_ENABLE=1): pending wk-* jobs with nice >= PARK_NICE
+     keep their queue age without starting; one is un-parked (nice 0) when
+     its shape is needed, after the rule held ARM_CONFIRM_S (squeue blips):
+       continuity  an ARM_CONTINUE task (SFT, a GRPO stage) runs in a job with
+                   < ARM_LEAD_MIN left and no armed or longer-running job of
+                   its shape exists; or it is ready ARM_READY_S with no taker
+       start       a file of ARM_W4_WHEN exists (SFT TRAIN_DONE) and W4 work
+                   remains, no W4 job armed or running
+       W1          regular W1 tasks (priority >= ARM_W1_MIN_PRIO) ready
+                   ARM_READY_S; at most ARM_W1_MAX W1 jobs armed + running
+     W4_WAITING is touched while an armed W4 job is pending: idle lanes of
+     other jobs then exit at once, so the node goes to it.
 Stdlib only (system python3 on the login node).
 """
 
@@ -348,12 +360,13 @@ def chain_lines(b: Board, runner: Runner = run) -> list[str]:
 
 def write_board(b: Board, runner: Runner = run) -> None:
     user = os.environ.get("USER", "")
-    rc, out = runner(["squeue", "-h", "-u", user, "-o", "%i|%j|%T|%N|%Q|%L|%R"], 60)
+    rc, out = runner(["squeue", "-h", "-u", user, "-o", "%i|%j|%T|%N|%Q|%L|%R|%y"], 60)
     lines = [f"Eden task board {time.strftime('%F %T')}  ({b.root})", "", "WORKERS"]
     rows = [r.split("|") for r in out.splitlines() if "|wk-" in r] if rc == 0 else []
     lines += [
         f"  {r[0]:>9} {r[1]:<24} {r[2]:<9} {r[3] or r[6]:<14} "
         f"prio {r[4]:>7} left {r[5]}"
+        + (" PARKED" if len(r) > 7 and r[7].strip() not in ("", "0") else "")
         for r in rows
     ] or ["  (none)" if rc == 0 else "  (squeue failed)"]
     tasks, errors = b.load_tasks()
@@ -387,6 +400,179 @@ def write_board(b: Board, runner: Runner = run) -> None:
     os.replace(tmp, b.root / "BOARD.txt")
 
 
+def left_s(text: str) -> float | None:
+    """squeue %L ('1-02:03:04', '23:50:00', '45:00', '30') -> seconds."""
+    s = text.strip()
+    if not s or not s[0].isdigit():
+        return None
+    days = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+        days = int(d)
+    try:
+        parts = [int(x) for x in s.split(":")]
+    except ValueError:
+        return None
+    parts = [0] * (3 - len(parts)) + parts[-3:]
+    return float(days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2])
+
+
+def worker_states(runner: Runner = run) -> list[dict[str, Any]] | None:
+    """Our wk-* jobs (not wk-test*): id, name, shape, state, nice, left (s)."""
+    user = os.environ.get("USER", "")
+    rc, out = runner(["squeue", "-h", "-u", user, "-o", "%i|%j|%T|%y|%L"], 60)
+    if rc != 0:
+        return None
+    jobs = []
+    for line in out.splitlines():
+        p = [x.strip() for x in line.split("|")]
+        if len(p) < 5 or not p[0].isdigit() or not p[1].startswith("wk-"):
+            continue
+        if p[1].startswith("wk-test") or p[1].count("-") < 2:
+            continue
+        shape = p[1].split("-")[1].upper()
+        try:
+            nice = int(p[3])
+        except ValueError:
+            continue
+        if shape in SHAPES:
+            jobs.append(
+                {
+                    "id": p[0],
+                    "name": p[1],
+                    "shape": shape,
+                    "state": p[2].split(" ")[0],
+                    "nice": nice,
+                    "left": left_s(p[4]),
+                }
+            )
+    return jobs
+
+
+def _csv(value: str) -> list[str]:
+    return [x.strip() for x in value.split(",") if x.strip()]
+
+
+def arm_wants(b: Board, jobs: list[dict[str, Any]]) -> dict[str, tuple[str, float]]:
+    """{shape: (reason, confirm seconds)} the parked-worker rules ask for now."""
+    cfg = b.config()
+    park = int(float(cfg["PARK_NICE"]))
+    lead = float(cfg["ARM_LEAD_MIN"]) * 60
+    confirm, ready_s = float(cfg["ARM_CONFIRM_S"]), float(cfg["ARM_READY_S"])
+
+    def of(shape: str, pending: bool | None = None) -> list[dict[str, Any]]:
+        out = []
+        for j in jobs:
+            if j["shape"] != shape:
+                continue
+            active = pending is None and j["state"] in ACTIVE
+            if active or (pending and j["state"] == "PENDING" and j["nice"] < park):
+                out.append(j)
+        return out
+
+    by_id = {j["id"]: j for j in jobs}
+    tasks, _ = b.load_tasks()
+    st = b.statuses(tasks)
+    wants: dict[str, tuple[str, float]] = {}
+    for tid in _csv(cfg["ARM_CONTINUE"]):
+        t = tasks.get(tid)
+        if t is None:
+            continue
+        status = st[tid][0]
+        shape, armed, running = t.shape, of(t.shape, True), of(t.shape)
+        if status == "running":
+            info = b.lock_info(tid)
+            j = by_id.get(str(info[0].get("job"))) if info else None
+            if j is None or j["left"] is None or j["left"] > lead or armed:
+                continue
+            if any(
+                r["id"] != j["id"] and (r["left"] or 0) > j["left"] + 1800
+                for r in running
+            ):
+                continue
+            why = f"{tid} runs in {j['id']} ({int(j['left'] // 60)} min left)"
+            wants.setdefault(shape, (why, confirm))
+        elif status == "ready" and not armed:
+            wants.setdefault(shape, (f"{tid} ready, no taker", ready_s))
+    w4_left = any(
+        t.shape == "W4" and not t.filler and st[t.id][0] not in ("done", "cancelled")
+        for t in tasks.values()
+    )
+    hit = [f for f in _csv(cfg["ARM_W4_WHEN"]) if b.exists(f)]
+    if hit and w4_left and not of("W4", True) and not of("W4"):
+        wants.setdefault("W4", (f"{hit[0]} exists, W4 work left", confirm))
+    w1 = [
+        t
+        for t in tasks.values()
+        if t.shape == "W1"
+        and not t.filler
+        and st[t.id][0] == "ready"
+        and t.priority >= float(cfg["ARM_W1_MIN_PRIO"])
+    ]
+    if w1 and len(of("W1", True)) + len(of("W1")) < int(float(cfg["ARM_W1_MAX"])):
+        wants.setdefault("W1", (f"{len(w1)} W1 tasks ready ({w1[0].id})", ready_s))
+    return wants
+
+
+def arm_jobs(b: Board, runner: Runner = run, now: float | None = None) -> list[str]:
+    """Un-park (nice 0) one parked worker per shape the rules ask for."""
+    cfg = b.config()
+    flag = b.root / "W4_WAITING"
+    if cfg["ARM_ENABLE"] != "1":
+        flag.unlink(missing_ok=True)
+        return []
+    now = time.time() if now is None else now
+    jobs = worker_states(runner)
+    if not jobs:  # Slurm hiccup, or an empty answer that must not read as "none armed"
+        return []
+    park = int(float(cfg["PARK_NICE"]))
+    wants = arm_wants(b, jobs)
+    intent_p = b.root / ".arm-intent.json"
+    try:
+        prev = json.loads(intent_p.read_text())
+    except (OSError, ValueError):
+        prev = {}
+    intent: dict[str, float] = {}
+    armed: list[str] = []
+    for shape, (why, wait) in sorted(wants.items()):
+        parked = sorted(
+            (
+                j
+                for j in jobs
+                if j["shape"] == shape and j["state"] == "PENDING" and j["nice"] >= park
+            ),
+            key=lambda j: int(j["id"]),
+        )
+        if not parked:
+            last = float(prev.get(f"none-{shape}", 0))
+            intent[f"none-{shape}"] = last if now - last < 3600 else now
+            if now - last >= 3600:
+                b.event(
+                    f"keeper: {shape} needed ({why}) but no parked {shape} job left"
+                )
+            continue
+        first = float(prev.get(shape, now))
+        intent[shape] = first
+        if now - first < wait:
+            continue
+        j = parked[0]  # oldest = most queue age
+        rc, _ = runner(["scontrol", "update", f"jobid={j['id']}", "nice=0"], 60)
+        b.event(f"keeper: armed {j['id']} ({j['name']}) rc={rc}: {why}")
+        if rc == 0:
+            armed.append(j["id"])
+            intent.pop(shape, None)
+            j["nice"] = 0
+    write_json_atomic(intent_p, intent)
+    if any(
+        j["shape"] == "W4" and j["state"] == "PENDING" and j["nice"] < park
+        for j in jobs
+    ):
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)
+    return armed
+
+
 def due(b: Board, name: str, every_s: float, now: float) -> bool:
     p = b.root / f".keeper-{name}"
     try:
@@ -408,6 +594,11 @@ def tick(repo: Path, runner: Runner = run) -> None:
         cfg = b.config()
         process_launches(b, runner, now)
         pin_chains(b, runner)
+        if name == "queue":
+            try:  # never let the parked-worker rules break launches / BOARD.txt
+                arm_jobs(b, runner, now)
+            except Exception as e:
+                print(time.strftime("%F %T"), "keeper: arm_jobs error:", repr(e))
         if name == "queue" and due(b, "pool", float(cfg["POOL_EVERY_S"]), now):
             top_up(b, runner)
         if due(b, "board", float(cfg["BOARD_EVERY_S"]), now):
@@ -417,6 +608,18 @@ def tick(repo: Path, runner: Runner = run) -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     repo = Path(os.environ.get("REPO", str(Path.home() / "mas-deepr-eden")))
+    if argv[:1] == ["arm-plan"]:  # dry run of the parked-worker rules, live queue
+        jobs = worker_states()
+        b = Board(repo / "runs" / "queue", repo)
+        if jobs is None:
+            print("squeue failed")
+            return 1
+        park = int(float(b.config()["PARK_NICE"]))
+        for j in sorted(jobs, key=lambda j: int(j["id"])):
+            tag = "parked" if j["state"] == "PENDING" and j["nice"] >= park else ""
+            print(f"{j['id']} {j['name']} {j['state']} nice={j['nice']} {tag}")
+        print("wants:", arm_wants(b, jobs) or "nothing")
+        return 0
     if argv[:1] == ["board"]:
         write_board(
             Board(repo / "runs" / (argv[1] if len(argv) > 1 else "queue"), repo)

@@ -141,20 +141,46 @@ def evidence_text(record: SFTRecord) -> str:
     )
 
 
+def _drop_shown_dois(text: str, evidence: str) -> str:
+    """A DOI the evidence shows is a citation, not a fact: its digits are fine."""
+    seen = plain_text(evidence).casefold()
+    return _DOI_RE.sub(
+        lambda m: " " if m.group(0).rstrip(".").casefold() in seen else m.group(0),
+        text,
+    )
+
+
 def unsupported_numbers(record: SFTRecord) -> set[str]:
     """Numbers in a Browser finding that its evidence never showed: a year or
     count from the model's memory (Newfield "born 1889"; the page said 1899)."""
     if record.role != "browser" or not record.messages:
         return set()
     evidence = evidence_text(record)
-    seen = plain_text(evidence).casefold()
-    finding = record.messages[-1].content or ""
-    # a DOI the evidence shows is a citation, not a fact: its digits are fine
-    finding = _DOI_RE.sub(
-        lambda m: " " if m.group(0).rstrip(".").casefold() in seen else m.group(0),
-        finding,
-    )
+    finding = _drop_shown_dois(record.messages[-1].content or "", evidence)
     return numbers_in(finding) - evidence_numbers(evidence)
+
+
+# [3], [1, 2], [4-6], [Source 11]
+_CITATION_MARK = re.compile(r"(?i)\[(?:sources?\s*)?\d+(?:\s*[,;\u2013-]\s*\d+)*\]")
+_LIST_NUMBER = re.compile(r"(?m)^[\s#>*]*\d+[.)]\s")
+_EXCERPT_CHARS = 160  # each side of the number
+
+
+def unsupported_answer_numbers(answer: str, evidence: str) -> dict[str, str]:
+    """Numbers of a final answer that ``evidence`` never shows -> the text around
+    their first use. Citation marks, list numbers and URLs don't count."""
+    text = _URL_RE.sub(" ", plain_text(_drop_shown_dois(answer, evidence)))
+    text = _LIST_NUMBER.sub(" ", _CITATION_MARK.sub(" ", text))
+    shown = evidence_numbers(evidence)
+    found: dict[str, str] = {}
+    for match in _NUMBER_RE.finditer(text):
+        number = match.group(0).replace(",", "")
+        if sum(c.isdigit() for c in number) < 2 or number in shown | found.keys():
+            continue
+        start = max(0, match.start() - _EXCERPT_CHARS)
+        excerpt = text[start : match.end() + _EXCERPT_CHARS]
+        found[number] = " ".join(excerpt.split())
+    return found
 
 
 Match = Literal["exact", "words"]

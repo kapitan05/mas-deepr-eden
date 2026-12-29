@@ -376,6 +376,54 @@ def test_filler_yields_to_regular_task(board: Board) -> None:
     assert "stop fill (yield to late): USR1" in ev
 
 
+def test_eval_yields_to_standby_task_only_with_yield_kinds(board: Board) -> None:
+    """YIELD_KINDS: a running regular eval task (W2) gives its GPUs to a ready
+    higher-priority STANDBY task (SFT continuing), no attempt used, and resumes
+    after it; a ready non-standby task of higher priority does not stop it."""
+    write_config(board, STANDBY_TASKS="late", YIELD_KINDS="eval")
+    o = board.repo / "out"
+    add_task(
+        board,
+        id="ev",
+        shape="W2",
+        kind="eval",
+        priority=50,
+        cooldown_min=0,
+        done_marker="out/ev.done",
+        cmd=FILLER_CMD.format(o=o, id="ev"),
+    )
+    add_task(
+        board,
+        id="other",
+        shape="W2",
+        priority=90,
+        requires=["out/go_other"],
+        cmd=f"touch {o}/other.ran",
+    )
+    add_task(
+        board,
+        id="late",
+        shape="W2",
+        priority=86,
+        requires=["out/go"],
+        done_marker="out/late.done",
+        cmd=f"echo $CUDA_VISIBLE_DEVICES > {o}/late.gpus; touch {o}/late.done",
+    )
+    p = start(board, "311")
+    until(lambda: status(board, "ev") == "running")
+    (o / "go_other").touch()
+    time.sleep(2)  # several polls: "other" is not a standby task, ev keeps going
+    assert not (o / "ev.yielded").exists() and not (o / "other.ran").exists()
+    (o / "go").touch()
+    wait(p, board)
+    assert (o / "ev.yielded").read_text().count("y") == 1
+    assert sorted((o / "late.gpus").read_text().strip().split(",")) == ["0", "1"]
+    assert status(board, "ev") == "done" and status(board, "late") == "done"
+    st = board.state("ev")
+    assert st.attempts == 0 and st.history[0]["reason"] == "yield", st.history
+    assert "stop ev (yield to late): USR1" in "\n".join(board.tail_events(60))
+
+
 def test_only_needed_fillers_yield(board: Board) -> None:
     """Two W1 fillers on a W2 lane, a regular W1 task arrives: one yields."""
     o = board.repo / "out"
@@ -547,6 +595,10 @@ def test_idle_hold_while_prerequisite_missing(board: Board) -> None:
     write_config(board, IDLE_EXIT_MIN="0.05", IDLE_HOLD_MIN="2")
     o = board.repo / "out"
     add_task(board, id="later", requires=["out/export.done"], cmd=f"touch {o}/ran")
+    add_task(board, id="far", requires=["out/final.model"], cmd="true")  # no producer
+    # the producer runs elsewhere (a W4-only task here = another job's lock)
+    add_task(board, id="gen", shape="W4", done_marker="out/export.done", cmd="true")
+    assert board.acquire("gen", {"job": "399", "node": "x", "end": 0}, 900)
     p = start(board, "401")
     time.sleep(8)  # well past IDLE_EXIT_MIN (3 s): held for the blocked task
     assert p.poll() is None
@@ -557,11 +609,62 @@ def test_idle_hold_while_prerequisite_missing(board: Board) -> None:
 
 def test_idle_hold_ignores_other_shapes_and_fillers(board: Board) -> None:
     """Only regular tasks this lane could run count: a blocked W4 task (W2 job)
-    or a blocked filler does not hold the lane."""
+    or a blocked filler does not hold the lane; neither does a task blocked on
+    a file no running/ready task produces."""
     write_config(board, IDLE_EXIT_MIN="0.05", IDLE_HOLD_MIN="-1")
     add_task(board, id="big", shape="W4", requires=["out/never"], cmd="true")
     add_task(board, id="fill", filler=True, requires=["out/never"], cmd="true")
+    add_task(board, id="far", requires=["out/final.model"], cmd="true")
     t0 = time.time()
     p = start(board, "402")
+    wait(p, board, timeout=40)
+    assert time.time() - t0 < 30
+
+
+def test_standby_lane_takes_over_at_the_other_jobs_deadline(board: Board) -> None:
+    """STANDBY_TASKS: job B (nothing to run) stays while the SFT-like task runs
+    in job A, which ends first; at A's deadline the task stops (75) and B
+    continues it in the same allocation, then exits."""
+    write_config(
+        board,
+        IDLE_EXIT_MIN="0.05",
+        STANDBY_TASKS="sft",
+        STANDBY_MARGIN_S="30",
+        STOP_MARGIN_S="6",
+        TERM_BEFORE_END_S="3",
+        KILL_BEFORE_END_S="1",
+        REAP_S="2",
+    )
+    o = board.repo / "out"
+    add_task(
+        board,
+        id="sft",
+        shape="W2",
+        cooldown_min=0,
+        cmd=(
+            f"if [ -f {o}/first ]; then touch {o}/ran_b; "
+            f"else touch {o}/first; trap 'exit 75' USR1; sleep 300 & wait; fi"
+        ),
+    )
+    a = start(board, "601", end_in=25)
+    until(lambda: (o / "first").exists(), timeout=30)
+    t0 = time.time()
+    b = start(board, "602", end_in=7200)
+    time.sleep(8)  # past IDLE_EXIT_MIN (3 s): B holds as standby
+    assert b.poll() is None and not (o / "ran_b").exists()
+    wait(b, board, timeout=90)
+    wait(a, board, timeout=60)
+    assert (o / "ran_b").exists() and status(board, "sft") == "done"
+    assert time.time() - t0 > 10
+
+
+def test_w4_waiting_flag_releases_held_lanes(board: Board) -> None:
+    """An armed W4 job of ours is pending (keeper flag W4_WAITING): a W2 lane
+    held by IDLE_HOLD_MIN=-1 for a blocked task exits instead."""
+    write_config(board, IDLE_EXIT_MIN="0.05", IDLE_HOLD_MIN="-1")
+    add_task(board, id="later", shape="W2", requires=["out/never"], cmd="true")
+    (board.root / "W4_WAITING").touch()
+    t0 = time.time()
+    p = start(board, "603")
     wait(p, board, timeout=40)
     assert time.time() - t0 < 30

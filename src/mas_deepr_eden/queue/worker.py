@@ -15,7 +15,8 @@ jobs/worker/worker.sbatch starts). Roles:
   multi  one node's part of a W4 task (keeper: srun -N2 --ntasks-per-node=1).
 A lane never exits because a task failed or ended early: it takes the next
 ready task; with nothing ready it waits GRACE_MIN while a parked task may get a
-fix, IDLE_HOLD_MIN while a task for it waits on a prerequisite or cooldown
+fix, IDLE_HOLD_MIN while a task for it waits on a cooldown or on a prerequisite
+that a running/ready task produces (its done_marker)
 (-1: until the job's end), else IDLE_EXIT_MIN, and while idle it re-execs
 itself on newer worker code. Filler tasks (backlog work, e.g. extra data
 generation) keep lanes busy when nothing regular is ready, and yield: a filler
@@ -60,6 +61,12 @@ from mas_deepr_eden.queue.board import (
 )
 
 FINAL_REASONS = ("deadline", "slurm-usr1", "sigterm", "cancelled", "yield")
+
+
+def _csv(v: str) -> list[str]:
+    return [x.strip() for x in v.split(",") if x.strip()]
+
+
 FETCH_TIMEOUT_S = 300  # no polling (heartbeat, stop) of other tasks meanwhile
 FETCH_RETRY_S = 600
 # /proc scan for leftovers of a task: argv = its process group, its TASK_LOCAL
@@ -519,28 +526,85 @@ class Worker:
         return outcome
 
     def idle_limit(self, tasks: dict[str, Task], ln: Lane) -> float:
-        """Minutes an idle lane waits before it exits (inf: until the job end)."""
+        """Minutes an idle lane waits before it exits (inf: until the job end).
+        An armed W4 job of ours waiting for GPUs (keeper flag W4_WAITING) ends
+        the grace and hold waits of lanes outside W4 jobs: the node goes to it.
+        Standby (lane_step) keeps the idle clock at zero instead."""
         kinds = [ln.kind, "W4"] if ln.w4 else [ln.kind]
         limit = self.f("IDLE_EXIT_MIN")
-        if any(self.expected(tasks, k) for k in kinds):
+        release = not ln.w4 and ln.kind != "W4" and self.w4_waiting()
+        if not release and any(self.expected(tasks, k) for k in kinds):
             limit = max(limit, self.f("GRACE_MIN"))
         hold = self.f("IDLE_HOLD_MIN")
-        if hold != 0 and any(self.waiting(tasks, k) for k in kinds):
+        if not release and hold != 0 and any(self.waiting(tasks, k) for k in kinds):
             limit = float("inf") if hold < 0 else max(limit, hold)
         return limit
 
-    def waiting(self, tasks: dict[str, Task], kind: str) -> bool:
-        """Is a regular task for this lane's kind waiting on a prerequisite or a
-        cooldown (it may become ready while the job still runs)?"""
+    def w4_waiting(self) -> bool:
+        try:
+            age = time.time() - (self.b.root / "W4_WAITING").stat().st_mtime
+        except OSError:
+            return False
+        return age <= self.f("W4_WAITING_FRESH_S")
+
+    def standby(self, tasks: dict[str, Task], kinds: list[str]) -> bool:
+        """Does a STANDBY_TASKS task run in another job that ends at least
+        STANDBY_MARGIN_S before ours (owner.json "end"), on a lane like ours?"""
+        ids = [x.strip() for x in self.cfg.get("STANDBY_TASKS", "").split(",")]
+        ids = [x for x in ids if x]
+        if not ids:
+            return False
         st = self.b.statuses(tasks)
+        margin = self.f("STANDBY_MARGIN_S")
+        probes = [
+            LaneCtx(k, 0, 2 if k in ("W2", "W4") else 1, self.node, 1e9, 1e9)
+            for k in kinds
+        ]
+        for tid in ids:
+            t = tasks.get(tid)
+            if t is None or t.filler or st[tid][0] not in ("running", "cooldown"):
+                continue
+            if t.node is not None and t.node != self.node:
+                continue
+            if not any(fits(t, p) for p in probes):
+                continue
+            if st[tid][0] == "cooldown":  # stopped at its job's end: needs a home
+                if self.b.last_outcome(tid) == "interrupted":
+                    return True
+                continue
+            info = self.b.lock_info(tid)
+            if info is None or str(info[0].get("job")) == str(self.job):
+                continue
+            end = info[0].get("end")
+            if isinstance(end, (int, float)) and end < self.end - margin:
+                return True
+        return False
+
+    def waiting(self, tasks: dict[str, Task], kind: str) -> bool:
+        """Is a regular task for this lane's kind in cooldown, or blocked only on
+        files that tasks running / about to run produce (their done_marker), so
+        it becomes ready soon? A task blocked on anything else (e.g. GRPO evals
+        on a FINAL_MODEL days away) does not hold the lane."""
+        st = self.b.statuses(tasks)
+        soon = {
+            p.done_marker
+            for p in tasks.values()
+            if p.done_marker and st[p.id][0] in ("running", "ready", "cooldown")
+        }
         probe = LaneCtx(kind, 0, 2 if kind in ("W2", "W4") else 1, self.node, 1e9, 1e9)
-        return any(
-            fits(t, probe)
-            and not t.filler
-            and (t.node is None or t.node == self.node)
-            and st[t.id][0] in ("blocked", "cooldown")
-            for t in tasks.values()
-        )
+        for t in tasks.values():
+            if t.filler or not fits(t, probe):
+                continue
+            if t.node is not None and t.node != self.node:
+                continue
+            s = st[t.id][0]
+            if s == "cooldown":
+                return True
+            if s == "blocked":
+                missing = [r for r in t.requires if not self.b.exists(r)]
+                if missing and all(r in soon for r in missing):
+                    return True
+        return False
 
     def expected(self, tasks: dict[str, Task], kind: str) -> bool:
         """Is a fix or retry pending for this lane's kind (-> long grace wait)?"""
@@ -657,6 +721,11 @@ class Worker:
             ln.idle_since = ln.idle_since or now
             if ln.peer is not None and self.peer_busy(ln.peer):
                 ln.idle_since = now  # keep the job alive while the other lane works
+            kinds = [ln.kind, "W4"] if ln.w4 else [ln.kind]
+            if self.standby(tasks, kinds):
+                # a STANDBY_TASKS task runs in a job ending before ours: wait,
+                # with a full idle window once it is released (deadline stop)
+                ln.idle_since = now
             limit = self.idle_limit(tasks, ln)
             if no_new or now - ln.idle_since >= limit * 60:
                 if not no_new:
@@ -729,33 +798,73 @@ class Worker:
         total: int,
     ) -> None:
         """USR1 to just enough running fillers when the best ready regular task
-        cannot start on the free GPUs but could on the fillers' ones."""
-        fillers = [r for r in runs if r.task.filler and r.usr1_at is None]
-        if not fillers:
-            return
+        cannot start on the free GPUs but could on the fillers' ones. With
+        YIELD_KINDS (e.g. "eval,eval-final": resumable work), running regular
+        tasks of those kinds also yield to a ready STANDBY_TASKS task of higher
+        priority (SFT/GRPO continuing from a job that ended), as a W4 merge
+        stops lower-priority tasks."""
         regular = [t for t in self.b.ready(tasks) if not t.filler]
         if not regular:
             return
+        if self._yield_for(runs, regular, kind, free, total, lambda r, t: r.filler):
+            return
+        ykinds = set(_csv(self.cfg.get("YIELD_KINDS", "")))
+        standby = set(_csv(self.cfg.get("STANDBY_TASKS", "")))
+        cont = [t for t in regular if t.id in standby]
+        if ykinds and cont:
+            self._yield_for(
+                runs,
+                cont,
+                kind,
+                free,
+                total,
+                lambda r, t: r.filler or (r.kind in ykinds and r.priority < t.priority),
+            )
+
+    def _yield_for(
+        self,
+        runs: list[Run],
+        regular: list[Task],
+        kind: str,
+        free: list[str],
+        total: int,
+        can: Callable[[Task, Task], bool],
+    ) -> bool:
+        """Stop the fewest runs that may yield (can(run task, ready task)) so
+        the best of `regular` starts; True when it starts or stops were sent."""
         left, tmp = self.left(), self.tmp_free_gb()
-        # GPUs of fillers already yielding count as free: they are on their way
+        # GPUs of runs already yielding count as free: they are on their way
         soon = len(free) + sum(len(r.gpus) for r in runs if r.reason == "yield")
         if pick(regular, LaneCtx(kind, soon, total, self.node, left, tmp)):
-            return  # it starts (or will once those exit) without more stops
-        n_free = soon + sum(len(r.gpus) for r in fillers)
+            return True  # it starts (or will once those exit) without more stops
+        cands = [r for r in runs if r.usr1_at is None]
+        n_free = soon + sum(
+            len(r.gpus) for r in cands if any(can(r.task, x) for x in regular)
+        )
         t = pick(regular, LaneCtx(kind, n_free, total, self.node, left, tmp))
         if t is None:
-            return
+            return False
+        ys = [r for r in cands if can(r.task, t)]
         need, now = t.gpus - soon, time.time()
-        for r in sorted(fillers, key=lambda r: -r.started):  # newest first
+        if sum(len(r.gpus) for r in ys) < need:
+            return False
+        for r in sorted(ys, key=lambda r: (not r.task.filler, -r.started)):
             if need <= 0:
                 break
             r.usr1_at, r.reason = now, "yield"
             self.event(f"stop {r.task.id} (yield to {t.id}): USR1")
             self._signal(r, signal.SIGUSR1, group=False)
             need -= len(r.gpus)
+        return True
 
     def start(self, t: Task, gpus: list[str]) -> Run | None:
-        owner = {**self.who(), "pid": os.getpid(), "gpus": gpus, "since": time.time()}
+        owner = {
+            **self.who(),
+            "pid": os.getpid(),
+            "gpus": gpus,
+            "since": time.time(),
+            "end": self.end,  # job deadline (standby lanes: STANDBY_TASKS)
+        }
         token = self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
         if token is None:
             return None
@@ -900,7 +1009,13 @@ class Worker:
 
     def run_multi_task(self, t: Task, nodes: list[str], gpus: list[str]) -> bool:
         """Run a W4 task on both nodes; False when the keeper never launched it."""
-        owner = {**self.who(), "pid": os.getpid(), "gpus": gpus, "since": time.time()}
+        owner = {
+            **self.who(),
+            "pid": os.getpid(),
+            "gpus": gpus,
+            "since": time.time(),
+            "end": self.end,  # job deadline (standby lanes: STANDBY_TASKS)
+        }
         token = self.persist(
             "lock", lambda: self.b.acquire(t.id, owner, self.f("LOCK_STALE_S"))
         )

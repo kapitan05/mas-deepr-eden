@@ -12,7 +12,9 @@
     "EPOCHS": "5",
     "EXPORT_EPOCHS": "1 3",
     "AB_STAGES": "z3 z2",
-    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub",
+    "NEED_TMP_GB": "260",
+    "EVICT_HF": "QuantTrio/Qwen3-235B-A22B-Thinking-2507-AWQ openai/gpt-oss-120b"
   },
   "requires": [
     "runs/gen/v3-think/EXPORT_DONE"
@@ -21,7 +23,7 @@
   "retries": 2,
   "timeout_min": 1430,
   "min_left_min": 150,
-  "min_tmp_gb": 260,
+  "min_tmp_gb": 140,
   "cooldown_min": 5,
-  "note": "M5.1: full-FT Qwen3-8B thinking SFT (DR-Tulu recipe, 512 rows/update, 5 epochs (pick 3 vs 5)), ZeRO A/B z3/z2, resume test, home checkpoint copy (replace mode)."
+  "note": "M5.1: full-FT Qwen3-8B thinking SFT (DR-Tulu recipe, 512 rows/update, 5 epochs (pick 3 vs 5)), ZeRO A/B z3/z2, resume test, home checkpoint copy (replace mode). /tmp: needs 260 GB (2 checkpoints in a save); board gate 140 so tmp_room.sh may evict our teacher/judge caches first."
 }
