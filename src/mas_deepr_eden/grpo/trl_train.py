@@ -385,6 +385,8 @@ def main() -> int:
         judge_model=cfg.judge_model,
         judge_base_url=cfg.judge_base_url,
         judge_api_key_env=cfg.judge_api_key_env,
+        rubric_scoring=cfg.rubric_scoring,
+        rubric_combine=cfg.rubric_combine,
     )
     trainer_ref: list[Any] = []
     stop_cb = StopFileCallback(trainer_ref, cfg.stop_file, cfg.save_on_stop)

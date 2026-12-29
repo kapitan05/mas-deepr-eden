@@ -121,6 +121,10 @@ class RunnerConfig(BaseModel):
     judge_model: str | None = None
     judge_base_url: str | None = None
     judge_api_key_env: str = "OPENAI_API_KEY"
+    # rubric reward (rewards.RewardConfig): batch = one judge call per answer
+    # (ours, cost); per_criterion = DR-Tulu. pooled = DR-Tulu sum; split = 50/50
+    rubric_scoring: Literal["batch", "per_criterion"] = "batch"
+    rubric_combine: Literal["pooled", "split"] = "pooled"
     # observability
     report_to: Literal["none", "wandb"] = "none"
     seed: int = 1
@@ -452,6 +456,8 @@ class MasReward:
         judge_base_url: str | None = None,
         judge_api_key_env: str = "OPENAI_API_KEY",
         rubric_save_s: float = 60.0,
+        rubric_scoring: Literal["batch", "per_criterion"] = "batch",
+        rubric_combine: Literal["pooled", "split"] = "pooled",
     ) -> None:
         self.__name__ = "mas_reward"
         self.stage = stage
@@ -461,6 +467,8 @@ class MasReward:
         self.judge_base_url = judge_base_url
         self.judge_api_key_env = judge_api_key_env
         self.rubric_save_s = rubric_save_s
+        self.rubric_scoring = rubric_scoring
+        self.rubric_combine = rubric_combine
         self._engine: PhasedRewardEngine | None = None
         self._saved_at = 0.0
         self._groups = 0
@@ -489,6 +497,8 @@ class MasReward:
             cfg = RewardConfig(
                 stage=self.stage,
                 rubric_buffer_path=self.rubric_path if self.stage == "stage2" else None,
+                batch_rubrics=self.rubric_scoring == "batch",
+                rubric_combine=self.rubric_combine,
             )
             self._engine = PhasedRewardEngine(cfg, judge=judge)
         return self._engine

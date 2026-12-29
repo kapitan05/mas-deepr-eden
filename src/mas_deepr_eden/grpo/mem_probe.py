@@ -371,6 +371,8 @@ def main() -> int:
         judge_model=cfg.judge_model,
         judge_base_url=cfg.judge_base_url,
         judge_api_key_env=cfg.judge_api_key_env,
+        rubric_scoring=cfg.rubric_scoring,
+        rubric_combine=cfg.rubric_combine,
     )
     mon = HostMonitor()
     mon.start()
