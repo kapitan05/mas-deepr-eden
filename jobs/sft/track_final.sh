@@ -106,4 +106,7 @@ if [ "${SELECT_FINAL:-0}" = 1 ]; then  # user decision 2026-12-28 #5
   log "select_final rc=$S $(head -c 600 "$LOCAL/select_final.json")"
   [ "$S" -eq 0 ] || log "FINAL_MODEL not written: needs a human (final evals wait on it)"
 fi
+if [ "${PRUNE_RESUME:-0}" = 1 ]; then  # user OK 12-29: home quota for the GRPO backup copy
+  REPO=$REPO bash "$SRC/jobs/sft/prune_sft_resume.sh" "$RUN_DIR" "$REPO" || log "resume checkpoint kept"
+fi
 exit 0
