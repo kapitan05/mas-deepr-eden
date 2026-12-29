@@ -594,28 +594,72 @@ def test_require_first_search_only_on_first_browser_request() -> None:
         assert require_first_search(raw) is raw
 
 
-@pytest.mark.parametrize("first_calls", [True, False])
-async def test_search_is_forced_only_if_the_first_turn_makes_no_call(
-    first_calls: bool,
+_CALL = {
+    "id": "c",
+    "type": "function",
+    "function": {"name": "wikipedia_search", "arguments": "{}"},
+}
+
+
+def _kind(body: dict[str, Any]) -> str:
+    if body.get("continue_final_message"):
+        return "continue"
+    if body.get("tool_choice") == "none":
+        return "reason_only"
+    if body.get("tool_choice") == "required":
+        return "forced"
+    last = str(body["messages"][-1].get("content") or "")
+    return "reminder" if last.startswith("Do not answer yet") else "plain"
+
+
+@pytest.mark.parametrize(
+    ("replies", "asked", "reason", "outcome"),
+    [
+        ({"plain": ("I need X.\n", True)}, ["plain"], "I need X.", "plain"),
+        (
+            {"plain": ("", True), "reminder": ("Need X.", True)},
+            ["plain", "reminder"],
+            "Need X.",
+            "reminded",
+        ),
+        (
+            {
+                "plain": ("It is 7.", False),
+                "reminder": ("Need X.", False),
+                "reason_only": ("Need X, so search it.", False),
+                "continue": ("", True),
+            },
+            ["plain", "reminder", "reason_only", "continue"],
+            "Need X, so search it.",
+            "reason_then_call",
+        ),
+        (
+            {
+                "plain": ("It is 7.", False),
+                "reminder": ("It is 7.", False),
+                "reason_only": ("", False),
+                "forced": ("", True),
+            },
+            ["plain", "reminder", "reason_only", "forced"],
+            None,
+            "no_reason",
+        ),
+    ],
+)
+async def test_browser_call_gets_a_reason(
+    replies: dict[str, tuple[str, bool]],
+    asked: list[str],
+    reason: str | None,
+    outcome: str,
 ) -> None:
-    choices: list[object] = []
-    call = {
-        "id": "c",
-        "type": "function",
-        "function": {"name": "wikipedia_search", "arguments": "{}"},
-    }
+    seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        choice = json.loads(request.content).get("tool_choice")
-        choices.append(choice)
-        if choice == "required":
-            return _completion(
-                {"role": "assistant", "content": "", "tool_calls": [call]}
-            )
-        message: dict[str, object] = {"role": "assistant", "content": "I need X.\n"}
-        return _completion(
-            {**message, "tool_calls": [call]} if first_calls else message
-        )
+        kind = _kind(json.loads(request.content))
+        seen.append(kind)
+        text, call = replies[kind]
+        message: dict[str, object] = {"role": "assistant", "content": text}
+        return _completion({**message, "tool_calls": [_CALL]} if call else message)
 
     sink = ListSink()
     recorder = ExchangeRecorder(sink, force_first_search=True)
@@ -625,9 +669,31 @@ async def test_search_is_forced_only_if_the_first_turn_makes_no_call(
         messages=[{"role": "user", "content": "q"}],
         tools=[{"type": "function", "function": {"name": "wikipedia_search"}}],
     )
+    assert seen == asked
     assert reply.choices[0].message.tool_calls
-    assert choices == ([None] if first_calls else [None, "required"])
-    assert len(sink.exchanges) == 1  # the unforced try is not recorded
-    assert sink.exchanges[0].response.tool_calls
-    if first_calls:  # the newline before <tool_call> is dropped
-        assert sink.exchanges[0].response.content == "I need X."
+    assert recorder.browser_turns[outcome] == 1
+    (exchange,) = sink.exchanges  # only the final try, without the nudge
+    assert [m.content for m in exchange.request_messages] == ["q"]
+    assert exchange.response.tool_calls
+    assert (exchange.response.content or None) == reason
+
+
+async def test_browser_answer_after_search_passes_unchanged() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(_kind(json.loads(request.content)))
+        return _completion({"role": "assistant", "content": "Answer."})
+
+    recorder = ExchangeRecorder(ListSink(), force_first_search=True)
+    client = _client(recorder, httpx.MockTransport(handler))
+    await client.chat.completions.create(
+        model="m",
+        messages=[
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "Need X.", "tool_calls": [_CALL]},  # type: ignore[list-item]
+            {"role": "tool", "content": "r", "tool_call_id": "c"},
+        ],
+        tools=[{"type": "function", "function": {"name": "wikipedia_search"}}],
+    )
+    assert seen == ["plain"]

@@ -17,6 +17,7 @@ missing credential, no network) is skipped with a warning and listed in
 ``EvalIndex.skipped``.
 """
 
+import csv
 import hashlib
 import logging
 import re
@@ -25,6 +26,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from mas_deepr.config import Settings  # type: ignore[import-untyped, unused-ignore]
 from mas_deepr.data import (  # type: ignore[import-untyped, unused-ignore]
     Question,
@@ -43,8 +45,53 @@ logger = logging.getLogger(__name__)
 DEFAULT_NGRAM = 13
 DEFAULT_SHORT_JACCARD = 0.80
 _TOKEN_RE = re.compile(r"[^\W_]+")
+SIMPLEQA_CSV_URL = (
+    "https://openaipublic.blob.core.windows.net/simple-evals/simple_qa_test_set.csv"
+)
 
 EvalLoader = Callable[[Settings], list[Question]]
+
+
+def load_simpleqa(settings: Settings) -> list[Question]:
+    """Load the full SimpleQA test set (4,326 questions) for decontamination.
+
+    Uses a local cached CSV under ``settings.data_dir`` or
+    ``runs/data/benchmarks/simple_qa_test_set.csv`` if present; otherwise
+    downloads from OpenAI's canonical simple-evals blob and caches locally.
+    """
+    candidates = [
+        settings.data_dir / "simple_qa_test_set.csv",
+        Path("runs/data/benchmarks/simple_qa_test_set.csv"),
+    ]
+    csv_path = next(
+        (p for p in candidates if p.is_file() and p.stat().st_size > 0), None
+    )
+    if csv_path is None:
+        csv_path = settings.data_dir / "simple_qa_test_set.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        resp = httpx.get(SIMPLEQA_CSV_URL, timeout=60.0, follow_redirects=True)
+        resp.raise_for_status()
+        tmp = csv_path.with_suffix(".csv.tmp")
+        tmp.write_bytes(resp.content)
+        tmp.replace(csv_path)
+
+    questions: list[Question] = []
+    with csv_path.open(encoding="utf-8", newline="") as handle:
+        for i, row in enumerate(csv.DictReader(handle)):
+            problem = str(row.get("problem") or "").strip()
+            if not problem:
+                continue
+            questions.append(
+                Question(
+                    question_id=f"simpleqa-{i}",
+                    source="simpleqa",
+                    split="test",
+                    prompt=problem,
+                    answer=str(row.get("answer") or "").strip() or None,
+                )
+            )
+    return questions
+
 
 EVAL_LOADERS: dict[str, EvalLoader] = {
     "frames": lambda s: load_frames(s),
@@ -52,6 +99,7 @@ EVAL_LOADERS: dict[str, EvalLoader] = {
     "research_rubrics": lambda s: load_research_rubrics(s),
     "research_qa": lambda s: load_research_qa(s),
     "health_bench": lambda s: load_health_bench(s),
+    "simpleqa": load_simpleqa,
 }
 
 
@@ -225,7 +273,11 @@ def load_eval_index(
     index: EvalIndex | None = None
     if cache_path is not None and cache_path.exists():
         cached = EvalIndex.load(cache_path)
-        if cached.n == n and not cached.skipped:
+        if (
+            cached.n == n
+            and not cached.skipped
+            and set(strict_sources).issubset(cached.sources)
+        ):
             index = cached
     if index is None:
         index = EvalIndex(n=n)

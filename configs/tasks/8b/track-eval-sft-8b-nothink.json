@@ -1,0 +1,23 @@
+{
+  "id": "track-eval-sft-8b-nothink",
+  "cmd": "bash jobs/sft/track_eval_task.sh",
+  "shape": "W2",
+  "kind": "eval",
+  "priority": 87,
+  "profile": "qwen3-8b-nothink",
+  "env": {
+    "RUN": "qwen3-8b-nothink",
+    "DATA_DIR": "runs/data/sft-8b-nothink",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+  },
+  "requires": [
+    "runs/sft/qwen3-8b-nothink/TRAIN_DONE"
+  ],
+  "done_marker": "runs/sft/qwen3-8b-nothink/evals/EVALS_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "Tracking evals of the 8B no-think fallback run + base Qwen3-8B (no-think) as step-0."
+}

@@ -1,0 +1,24 @@
+# Backup 8B target: Qwen3-8B trained/evaluated in non-thinking mode (reuses our
+# existing 34,158-row v2 dataset with zero regeneration).
+# Note: base Qwen3-8B needs disable_thinking_in_request=true (or the custom
+# qwen3_nothink.jinja chat template after SFT with template=qwen3_nothink).
+name: qwen3-8b-nothink
+model_id: Qwen/Qwen3-8B
+family: qwen3
+thinking: false
+lf_template: qwen3_nothink
+tool_call_parser: hermes
+reasoning_parser: null
+disable_thinking_in_request: true
+chat_template: sft/configs/qwen3_nothink.jinja
+tp: 1
+max_model_len: 32768
+cutoff_len: 16384
+max_completion_len: 4096
+temperature: 0.7
+top_p: 0.8
+final_turn_keeps_tools: true
+supports_code_exec: false
+memory: folding
+sft_config: sft/configs/qwen3-8b-nothink-sft.yaml
+gpu_memory_utilization: 0.85

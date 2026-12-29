@@ -1,5 +1,5 @@
 name: judge_long
-version: "1.0.0"
+version: "1.1.0"
 # Long-answer check for the SFT filter (questions with neither gold nor
 # rubrics). Replaces the generic rubrics, which passed 7 of 20 answers with
 # their last three quarters cut off: the judge must first list what the
@@ -22,7 +22,8 @@ template: |
   4. Look at the main factual claims. Write whether they carry a source (a link or a named paper) next to them or in a source list that clearly belongs to them.
   5. Write whether the answer says it could not find what was asked, or refuses.
 
-  Then finish with exactly these three lines:
+  Then finish with exactly these four lines:
   complete: yes or no (yes only if nothing in step 2 is missing and the answer is not cut off)
   sourced: yes or no (yes only if most main claims carry a source)
-  refusal: yes or no (yes only if a main part of the question is left unanswered for lack of information; stating limits of the evidence is not a refusal)
+  refusal: yes or no (yes only if the answer declines to answer or says it found nothing on the question as a whole; covering some parts and stating what the evidence does not show is not a refusal)
+  cut_off: yes or no (yes only if step 3 found it cut off)

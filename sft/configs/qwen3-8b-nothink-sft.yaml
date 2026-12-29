@@ -1,0 +1,57 @@
+# Full-parameter SFT, Qwen3-8B (non-thinking backup, reuses runs/data/sft v2).
+# Trained with template: qwen3_nothink; served/GRPO with qwen3_nothink.jinja
+# so SFT, vLLM, and TokenBridgeTransport agree byte-for-byte with zero drift.
+
+### model
+model_name_or_path: Qwen/Qwen3-8B
+trust_remote_code: true
+flash_attn: sdpa
+enable_liger_kernel: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: full
+deepspeed: sft/configs/ds_z3.json
+
+### dataset
+dataset: mas_deepr_sft
+dataset_dir: runs/data/sft-8b-nothink
+template: qwen3_nothink
+eval_dataset: mas_deepr_sft_val_manager,mas_deepr_sft_val_browser,mas_deepr_sft_val_synthesizer
+eval_on_each_dataset: true
+cutoff_len: 16384
+overwrite_cache: true
+preprocessing_num_workers: 16
+dataloader_num_workers: 4
+
+### output
+output_dir: runs/sft/qwen3-8b-nothink
+logging_steps: 5
+save_steps: 20
+save_total_limit: 1
+save_only_model: false
+plot_loss: true
+overwrite_output_dir: false
+report_to: wandb
+run_name: sft-qwen3-8b-nothink
+include_num_input_tokens_seen: true
+
+### eval
+eval_strategy: steps
+eval_steps: 40
+per_device_eval_batch_size: 1
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 256
+learning_rate: 4.0e-5
+num_train_epochs: 5.0
+lr_scheduler_type: cosine
+warmup_steps: 0.1
+weight_decay: 0.0
+max_grad_norm: 1.0
+optim: adamw_torch
+seed: 42
+bf16: true
+ddp_timeout: 3600

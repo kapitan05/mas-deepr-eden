@@ -1,0 +1,19 @@
+# Non-thinking teacher that produced runs/gen/v2 (TP=2 on 2x RTX PRO 6000).
+name: qwen3-235b-nothink
+model_id: QuantTrio/Qwen3-235B-A22B-Instruct-2507-AWQ
+tokenizer_id: Qwen/Qwen3-4B-Instruct-2507
+family: qwen3
+thinking: false
+lf_template: qwen3_nothink
+tool_call_parser: hermes
+reasoning_parser: null
+disable_thinking_in_request: false
+tp: 2
+max_model_len: 32768
+cutoff_len: 16384
+max_completion_len: 4096
+temperature: 0.7
+final_turn_keeps_tools: false
+supports_code_exec: false
+memory: folding
+gpu_memory_utilization: 0.92

@@ -1,0 +1,24 @@
+{
+  "id": "filter-early-8b-think",
+  "cmd": "bash jobs/sft/filter_early.sh",
+  "shape": "W2",
+  "kind": "filter",
+  "priority": 54,
+  "profile": "qwen3-235b-think",
+  "node": "stud-2",
+  "env": {
+    "RUN": "qwen3-8b-think",
+    "OUT": "runs/gen/v3-think",
+    "PROMPTS": "runs/data/prompts_think.jsonl"
+  },
+  "requires": [
+    "runs/gen/v3-think-restlong/EXPORT_DONE"
+  ],
+  "done_marker": "runs/gen/v3-think/FILTER_EARLY_DONE",
+  "retries": 1,
+  "timeout_min": 600,
+  "min_left_min": 60,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "User decision 2026-12-28 #4: when stud-2 is free after the rest long-form set, judge the main generation's finished questions (snapshot of done.jsonl) with gpt-oss-120b; scores -> runs/gen/v3-think/filtered.early.cache.jsonl, which seeds the main filter, so the final filter only judges the rest. No-op if the main filter already finished. Prio 54: after gen-8b-think-restlong (55), before the teacher evals (50)."
+}

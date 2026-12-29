@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -16,10 +17,12 @@ from mas_deepr_eden.sft.export_llamafactory import (
     load_tokenizer,
     main,
     render_qwen3_nothink,
+    split_parts,
     to_sharegpt,
 )
 from mas_deepr_eden.sft.schema import (
     ChatMessage,
+    Role,
     SFTRecord,
     ToolCall,
     ToolCallFunction,
@@ -64,11 +67,12 @@ def _record(
     record_id: str = "q1:browser:0",
     tools: list[ToolSpec] | None = None,
 ) -> SFTRecord:
+    role = cast(Role, record_id.split(":")[1])
     return SFTRecord(
         record_id=record_id,
         question_id="q1",
         source="musique",
-        role="browser",
+        role=role,
         origin="regen",
         messages=messages,
         tools=TOOLS if tools is None else tools,
@@ -358,4 +362,130 @@ def test_validation_split_is_by_question(tmp_path: Path) -> None:
     train, val = questions("mas_deepr_sft"), questions("mas_deepr_sft_val")
     assert val and len(train) + len(val) == 80 and not set(train) & set(val)
     info = json.loads((tmp_path / "out" / "dataset_info.json").read_text("utf-8"))
-    assert set(info) == {"mas_deepr_sft", "mas_deepr_sft_val"}
+    assert set(info) == {
+        "mas_deepr_sft",
+        "mas_deepr_sft_val",
+        "mas_deepr_sft_val_browser",
+        "mas_deepr_sft_val_manager",
+    }
+
+
+def test_per_role_val_sets_are_capped_and_eval_questions_excluded(
+    tmp_path: Path,
+) -> None:
+    records = [
+        record.model_copy(
+            update={
+                "question_id": f"q{i}",
+                "record_id": f"q{i}:{record.role}:0",
+                "metadata": {"kind": "short_form"},
+            }
+        )
+        for i in range(60)
+        for record in (_browser_record(), _manager_record())
+    ]
+    path = tmp_path / "r.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records), "utf-8")
+    held = tmp_path / "eval.jsonl"
+    held.write_text(
+        "".join(json.dumps({"question_id": f"q{i}"}) + "\n" for i in range(5))
+    )
+    out = tmp_path / "out"
+    main(
+        [
+            "--records",
+            str(path),
+            "--out-dir",
+            str(out),
+            "--skip-template-check",
+            "--val-fraction",
+            "0.3",
+            "--val-per-role-max",
+            "3",
+            "--exclude-questions",
+            str(held),
+        ]
+    )
+
+    def questions(name: str) -> list[str]:
+        lines = (out / f"{name}.records.jsonl").read_text("utf-8").splitlines()
+        return [json.loads(line)["question_id"] for line in lines]
+
+    everything = questions("mas_deepr_sft") + questions("mas_deepr_sft_val")
+    assert not {f"q{i}" for i in range(5)} & set(everything)
+    assert len(everything) == 110
+    for role in ("browser", "manager"):
+        part = questions(f"mas_deepr_sft_val_{role}")
+        assert len(part) == 3
+        assert set(part) <= set(questions("mas_deepr_sft_val"))
+    stats = json.loads((out / "dataset_stats.json").read_text("utf-8"))
+    assert stats["excluded_questions"] == 5 and stats["excluded_records"] == 10
+    train = stats["mas_deepr_sft"]
+    assert train["by_role"]["browser"] == train["by_role"]["manager"]
+    assert train["by_kind"] == {"short_form": train["records"]}
+    assert 0 < train["trained_char_share"] < 1
+    assert len(train["sha256"]) == 64
+
+
+def test_train_part_is_question_shuffled_and_stable() -> None:
+    """Generation writes source blocks; LF max_samples takes a prefix
+    unshuffled -> the train part must mix sources, keep questions whole."""
+    records = [
+        record.model_copy(
+            update={
+                "question_id": f"{source}-{i}",
+                "record_id": f"{source}-{i}:{record.role}:0",
+                "source": source,
+            }
+        )
+        for source in ("2wiki", "bioasq", "musique", "openscholar")
+        for i in range(50)
+        for record in (_browser_record(), _manager_record())
+    ]
+    train = split_parts(records)["mas_deepr_sft"]
+    assert len(train) == len(records)
+    assert len({r.source for r in train[:40]}) == 4  # a prefix mixes sources
+    questions = [r.question_id for r in train]
+    assert all(questions[k] == questions[k + 1] for k in range(0, len(train), 2))
+    again = split_parts(list(reversed(records)))["mas_deepr_sft"]
+    assert [r.record_id for r in again] == [r.record_id for r in train]
+
+
+def test_env_exclusion_and_provenance_in_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queued job's override sets the exclusion; stats say what was used."""
+    records = [
+        _manager_record().model_copy(
+            update={"question_id": f"q{i}", "record_id": f"q{i}:manager:0"}
+        )
+        for i in range(4)
+    ]
+    path = tmp_path / "filtered.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records), "utf-8")
+    held = tmp_path / "indomain.jsonl"
+    held.write_text(json.dumps({"question_id": "q0"}) + "\n")
+    monkeypatch.setenv("SFT_EXPORT_EXCLUDE_QUESTIONS", str(held))
+    out = tmp_path / "out"
+    main(["--records", str(path), "--out-dir", str(out), "--skip-template-check"])
+
+    kept = (out / "mas_deepr_sft.records.jsonl").read_text("utf-8").splitlines()
+    assert {json.loads(x)["question_id"] for x in kept} == {"q1", "q2", "q3"}
+    stats = json.loads((out / "dataset_stats.json").read_text("utf-8"))
+    assert stats["dataset_name"] == "mas_deepr_sft"
+    assert [i["name"] for i in stats["inputs"]] == ["filtered.jsonl"]
+    assert stats["inputs"][0]["bytes"] == path.stat().st_size
+    assert stats["exclude_files"][0]["questions"] == 1
+    assert stats["excluded_questions"] == 1 and stats["excluded_records"] == 1
+
+
+def test_failed_export_leaves_no_stats(tmp_path: Path) -> None:
+    """dataset_stats.json = "export finished": a crash must not leave an old one."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "dataset_stats.json").write_text("{}")
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{not json\n", "utf-8")
+    with pytest.raises(ValueError):
+        main(["--records", str(bad), "--out-dir", str(out), "--skip-template-check"])
+    assert not (out / "dataset_stats.json").exists()

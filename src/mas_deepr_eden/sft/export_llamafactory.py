@@ -29,20 +29,32 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
+import time
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Literal, Protocol, TypedDict, cast
+from typing import Any, Literal, Protocol, TypedDict, cast
 
 from pydantic import BaseModel, Field
 
-from mas_deepr_eden.sft.schema import ChatMessage, SFTRecord, ToolCall
+from mas_deepr_eden.sft.data_ready import file_sha256
+from mas_deepr_eden.sft.schema import ChatMessage, Role, SFTRecord, ToolCall
+from mas_deepr_eden.thinking import (
+    THINK_CLOSE,
+    THINK_OPEN,
+    format_thinking,
+    normalize_reasoning,
+)
 
 logger = logging.getLogger(__name__)
 
+TemplateMode = Literal["qwen3_nothink", "qwen3"]
 DEFAULT_TOKENIZER = "Qwen/Qwen3-4B-Instruct-2507"
 DEFAULT_DATASET_NAME = "mas_deepr_sft"
 DEFAULT_MAX_TOKENS = 16384
+DEFAULT_TEMPLATE: TemplateMode = "qwen3_nothink"
 VAL_SUFFIX = "_val"
 
 ShareGPTFrom = Literal["system", "human", "gpt", "function_call", "observation"]
@@ -99,6 +111,8 @@ class ChatTokenizer(Protocol):
         tools: list[dict[str, object]] | None = ...,
         tokenize: bool = ...,
         add_generation_prompt: bool = ...,
+        chat_template: str | None = ...,
+        **kwargs: Any,
     ) -> str: ...
 
     def encode(self, text: str, *, add_special_tokens: bool = ...) -> list[int]: ...
@@ -117,22 +131,46 @@ def _parsed_arguments(call: ToolCall) -> dict[str, object]:
     return cast(dict[str, object], arguments)
 
 
-def _function_call_value(message: ChatMessage) -> str:
+def _function_call_value(message: ChatMessage, *, thinking: bool = False) -> str:
     calls = [
         {"name": call.function.name, "arguments": _parsed_arguments(call)}
         for call in message.tool_calls or []
     ]
     payload = json.dumps(calls[0] if len(calls) == 1 else calls, ensure_ascii=False)
     content = message.content or ""
-    if not content:
-        return payload
     if any(word in content for word in _TOOL_CALL_WORDS):
         raise ExportError("assistant text contains raw <tool_call> markup")
+    if thinking:
+        if THINK_OPEN in content or THINK_CLOSE in content:
+            raise ExportError("assistant text contains raw <think> markup")
+        rc = normalize_reasoning(message.reasoning_content)
+        if rc is not None:
+            prefix = format_thinking(rc, content)
+            sep = "\n" if content else ""
+            return f"{prefix}{sep}{_TOOL_CALL_WORDS[0]}{payload}{_TOOL_CALL_WORDS[1]}"
+    if not content:
+        return payload
     return f"{content}\n{_TOOL_CALL_WORDS[0]}{payload}{_TOOL_CALL_WORDS[1]}"
 
 
-def to_sharegpt(record: SFTRecord) -> ShareGPTRow:
-    """Convert one record; raises ``ExportError`` if it can't train as-is."""
+def _gpt_value(message: ChatMessage, *, thinking: bool = False) -> str:
+    content = message.content or ""
+    if thinking:
+        if THINK_OPEN in content or THINK_CLOSE in content:
+            raise ExportError("assistant text contains raw <think> markup")
+        rc = normalize_reasoning(message.reasoning_content)
+        if rc is not None:
+            return format_thinking(rc, content)
+    return content
+
+
+def to_sharegpt(record: SFTRecord, *, thinking: bool = False) -> ShareGPTRow:
+    """Convert one record; raises ``ExportError`` if it can't train as-is.
+
+    With ``thinking=True``, ``ChatMessage.reasoning_content`` is embedded as
+    canonical Qwen3 ``<think>\\n...\\n</think>\\n\\n`` ahead of visible text
+    and/or ``<tool_call>`` payloads for LLaMA-Factory's ``qwen3`` template.
+    """
     turns: list[ShareGPTMessage] = []
     messages = list(record.messages)
     if messages and messages[0].role == "system":
@@ -145,10 +183,11 @@ def to_sharegpt(record: SFTRecord) -> ShareGPTRow:
             body.append({"from": "human", "value": message.content or ""})
         elif message.role == "assistant":
             if message.tool_calls:
-                value = _function_call_value(message)
+                value = _function_call_value(message, thinking=thinking)
                 body.append({"from": "function_call", "value": value})
             else:
-                body.append({"from": "gpt", "value": message.content or ""})
+                gpt_val = _gpt_value(message, thinking=thinking)
+                body.append({"from": "gpt", "value": gpt_val})
         elif message.role == "tool":
             content = message.content or ""
             if body and body[-1]["from"] == "observation":
@@ -224,8 +263,24 @@ def _format_function(value: str) -> str:
     return prefix + "\n".join(f"<tool_call>\n{text}\n</tool_call>" for text in rendered)
 
 
-def render_qwen3_nothink(row: ShareGPTRow) -> str:
-    """Text LLaMA-Factory trains on for ``row`` with template ``qwen3_nothink``."""
+_EMPTY_THINK = f"{THINK_OPEN}\n\n{THINK_CLOSE}\n\n"
+
+
+def render_segments(
+    row: ShareGPTRow, *, template: TemplateMode = DEFAULT_TEMPLATE
+) -> list[tuple[str, bool]]:
+    """LLaMA-Factory ``qwen3_nothink`` / ``qwen3`` emulation as ``(text, trained)``.
+
+    ``trained`` marks the assistant turns (``gpt`` / ``function_call``) up to
+    and including ``<|im_end|>``; LLaMA-Factory 885a4ca also trains the
+    ``\\n`` after it (ledger P1), kept here in the untrained piece that
+    follows. Everything else (system, user, tool results) gets no loss.
+
+    With ``template="qwen3"`` (``ReasoningTemplate``, ``enable_thinking=True``),
+    assistant turns keep their ``<think>...</think>`` spans trained, and any
+    assistant turn without ``<think>`` receives an empty trained
+    ``<think>\\n\\n</think>\\n\\n`` prefix (exact LF 885a4ca behavior).
+    """
     turns = list(row["conversations"])
     system = ""
     if turns and turns[0]["from"] == "system":
@@ -248,29 +303,62 @@ def render_qwen3_nothink(row: ShareGPTRow) -> str:
         if not system:
             tool_text = tool_text.lstrip("\n")
 
-    out: list[str] = []
+    out: list[tuple[str, bool]] = []
     if system or tool_text:
-        out.append(f"<|im_start|>system\n{system}{tool_text}<|im_end|>\n")
+        out.append((f"<|im_start|>system\n{system}{tool_text}<|im_end|>\n", False))
     for turn in turns:
         value = turn["value"]
         if turn["from"] == "human":
-            out.append(f"<|im_start|>user\n{value}<|im_end|>\n<|im_start|>assistant\n")
+            out.append(
+                (f"<|im_start|>user\n{value}<|im_end|>\n<|im_start|>assistant\n", False)
+            )
         elif turn["from"] == "observation":
             out.append(
-                f"<|im_start|>user\n<tool_response>\n{value}\n</tool_response>"
-                "<|im_end|>\n<|im_start|>assistant\n"
+                (
+                    f"<|im_start|>user\n<tool_response>\n{value}\n</tool_response>"
+                    "<|im_end|>\n<|im_start|>assistant\n",
+                    False,
+                )
             )
         elif turn["from"] == "function_call":
-            out.append(f"{_format_function(value)}<|im_end|>\n")
+            rendered = _format_function(value)
+            if (
+                template == "qwen3"
+                and THINK_OPEN not in value
+                and THINK_CLOSE not in value
+            ):
+                rendered = _EMPTY_THINK + rendered
+            out.append((f"{rendered}<|im_end|>", True))
+            out.append(("\n", False))
         else:
-            out.append(f"{value}<|im_end|>\n")
-    return "".join(out)
+            rendered = value
+            if (
+                template == "qwen3"
+                and THINK_OPEN not in value
+                and THINK_CLOSE not in value
+            ):
+                rendered = _EMPTY_THINK + rendered
+            out.append((f"{rendered}<|im_end|>", True))
+            out.append(("\n", False))
+    return out
+
+
+def render_qwen3_nothink(row: ShareGPTRow) -> str:
+    """Text LLaMA-Factory trains on for ``row`` with template ``qwen3_nothink``."""
+    return "".join(text for text, _ in render_segments(row, template="qwen3_nothink"))
+
+
+def render_qwen3(row: ShareGPTRow) -> str:
+    """Text LLaMA-Factory trains on for ``row`` with template ``qwen3``."""
+    return "".join(text for text, _ in render_segments(row, template="qwen3"))
 
 
 # -- chat-template check ------------------------------------------------
 
 
-def _hf_messages(record: SFTRecord) -> list[dict[str, object]]:
+def _hf_messages(
+    record: SFTRecord, *, thinking: bool = False
+) -> list[dict[str, object]]:
     """OpenAI messages for ``apply_chat_template`` (arguments as objects)."""
     messages: list[dict[str, object]] = []
     for message in record.messages:
@@ -278,6 +366,8 @@ def _hf_messages(record: SFTRecord) -> list[dict[str, object]]:
             "role": message.role,
             "content": message.content or "",
         }
+        if thinking and message.reasoning_content:
+            item["reasoning_content"] = message.reasoning_content
         if message.tool_calls:
             item["tool_calls"] = [
                 {
@@ -301,18 +391,30 @@ def load_tokenizer(tokenizer_name: str = DEFAULT_TOKENIZER) -> ChatTokenizer:
 
 
 def check_record(
-    record: SFTRecord, tokenizer: ChatTokenizer, *, max_tokens: int = DEFAULT_MAX_TOKENS
+    record: SFTRecord,
+    tokenizer: ChatTokenizer,
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    template: TemplateMode = DEFAULT_TEMPLATE,
+    chat_template: str | None = None,
 ) -> TemplateCheck:
     """Render one record both ways and collect any format problems."""
     errors: list[str] = []
+    thinking = template == "qwen3"
     try:
-        row = to_sharegpt(record)
-        trained = render_qwen3_nothink(row)
+        row = to_sharegpt(record, thinking=thinking)
+        trained = render_qwen3(row) if thinking else render_qwen3_nothink(row)
+        tpl_kwargs: dict[str, Any] = {}
+        if chat_template is not None:
+            tpl_kwargs["chat_template"] = chat_template
+        if thinking:
+            tpl_kwargs["enable_thinking"] = True
         served = tokenizer.apply_chat_template(
-            _hf_messages(record),
+            _hf_messages(record, thinking=thinking),
             tools=[tool.model_dump() for tool in record.tools] or None,
             tokenize=False,
             add_generation_prompt=False,
+            **tpl_kwargs,
         )
     except ExportError as exc:
         return TemplateCheck(
@@ -320,7 +422,7 @@ def check_record(
         )
 
     if trained != served:
-        errors.append("LLaMA-Factory qwen3_nothink text != tokenizer chat template")
+        errors.append(f"LLaMA-Factory {template} text != tokenizer chat template")
     n_calls = sum(len(m.tool_calls or []) for m in record.messages)
     n_results = sum(1 for m in record.messages if m.role == "tool")
     # Count in the conversation part only: the system block's tool
@@ -335,6 +437,8 @@ def check_record(
         )
     if conversation.count("<tool_call>") != n_calls:
         errors.append("stray <tool_call> markup outside rendered tool calls")
+    if thinking and conversation.count(THINK_OPEN) != conversation.count(THINK_CLOSE):
+        errors.append("unbalanced <think>/<\\/think> tags in rendered conversation")
     n_rendered_results = conversation.count("\n<tool_response>\n")
     if n_rendered_results < n_results or (
         conversation.count("</tool_response>") < n_results
@@ -364,6 +468,8 @@ def chat_template_check(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     strict: bool = True,
     tokenizer: ChatTokenizer | None = None,
+    template: TemplateMode = DEFAULT_TEMPLATE,
+    chat_template: str | None = None,
 ) -> list[TemplateCheck]:
     """Render records with the policy tokenizer's chat template and verify.
 
@@ -376,7 +482,16 @@ def chat_template_check(
     returned on the ``TemplateCheck``s.
     """
     tok = tokenizer or load_tokenizer(tokenizer_name)
-    checks = [check_record(record, tok, max_tokens=max_tokens) for record in records]
+    checks = [
+        check_record(
+            record,
+            tok,
+            max_tokens=max_tokens,
+            template=template,
+            chat_template=chat_template,
+        )
+        for record in records
+    ]
     failed = [check for check in checks if check.errors]
     if strict and failed:
         first = failed[0]
@@ -406,6 +521,8 @@ def export_records(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     template_check: bool = True,
     tokenizer: ChatTokenizer | None = None,
+    template: TemplateMode = DEFAULT_TEMPLATE,
+    chat_template: str | None = None,
 ) -> dict[str, int]:
     """Write ``<dataset_name>.jsonl`` + ``dataset_info.json`` into ``out_dir``.
 
@@ -415,6 +532,7 @@ def export_records(
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     counts = {"total": len(records), "kept": 0, "invalid": 0, "over_max_tokens": 0}
+    thinking = template == "qwen3"
     tok = tokenizer
     if template_check and tok is None:
         tok = load_tokenizer(tokenizer_name)
@@ -429,7 +547,13 @@ def export_records(
         for record in records:
             kept = record
             if tok is not None:
-                check = check_record(record, tok, max_tokens=max_tokens)
+                check = check_record(
+                    record,
+                    tok,
+                    max_tokens=max_tokens,
+                    template=template,
+                    chat_template=chat_template,
+                )
                 if check.errors:
                     counts["invalid"] += 1
                     logger.warning(
@@ -441,7 +565,7 @@ def export_records(
                     continue
                 kept = record.model_copy(update={"n_tokens": check.n_tokens})
             try:
-                row = to_sharegpt(kept)
+                row = to_sharegpt(kept, thinking=thinking)
             except ExportError as exc:
                 counts["invalid"] += 1
                 logger.warning("skip %s: %s", record.record_id, exc)
@@ -459,13 +583,188 @@ def export_records(
     return counts
 
 
+# -- splits + stats ---------------------------------------------------------
+
+ROLES: tuple[Role, ...] = ("manager", "browser", "synthesizer")
+
+
+def read_question_ids(path: Path) -> set[str]:
+    """``question_id`` of every JSONL line (PromptItem / Question files)."""
+    with path.open(encoding="utf-8") as handle:
+        return {str(json.loads(line)["question_id"]) for line in handle if line.strip()}
+
+
+def _stable_key(text: str, seed: int = 0) -> str:
+    return hashlib.sha256(f"{seed}:{text}".encode()).hexdigest()
+
+
+def split_parts(
+    records: Sequence[SFTRecord],
+    *,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    val_fraction: float = 0.0,
+    val_per_role_max: int | None = None,
+    exclude_questions: frozenset[str] = frozenset(),
+) -> dict[str, list[SFTRecord]]:
+    """Dataset name -> records.
+
+    ``exclude_questions`` (held-out eval questions) appear in no part. With
+    ``val_fraction`` the validation questions go to ``<name>_val`` and, per
+    role, to ``<name>_val_<role>`` (at most ``val_per_role_max`` records each,
+    a stable sample) -- one eval loss per role in LLaMA-Factory
+    (``eval_on_each_dataset``).
+
+    The training part is in stable hash order of question (records of one
+    question together): generation writes source by source, and
+    LLaMA-Factory's ``max_samples`` takes the first N rows unshuffled, so a
+    pilot on a prefix would otherwise see one source only. Hash order makes
+    any prefix a random sample of whole questions; full training shuffles
+    every epoch anyway.
+    """
+    kept = [r for r in records if r.question_id not in exclude_questions]
+    held_out = {
+        r.question_id
+        for r in kept
+        if val_fraction > 0 and is_validation(r.question_id, val_fraction)
+    }
+    train = sorted(
+        (r for r in kept if r.question_id not in held_out),
+        key=lambda r: (_stable_key(r.question_id, seed=1), r.record_id),
+    )
+    if val_fraction <= 0:
+        return {dataset_name: train}
+    val = [r for r in kept if r.question_id in held_out]
+    parts = {dataset_name: train, dataset_name + VAL_SUFFIX: val}
+    for role in ROLES:
+        role_rows = sorted(
+            (r for r in val if r.role == role), key=lambda r: _stable_key(r.record_id)
+        )
+        if val_per_role_max is not None:
+            role_rows = role_rows[:val_per_role_max]
+        if role_rows:
+            parts[f"{dataset_name}{VAL_SUFFIX}_{role}"] = role_rows
+    return parts
+
+
+def _quantiles(values: Sequence[int]) -> dict[str, float]:
+    if not values:
+        return {}
+    ordered = sorted(values)
+
+    def q(fraction: float) -> float:
+        return float(ordered[min(len(ordered) - 1, int(fraction * len(ordered)))])
+
+    return {
+        "mean": round(sum(ordered) / len(ordered), 1),
+        "p50": q(0.5),
+        "p90": q(0.9),
+        "p99": q(0.99),
+        "max": float(ordered[-1]),
+    }
+
+
+def _trained_chars(
+    row: ShareGPTRow, *, template: TemplateMode = DEFAULT_TEMPLATE
+) -> tuple[int, int]:
+    """(assistant chars, all chars) of the rendered row: share of the text
+    that gets loss (observations, prompts and the system block don't)."""
+    segments = render_segments(row, template=template)
+    trained = sum(len(text) for text, is_trained in segments if is_trained)
+    return trained, sum(len(text) for text, _ in segments)
+
+
+def dataset_stats(
+    records: Sequence[SFTRecord],
+    data_file: Path,
+    *,
+    template: TemplateMode = DEFAULT_TEMPLATE,
+) -> dict[str, object]:
+    """Composition and size of one exported part (numbers only, no text)."""
+    thinking = template == "qwen3"
+    by_role: Counter[str] = Counter(r.role for r in records)
+    by_source: Counter[str] = Counter(r.source for r in records)
+    by_kind: Counter[str] = Counter(
+        str(r.metadata.get("kind", "unknown")) for r in records
+    )
+    tokens = [r.n_tokens for r in records if r.n_tokens is not None]
+    tokens_by_role = {
+        role: _quantiles([r.n_tokens for r in records if r.role == role and r.n_tokens])
+        for role in ROLES
+    }
+    browser_calls = [
+        sum(len(m.tool_calls or []) for m in r.messages)
+        for r in records
+        if r.role == "browser"
+    ]
+    trained = total = 0
+    for record in records:
+        try:
+            got, size = _trained_chars(
+                to_sharegpt(record, thinking=thinking), template=template
+            )
+        except ExportError:
+            continue
+        trained, total = trained + got, total + size
+    digest = hashlib.sha256()
+    if data_file.exists():
+        with data_file.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    return {
+        "records": len(records),
+        "questions": len({r.question_id for r in records}),
+        "by_role": dict(by_role),
+        "by_source": dict(by_source),
+        "by_kind": dict(by_kind),
+        "tokens": _quantiles(tokens),
+        "tokens_total": sum(tokens),
+        "tokens_by_role": tokens_by_role,
+        "browser_tool_calls": _quantiles(browser_calls),
+        "trained_char_share": round(trained / total, 4) if total else None,
+        "sha256": digest.hexdigest(),
+    }
+
+
+EXCLUDE_ENV = "SFT_EXPORT_EXCLUDE_QUESTIONS"
+
+
+def _env_paths(name: str) -> list[Path]:
+    """Paths from a space-separated env var (a job override sets it)."""
+    return [Path(p) for p in os.environ.get(name, "").split()]
+
+
+def _file_entry(path: Path) -> dict[str, object]:
+    return {
+        "name": path.name,
+        "bytes": path.stat().st_size,
+        "sha256": file_sha256(path),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--records", type=Path, nargs="+", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--dataset-name", default=DEFAULT_DATASET_NAME)
-    parser.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
+    parser.add_argument("--tokenizer", default=None)
+    parser.add_argument(
+        "--template",
+        choices=("qwen3_nothink", "qwen3"),
+        default=None,
+        help="LLaMA-Factory template (default: qwen3_nothink, or profile.lf_template)",
+    )
+    parser.add_argument(
+        "--chat-template",
+        type=Path,
+        default=None,
+        help="optional .jinja chat template file to pass to apply_chat_template",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="optional ModelProfile name/path filling tokenizer, template, max_tokens",
+    )
     parser.add_argument(
         "--skip-template-check",
         action="store_true",
@@ -477,8 +776,53 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=0.0,
         help="share of questions written to <dataset-name>_val instead",
     )
+    parser.add_argument(
+        "--val-per-role-max",
+        type=int,
+        default=300,
+        help="cap of each <dataset-name>_val_<role> set (per-role eval loss)",
+    )
+    parser.add_argument(
+        "--exclude-questions",
+        type=Path,
+        nargs="*",
+        default=_env_paths(EXCLUDE_ENV),
+        help="JSONL files whose question_ids (eval sets) are left out entirely "
+        f"(default: the paths in ${EXCLUDE_ENV}, space-separated)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
+    tokenizer_name = args.tokenizer
+    template: TemplateMode | None = args.template
+    max_tokens = args.max_tokens
+    chat_template_path = args.chat_template
+    if args.profile:
+        from mas_deepr_eden.profiles import PROFILES_DIR, load_profile
+
+        prof = load_profile(args.profile)
+        tokenizer_name = tokenizer_name or prof.effective_tokenizer
+        template = template or prof.lf_template
+        max_tokens = max_tokens if max_tokens is not None else prof.cutoff_len
+        if chat_template_path is None and prof.chat_template:
+            candidate = PROFILES_DIR.parents[1] / prof.chat_template
+            if candidate.is_file():
+                chat_template_path = candidate
+    tokenizer_name = tokenizer_name or DEFAULT_TOKENIZER
+    template = template or DEFAULT_TEMPLATE
+    max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
+    chat_template_str = (
+        chat_template_path.read_text(encoding="utf-8")
+        if chat_template_path is not None
+        else None
+    )
+    if args.exclude_questions:
+        logger.info(
+            "excluding questions of %s",
+            " ".join(str(p) for p in args.exclude_questions),
+        )
+    # Written last: its presence means this export finished (data_ready.py).
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "dataset_stats.json").unlink(missing_ok=True)
 
     records: list[SFTRecord] = []
     for path in args.records:
@@ -486,29 +830,58 @@ def main(argv: Sequence[str] | None = None) -> None:
             records.extend(
                 SFTRecord.model_validate_json(line) for line in handle if line.strip()
             )
-    parts = {args.dataset_name: records}
-    if args.val_fraction > 0:
-        held_out = {
-            r.question_id
-            for r in records
-            if is_validation(r.question_id, args.val_fraction)
-        }
-        parts = {
-            args.dataset_name: [r for r in records if r.question_id not in held_out],
-            args.dataset_name + VAL_SUFFIX: [
-                r for r in records if r.question_id in held_out
-            ],
-        }
+    excluded: set[str] = set()
+    for path in args.exclude_questions:
+        excluded |= read_question_ids(path)
+    parts = split_parts(
+        records,
+        dataset_name=args.dataset_name,
+        val_fraction=args.val_fraction,
+        val_per_role_max=args.val_per_role_max,
+        exclude_questions=frozenset(excluded),
+    )
+    stats: dict[str, object] = {
+        "dataset_name": args.dataset_name,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "template": template,
+        "tokenizer": tokenizer_name,
+        # Provenance (data_ready.py: was this export made from these records,
+        # with the eval questions left out?)
+        "inputs": [_file_entry(p) for p in args.records],
+        "exclude_files": [
+            {**_file_entry(p), "questions": len(read_question_ids(p))}
+            for p in args.exclude_questions
+        ],
+        "excluded_questions": len(excluded),
+        "excluded_records": sum(1 for r in records if r.question_id in excluded),
+        "max_tokens": max_tokens,
+        "val_fraction": args.val_fraction,
+        "val_per_role_max": args.val_per_role_max,
+    }
     for name, part in parts.items():
         counts = export_records(
             part,
             args.out_dir,
             dataset_name=name,
-            tokenizer_name=args.tokenizer,
-            max_tokens=args.max_tokens,
+            tokenizer_name=tokenizer_name,
+            max_tokens=max_tokens,
             template_check=not args.skip_template_check,
+            template=template,
+            chat_template=chat_template_str,
         )
         logger.info("exported %s %s -> %s", name, json.dumps(counts), args.out_dir)
+        kept_path = args.out_dir / f"{name}.records.jsonl"
+        with kept_path.open(encoding="utf-8") as handle:
+            kept = [
+                SFTRecord.model_validate_json(line) for line in handle if line.strip()
+            ]
+        stats[name] = {
+            "export": counts,
+            **dataset_stats(kept, args.out_dir / f"{name}.jsonl", template=template),
+        }
+    (args.out_dir / "dataset_stats.json").write_text(
+        json.dumps(stats, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

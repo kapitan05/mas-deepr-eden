@@ -1,0 +1,22 @@
+{
+  "id": "spike-verl-8b-w2",
+  "cmd": "bash jobs/grpo/spikes/spike_verl.sh",
+  "shape": "W2",
+  "kind": "spike",
+  "priority": 60,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "MODEL": "Qwen/Qwen3-8B",
+    "VERL_MODE": "w2",
+    "PPO_MAX_TOKEN_LEN": "16384"
+  },
+  "requires": [],
+  "done_marker": "runs/grpo/spikes/verl-w2/DONE",
+  "retries": 1,
+  "filler": false,
+  "timeout_min": 180,
+  "min_left_min": 90,
+  "min_tmp_gb": 150,
+  "cooldown_min": 10,
+  "note": "Milestone 2.5 backup: veRL 1-node colocated HybridEngine on W2 (fallback if W4 queue starves)"
+}

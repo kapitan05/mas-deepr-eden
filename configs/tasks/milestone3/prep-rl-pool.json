@@ -1,0 +1,22 @@
+{
+  "id": "prep-rl-pool",
+  "cmd": "bash jobs/grpo/prep_rl_pool.sh",
+  "shape": "CPU",
+  "kind": "data",
+  "priority": 95,
+  "profile": null,
+  "env": {
+    "N_SHORT": "2000",
+    "N_LONG": "1800",
+    "SEED": "1"
+  },
+  "requires": [],
+  "done_marker": "runs/data/rl/DONE",
+  "retries": 1,
+  "filler": false,
+  "timeout_min": 60,
+  "min_left_min": 30,
+  "min_tmp_gb": 30,
+  "cooldown_min": 10,
+  "note": "Milestone 3.1: Build SFT-disjoint, decontaminated Stage 1 (short) & Stage 2 (50/50 + DR-Tulu ScholarQA/OpenScholar) GRPO prompt pools"
+}

@@ -77,6 +77,8 @@ class _Trace:
     browser_runs_without_calls: int = 0
     call_turns: int = 0
     call_turns_without_reason: int = 0
+    thinking_turns: int = 0
+    reasoning_chars: int = 0
 
 
 def _called(response: Mapping[str, Any]) -> list[str]:
@@ -112,9 +114,13 @@ def traces_from_exchanges(rows: Iterable[Row]) -> dict[str, _Trace]:
         trace.invalid_calls.update(n for n in called if n not in offered)
         if ex.get("finish_reason") == "length":
             trace.length_finishes += 1
+        reasoning = str(response.get("reasoning_content") or "").strip()
+        if reasoning:
+            trace.thinking_turns += 1
+            trace.reasoning_chars += len(reasoning)
         if called:
             trace.call_turns += 1
-            if not str(response.get("content") or "").strip():
+            if not str(response.get("content") or "").strip() and not reasoning:
                 trace.call_turns_without_reason += 1
         if role == "browser":
             if offered:
@@ -195,6 +201,8 @@ def trace_rows(
                 "browser_no_tool_calls": t.browser_runs_without_calls,
                 "call_turns": t.call_turns,
                 "call_turns_without_reason": t.call_turns_without_reason,
+                "thinking_turns": t.thinking_turns,
+                "reasoning_chars": t.reasoning_chars,
                 "kept": bool(verdict.get("kept")) if verdict else None,
                 "reject_reason": (verdict or {}).get("reason") or "",
                 "record_rejects": ",".join(reasons),
@@ -247,6 +255,18 @@ def source_summary(rows: Iterable[Row]) -> dict[str, Row]:
             "calls_without_reason_pct": _pct(
                 sum(r["call_turns_without_reason"] for r in items),
                 sum(r["call_turns"] for r in items),
+            ),
+            "thinking_turn_pct": _pct(
+                sum(r.get("thinking_turns", 0) for r in items),
+                sum(r["requests"] for r in items),
+            ),
+            "reasoning_chars_p50": _quantile(
+                [
+                    int(r.get("reasoning_chars", 0))
+                    for r in items
+                    if r.get("reasoning_chars")
+                ],
+                0.5,
             ),
             "yield_pct": _pct(sum(bool(r["kept"]) for r in graded), len(graded)),
             "graded": len(graded),

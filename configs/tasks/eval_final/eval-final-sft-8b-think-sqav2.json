@@ -1,0 +1,26 @@
+{
+  "id": "eval-final-sft-8b-think-sqav2",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 65,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "MODEL_LABEL": "sft-qwen3-8b-think",
+    "MODEL_FILE": "runs/sft/qwen3-8b-think/FINAL_MODEL",
+    "BENCHES": "sqav2"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/data/eval_final/sqav2.jsonl",
+    "runs/eval_final/smoke-sqav2-base-8b-think/DONE",
+    "runs/sft/qwen3-8b-think/FINAL_MODEL"
+  ],
+  "done_marker": "runs/eval_final/sft-qwen3-8b-think/sqav2/results.json",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "Final benchmarks, the selected 8B-think SFT checkpoint, SQAv2 (100 q)."
+}

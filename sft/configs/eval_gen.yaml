@@ -1,0 +1,20 @@
+# GenerateConfig for checkpoint evals: the trained policy runs the same
+# mas-deepr system it was trained on (student spec = GRPO spec), recorded so
+# sft/eval_ckpt.py can score it with the filter's rules. jobs/sft/eval_ckpt.sbatch
+# sets prompts / out_dir / endpoint / MCP URL via --set.
+prompts: runs/data/eval/indomain.jsonl
+out_dir: runs/sft/evals/step-0/gen/indomain
+mode: pipeline
+teacher_model: policy          # vllm --served-model-name
+teacher_key: policy
+teacher_family: qwen3
+tool_scope: wiki_paper
+memory: folding
+prefer_compiled: false
+supports_code_exec: false
+final_turn_keeps_tools: true   # student spec (= jobs/grpo/mas_grpo.py)
+force_first_search: false      # no recorder help: measure the model alone
+samples_per_question: 1
+temperature: 0.7               # Qwen3-Instruct-2507 recommended; same every step
+concurrency: 16
+retry_failed: false            # a failed question counts as wrong, not re-run

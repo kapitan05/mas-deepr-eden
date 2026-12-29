@@ -7,11 +7,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mas_deepr_eden.sft.data_ready import (
+    file_sha256,
+    records_fingerprint,
+    shard_files,
+)
 from mas_deepr_eden.sft.filter import (
+    FileScoreCache,
     FilterConfig,
     MasDeeprJudge,
     Scored,
+    TooManyGradingErrorsError,
     Trajectory,
+    UnparseableVerdictError,
     balance_roles,
     cap_rewrites,
     filter_records,
@@ -26,11 +34,13 @@ from mas_deepr_eden.sft.filter import (
     run_filter,
     score_list,
     score_short_form,
+    scoring_fingerprint,
     select_best,
     short_judge_prompt,
     split_list_answer,
     trajectory_reject_reason,
 )
+from mas_deepr_eden.sft.grounding import unsupported_answer_numbers
 from mas_deepr_eden.sft.schema import PromptItem, RubricItem, SFTRecord
 
 Msg = dict[str, object]
@@ -151,6 +161,10 @@ class FakeJudge:
         self.correct = correct
         self.rubric_calls: list[tuple[str, int]] = []
         self.short_calls = 0
+        self.grounded_calls = 0
+        self.grounded = True
+        self.number_calls: list[tuple[str, str]] = []
+        self.numbers_ok: bool | Exception = True
 
     async def grade_rubrics(
         self,
@@ -173,6 +187,20 @@ class FakeJudge:
         self, *, question: str, response: str, question_id: str
     ) -> bool:
         return self.correct
+
+    async def grade_grounded(
+        self, *, question: str, answer: str, evidence: str, question_id: str
+    ) -> bool:
+        self.grounded_calls += 1
+        return self.grounded
+
+    async def grade_numbers(
+        self, *, question: str, claims: str, evidence: str, question_id: str
+    ) -> bool:
+        self.number_calls.append((claims, evidence))
+        if isinstance(self.numbers_ok, Exception):
+            raise self.numbers_ok
+        return self.numbers_ok
 
 
 # -- trajectory helpers -------------------------------------------------------
@@ -281,6 +309,16 @@ def test_sources_must_have_been_shown() -> None:
     escaped = '[{"url": "https://en.wikipedia.org/wiki/A_\\u2013_B"}]'
     cited = "https://en.wikipedia.org/wiki/A_%E2%80%93_B"
     assert reasons("browser", cited, escaped) == []
+
+
+def test_call_without_reason_rejected() -> None:
+    def reasons(text: str | None) -> list[str]:
+        call = {**_call(), "content": text}
+        record = _rec("q", "browser", "finding", middle=[call, _tool("[1]")])
+        return record_reject_reasons(record, require_call_reasons=True)
+
+    assert reasons("I need X, so I search it.") == []
+    assert reasons(None) == reasons(" ") == ["call_without_reason"]
 
 
 def test_short_judge_prompt_and_verdict() -> None:
@@ -762,6 +800,12 @@ def test_long_verdict_needs_all_three_lines() -> None:
     assert parse_long_verdict(good.replace("complete: yes", "complete: no")) is False
     assert parse_long_verdict("complete: no\n" + good) is True  # last one counts
     assert parse_long_verdict("complete: yes\nsourced: yes") is None
+    partial = "complete: no\nsourced: no\nrefusal: no\ncut_off: no"
+    assert parse_long_verdict(partial) is False
+    assert parse_long_verdict(partial, "lenient") is True
+    cut = partial.replace("cut_off: no", "cut_off: yes")
+    assert parse_long_verdict(cut, "lenient") is False
+    assert parse_long_verdict(good, "lenient") is None  # no cut_off line
     text = long_judge_prompt(question="Q {x}?", response="A {y}")
     assert "Q {x}?" in text and "A {y}" in text
 
@@ -812,3 +856,387 @@ async def test_judge_takes_the_majority(
     )
     assert verdict is expected
     assert len(replies) - len(queue) == calls
+
+
+def test_unsupported_number_rejected() -> None:
+    def reasons(final: str, shown: str) -> list[str]:
+        record = _rec("q", "browser", final, middle=[_call(), _tool(shown)])
+        return record_reject_reasons(record, require_grounded_numbers=True)
+
+    page = '[{"snippet": "Sam Newfield (December 6, 1899 \\u2013 1964), 8,491,079"}]'
+    assert reasons("Born December 6, 1899; 8491079 people. https://u", page) == []
+    assert "unsupported_number" in reasons("Born December 6, 1889.", page)
+    assert reasons("He made 1 film.", page) == []  # single digits are not checked
+    doi = '[{"url": "https://doi.org/10.1177/17418305261455152"}]'
+    assert reasons("Pilot study (DOI: 10.1177/17418305261455152).", doi) == []
+
+
+@pytest.mark.asyncio
+async def test_short_answer_must_be_in_tool_results(tmp_path: Path) -> None:
+    def traj(qid: str, answer: str, shown: str) -> list[SFTRecord]:
+        records = _trajectory(qid, answer)
+        browser = _rec(qid, "browser", "finding", middle=[_call(), _tool(shown)])
+        return [records[0], browser, records[-1]]
+
+    hit = '[{"snippet": "Zhou Enlai&#039;s wife, Deng Yingchao, born in Nanning"}]'
+    records = [
+        *traj("exact", "Deng Yingchao", hit),
+        *traj("words", "Yingchao Deng", hit),
+        *traj("memory", "Zhuo Lin", hit),
+    ]
+    items = {
+        q: _item(q, a)
+        for q, a in [
+            ("exact", "Deng Yingchao"),
+            ("words", "Yingchao Deng"),
+            ("memory", "Zhuo Lin"),
+        ]
+    }
+    cfg = _cfg(tmp_path, require_grounded_answer=True)
+    judge = FakeJudge({})
+    judge.grounded = False
+    result = await filter_records(records, items, cfg=cfg, judge=judge)
+    verdicts = {v.question_id: v for v in result.verdicts}
+    assert verdicts["exact"].kept and verdicts["exact"].grounding == "exact"
+    assert verdicts["words"].kept and verdicts["words"].grounding == "words"
+    assert verdicts["memory"].reason == "ungrounded_answer"
+    assert judge.grounded_calls >= 1
+    assert result.stats.answer_grounding == {"exact": 1, "words": 1}
+
+    judge.grounded = True  # the judge finds it ("American" -> "United States")
+    result = await filter_records(records, items, cfg=cfg, judge=judge)
+    assert {v.question_id: v.grounding for v in result.verdicts}["memory"] == "judge"
+
+
+# -- resume cache + grading-error guard --------------------------------------
+
+
+class _DictCache:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, object]] = {}
+
+    def get(self, key: str) -> dict[str, object] | None:
+        return self.rows.get(key)
+
+    def put(self, key: str, entry: object) -> None:
+        assert isinstance(entry, dict)
+        self.rows[key] = dict(entry)
+
+
+def _long_case() -> tuple[list[SFTRecord], dict[str, PromptItem]]:
+    rubrics = [RubricItem(criterion="covers X", weight=1.0)]
+    records = _trajectory("l1", "a", source="dr_tulu_sft") + _trajectory(
+        "l2", "b", source="dr_tulu_sft"
+    )
+    items = {
+        q: _item(q, None, rubrics=rubrics, source="dr_tulu_sft") for q in ("l1", "l2")
+    }
+    return records, items
+
+
+async def test_cache_resumes_without_asking_the_judge(tmp_path: Path) -> None:
+    records, items = _long_case()
+    cache = _DictCache()
+    cfg = _cfg(tmp_path)
+    first = await filter_records(
+        records,
+        items,
+        cfg=cfg,
+        judge=FakeJudge({"l1": [0.9], "l2": [0.2]}),
+        cache=cache,
+    )
+    assert len(cache.rows) == 2 and first.stats.cache_hits == 0
+    judge = FakeJudge({})  # any judge call would raise -> grading_error
+    second = await filter_records(records, items, cfg=cfg, judge=judge, cache=cache)
+    assert judge.rubric_calls == [] and second.stats.cache_hits == 2
+    assert second.stats.grading_errors == 0
+    assert [r.record_id for r in second.records] == [r.record_id for r in first.records]
+    assert second.stats.score_methods == first.stats.score_methods
+
+
+async def test_cache_misses_when_scoring_rules_change(tmp_path: Path) -> None:
+    records, items = _long_case()
+    cache = _DictCache()
+    judge = FakeJudge({"l1": [0.9, 0.9], "l2": [0.2, 0.2]})
+    await filter_records(records, items, cfg=_cfg(tmp_path), judge=judge, cache=cache)
+    changed = _cfg(tmp_path, judge_model="other-judge")
+    result = await filter_records(records, items, cfg=changed, judge=judge, cache=cache)
+    assert result.stats.cache_hits == 0 and len(judge.rubric_calls) == 4
+
+
+async def test_grading_errors_are_not_cached(tmp_path: Path) -> None:
+    records, items = _long_case()
+    cache = _DictCache()
+    judge = FakeJudge({"l1": [], "l2": [1.0]})  # l1 -> IndexError
+    result = await filter_records(
+        records, items, cfg=_cfg(tmp_path), judge=judge, cache=cache
+    )
+    assert result.stats.grading_errors == 1 and len(cache.rows) == 1
+    retry = await filter_records(
+        records,
+        items,
+        cfg=_cfg(tmp_path),
+        judge=FakeJudge({"l1": [0.8]}),
+        cache=cache,
+    )
+    assert retry.stats.cache_hits == 1 and retry.stats.grading_errors == 0
+    assert {r.question_id for r in retry.records} == {"l1", "l2"}
+
+
+def test_file_cache_survives_a_torn_last_line(tmp_path: Path) -> None:
+    path = tmp_path / "kept.cache.jsonl"
+    cache = FileScoreCache(path)
+    cache.put("a", {"score": 1.0, "method": "rubrics", "notes": []})
+    cache.close()
+    with path.open("a") as handle:
+        handle.write('{"key": "b", "sco')  # killed mid-write
+    reloaded = FileScoreCache(path)
+    assert len(reloaded) == 1 and reloaded.get("b") is None
+    reloaded.put("c", {"reason": "uncited_answer", "notes": []})
+    reloaded.close()
+    again = FileScoreCache(path)
+    assert {k for k in ("a", "b", "c") if again.get(k)} == {"a", "c"}
+
+
+def _write_run(tmp_path: Path, n_questions: int) -> FilterConfig:
+    shard_dir = tmp_path / "records"
+    shard_dir.mkdir()
+    rubrics = [RubricItem(criterion="c", weight=1.0)]
+    qids = [f"l{i}" for i in range(n_questions)]
+    (shard_dir / "records-00000.jsonl").write_text(
+        "".join(r.model_dump_json() + "\n" for q in qids for r in _trajectory(q))
+    )
+    (tmp_path / "prompts.jsonl").write_text(
+        "".join(_item(q, None, rubrics=rubrics).model_dump_json() + "\n" for q in qids)
+    )
+    return _cfg(tmp_path)
+
+
+async def test_dead_judge_writes_nothing_and_rerun_resumes(tmp_path: Path) -> None:
+    cfg = _write_run(tmp_path, 8)
+    with pytest.raises(TooManyGradingErrorsError):
+        await run_filter(cfg, judge=FakeJudge({}))  # every call fails
+    assert not cfg.out.exists() and not cfg.stats_path().exists()
+
+    half = FakeJudge({f"l{i}": [1.0] for i in range(4)})  # 4 still fail: <= 5
+    stats = await run_filter(cfg, judge=half)
+    assert stats.grading_errors == 4 and stats.kept_questions == 4
+    assert cfg.stats_path().exists() and cfg.cache_path().exists()
+
+    rest = FakeJudge({f"l{i}": [1.0] for i in range(4, 8)})
+    stats = await run_filter(cfg, judge=rest)
+    assert stats.cache_hits == 4 and stats.grading_errors == 0
+    assert stats.kept_questions == 8 and len(rest.rubric_calls) == 4
+
+
+async def test_stats_carry_the_records_fingerprint(tmp_path: Path) -> None:
+    cfg = _write_run(tmp_path, 2)
+    stats = await run_filter(cfg, judge=FakeJudge({"l0": [1.0], "l1": [1.0]}))
+    on_disk = json.loads(cfg.stats_path().read_text())
+    want = records_fingerprint(shard_files(tmp_path / "records"))
+    assert stats.records_fingerprint == on_disk["records_fingerprint"] == want
+    assert on_disk["out_bytes"] == cfg.out.stat().st_size
+    assert on_disk["out_sha256"] == file_sha256(cfg.out)
+
+
+async def test_step_drop_keeps_clean_rows(tmp_path: Path) -> None:
+    """step_drop: a Browser row stating a number its evidence lacks is dropped
+    alone; a Synthesizer / Manager repeating that number goes too; a question
+    keeps its rows while >= 1 clean Browser row is left."""
+    evidence = '[{"title": "t", "url": "u", "snippet": "born 1899"}]'
+    flagged = _rec(
+        "q1", "browser", "born 1889", middle=[_call(), _tool(evidence)], index=0
+    )
+    clean = _rec(
+        "q1", "browser", "born 1899", middle=[_call(), _tool(evidence)], index=1
+    )
+    manager = _rec("q1", "manager", "1. when born?")
+    repeat = _rec("q1", "synthesizer", "Born 1889.\nFINAL ANSWER: Paris")
+    q2 = [
+        r.model_copy(
+            update={"question_id": "q2", "record_id": r.record_id.replace("q1", "q2")}
+        )
+        for r in (manager, flagged, clean)
+    ]
+    q2.append(_rec("q2", "synthesizer", "Born 1899.\nFINAL ANSWER: Paris"))
+    q3 = [
+        _rec("q3", "manager", "1. born 1889?"),
+        _rec("q3", "browser", "born 1889", middle=[_call(), _tool(evidence)]),
+        _rec("q3", "synthesizer", "FINAL ANSWER: Paris"),
+    ]
+    items = {q: _item(q) for q in ("q1", "q2", "q3")}
+    cfg = _cfg(tmp_path, require_grounded_numbers=True, step_drop=True)
+    res = await filter_records(
+        [manager, flagged, clean, repeat, *q2, *q3], items, cfg=cfg
+    )
+    kept = {
+        (r.question_id, r.role, r.record_id.rsplit(":", 1)[-1]) for r in res.records
+    }
+    assert kept == {
+        ("q1", "manager", "0"),
+        ("q1", "browser", "1"),
+        ("q2", "manager", "0"),
+        ("q2", "browser", "1"),
+        ("q2", "synthesizer", "0"),
+    }
+    s = res.stats
+    assert s.filter_policy == "step_drop"
+    assert s.kept_questions == 2 and s.kept_with_answer == 1
+    assert s.kept_by_kind == {"short_form": 2}
+    assert s.kept_with_answer_by_kind == {"short_form": 1}
+    assert s.input_by_kind == {"short_form": 3}
+    assert s.trajectory_rejects == {"no_clean_browser": 1}
+    assert s.step_drops == {
+        "browser:own": 3,
+        "synthesizer:repeats_flagged": 1,
+        "manager:repeats_flagged": 1,
+    }
+    verdicts = {v.question_id: v for v in res.verdicts}
+    assert verdicts["q1"].kept and verdicts["q1"].reason is None
+    assert verdicts["q3"].reason == "no_clean_browser"
+    # The old policy rejects all three questions.
+    old = await filter_records(
+        [manager, flagged, clean, repeat, *q2, *q3],
+        items,
+        cfg=_cfg(tmp_path, require_grounded_numbers=True),
+    )
+    assert old.records == [] and old.stats.filter_policy == "trajectory"
+
+
+def _number_case(answer: str) -> tuple[list[SFTRecord], dict[str, PromptItem]]:
+    shown = '[{"title": "t", "url": "https://a.org/x", "snippet": "77.22 of 1,200"}]'
+    records = [
+        _rec("l1", "manager", "1. how many?"),
+        _rec("l1", "browser", "77.22 https://a.org/x", middle=[_call(), _tool(shown)]),
+        _rec("l1", "synthesizer", answer),
+    ]
+    today = records[2].messages[0]  # numbers of the system prompt are shown
+    today.content = "Current date: 2026-12-28"
+    return records, {"l1": _item("l1", None)}
+
+
+def test_unsupported_answer_numbers() -> None:
+    evidence = "in 2019, 1,200 people (77.22%), https://doi.org/10.1177/174183"
+    answer = (
+        "## 12. Result\n10. In 2019, 1200 people [1, 2, 3], [45], [Source 11] "
+        "(10.1177/174183)\n"
+        "see https://b.org/9999 for 68% of teams and again 68%, DOI 10.1016/99.123456"
+    )
+    found = unsupported_answer_numbers(answer, evidence)
+    assert set(found) == {"68", "10.1016", "99.123456"}
+    assert "68% of teams" in found["68"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "ok", "check", "roles", "calls"),
+    [
+        ("77.22 of 1200 on 2026-12-28, https://a.org/x", False, "shown", 3, 0),
+        ("a 22.78 gap, https://a.org/x", True, "judge", 3, 1),
+        ("68% of teams, https://a.org/x", False, "made_up", 2, 1),
+        ("68% https://a.org/x", UnparseableVerdictError("?"), "unclear", 2, 1),
+    ],
+)
+async def test_made_up_number_drops_only_the_answer(
+    tmp_path: Path,
+    answer: str,
+    ok: bool | Exception,
+    check: str,
+    roles: int,
+    calls: int,
+) -> None:
+    records, items = _number_case(answer)
+    judge = FakeJudge({}, correct=True)
+    judge.numbers_ok = ok
+    cfg = _cfg(
+        tmp_path,
+        ungraded_policy="judge_long",
+        step_drop=True,
+        check_answer_numbers=True,
+    )
+    res = await filter_records(records, items, cfg=cfg, judge=judge)
+    assert len(res.records) == roles and len(judge.number_calls) == calls
+    assert res.stats.answer_numbers == {check: 1}
+    assert res.stats.grading_errors == 0 and res.stats.kept_questions == 1
+    assert res.stats.kept_with_answer == (roles == 3)
+    assert res.verdicts[0].numbers == check
+    if calls:
+        claims, evidence = judge.number_calls[0]
+        assert "68" in claims or "22.78" in claims
+        assert "77.22 of 1,200" in evidence  # tool results are shown to the judge
+    off = await filter_records(
+        records,
+        items,
+        cfg=cfg.model_copy(update={"check_answer_numbers": False}),
+        judge=judge,
+    )
+    assert len(off.records) == 3 and off.stats.answer_numbers == {}
+
+
+async def test_number_check_reuses_old_scores_and_its_own_cache(tmp_path: Path) -> None:
+    """A score cache written before the check existed stays valid: only the
+    number check asks the judge, and its verdict is cached too. A judge outage
+    is a grading error and is not cached."""
+    records, items = _number_case("68% of teams, https://a.org/x")
+    cache = _DictCache()
+    old = _cfg(tmp_path, ungraded_policy="judge_long", step_drop=True)
+    new = old.model_copy(update={"check_answer_numbers": True})
+    assert scoring_fingerprint(old) == scoring_fingerprint(new)
+    await filter_records(
+        records, items, cfg=old, judge=FakeJudge({}, correct=True), cache=cache
+    )
+    down = FakeJudge({}, correct=False)  # a new grade_long call would reject l1
+    down.numbers_ok = ConnectionError("down")
+    res = await filter_records(records, items, cfg=new, judge=down, cache=cache)
+    assert res.stats.grading_errors == 1 and len(cache.rows) == 1
+    judge = FakeJudge({}, correct=False)
+    judge.numbers_ok = False
+    for calls in (1, 1):  # the second run finds both verdicts in the cache
+        res = await filter_records(records, items, cfg=new, judge=judge, cache=cache)
+        assert len(judge.number_calls) == calls and len(cache.rows) == 2
+        assert res.stats.answer_numbers == {"made_up": 1}
+        assert {r.role for r in res.records} == {"manager", "browser"}
+
+
+async def test_numbers_judge_prompt_and_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JUDGE_KEY", "k")
+    judge = MasDeeprJudge(
+        _cfg(
+            tmp_path,
+            judge_votes=3,
+            judge_model="m",
+            judge_base_url="http://j/v1",
+            judge_self_hosted=False,
+            judge_api_key_env="JUDGE_KEY",
+        )
+    )
+    prompts: list[str] = []
+
+    async def run(prompt: str, *, question_id: str) -> str:
+        prompts.append(prompt)
+        return "68%: made up\n**supported: no**"
+
+    monkeypatch.setattr(judge._client, "_run", run)
+    fine = await judge.grade_numbers(
+        question="q {x}",
+        claims='- 68: "68% of {teams}"',
+        evidence="e",
+        question_id="l1",
+    )
+    assert fine is False and len(prompts) == 2
+    assert "68% of {teams}" in prompts[0] and "q {x}" in prompts[0]
+
+
+def test_score_cache_seeds_are_read_only(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.cache.jsonl"
+    seed.write_text('{"key": "a", "v": 1}\n{"key": "b", "v": 1}\n{torn')
+    own = tmp_path / "own.cache.jsonl"
+    own.write_text('{"key": "b", "v": 2}\n')
+    cache = FileScoreCache(own, [seed, tmp_path / "missing.jsonl"])
+    assert cache.seeded == 2 and len(cache) == 2
+    assert cache.get("a") == {"key": "a", "v": 1}
+    assert cache.get("b") == {"key": "b", "v": 2}  # own file wins
+    cache.put("c", {"v": 3})
+    cache.close()
+    assert "c" not in seed.read_text() and '"c"' in own.read_text()

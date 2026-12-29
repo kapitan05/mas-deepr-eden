@@ -1,0 +1,26 @@
+{
+  "id": "eval-final-drtulu-8b-published-sqav2",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 52,
+  "profile": null,
+  "env": {
+    "MODEL_LABEL": "dr-tulu-8b-published",
+    "MODEL": "rl-research/DR-Tulu-8B",
+    "GRADE_ONLY": "1",
+    "PUBLISHED_SOURCE": "drtulu",
+    "BENCHES": "sqav2"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/data/eval_final/sqav2.jsonl"
+  ],
+  "done_marker": "runs/eval_final/dr-tulu-8b-published/sqav2/results.json",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 90,
+  "min_tmp_gb": 90,
+  "cooldown_min": 5,
+  "note": "Grade-only re-evaluation of DR-Tulu-8B published SQAv2 answers (100 q, rl-research/DR-Tulu-8B-results; <cite id> converted to AstaBench sections from full_traces) with AstaBench scorer + our gpt-oss-120b judge. Other tools (Google + Jina), single agent. Label DONE comes once all four published benches complete (no FRAMES)."
+}

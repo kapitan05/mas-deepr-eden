@@ -416,3 +416,24 @@ def test_invalid_tool_calls_removed_with_their_results() -> None:
     assert "not found" not in record.model_dump_json()
     assert record.metadata["removed_invalid_calls"] == 2
     assert record.metadata["n_tool_calls"] == 1
+
+
+def test_cut_off_turn_inside_a_kept_chain_drops_the_conversation() -> None:
+    """A Browser turn cut at max_tokens and then continued (e.g. a nudge or a
+    forced final) must not reach training: the last turn alone looks fine."""
+    tape = _Tape()
+    prefix = tape.add(
+        [_msg("system", BROWSER), _msg("user", "sub")],
+        _assistant("I will search for the founding ye"),  # cut mid-thought
+        tools=SEARCH_TOOLS,
+        finish_reason="length",
+    )
+    tape.add(
+        [*prefix, _msg("user", "Answer now.")],
+        _assistant("Founded in 1990."),
+        tools=SEARCH_TOOLS,
+    )
+    records, stats = assemble_question(tape.exchanges, question_id="q", source="s")
+    assert records == []
+    assert stats.conversations == 1
+    assert stats.dropped == {"length": 1}

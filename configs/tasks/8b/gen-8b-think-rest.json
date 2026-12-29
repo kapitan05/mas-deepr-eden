@@ -1,0 +1,30 @@
+{
+  "id": "gen-8b-think-rest",
+  "cmd": "bash jobs/sft/gen_task.sh",
+  "shape": "W2",
+  "kind": "gen",
+  "priority": 10,
+  "filler": true,
+  "profile": "qwen3-235b-think",
+  "env": {
+    "RUN": "qwen3-8b-think-rest",
+    "RUN_NAME": "gen-8b-think-rest",
+    "OUT": "runs/gen/v3-think-rest",
+    "PROMPTS": "runs/data/prompts_think_rest.jsonl",
+    "SFT_OUT": "runs/data/sft-8b-think-rest",
+    "POOL_ARGS": "--all-hard",
+    "CONC": "32",
+    "SERVE_TIMEOUT": "5400"
+  },
+  "requires": [
+    "runs/probes/teacher-think/APPROVED",
+    "runs/data/prompts_think_rest.jsonl.report.json"
+  ],
+  "done_marker": "runs/gen/v3-think-rest/EXPORT_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "Backlog (user 2026-12-27: eventually all 14,720 v2 questions): the 7,434 v2 questions NOT in the 8B pool (rejected by the v2 filter; in-domain + near-dup still held out; think_pool --all-hard). FILLER: runs only when no regular task fits a W2 lane, yields (USR1 -> exit 75, resumes later) as soon as a regular task needs the GPUs. Waits for Gate B APPROVED of the main run. Own dirs (gen/v3-think-rest, data/sft-8b-think-rest); merge with the main data for a later SFT round if time allows."
+}

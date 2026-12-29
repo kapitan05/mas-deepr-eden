@@ -1,0 +1,24 @@
+{
+  "id": "spike-trl-8b",
+  "cmd": "bash jobs/grpo/spikes/spike_trl_8b.sh",
+  "shape": "W4",
+  "kind": "spike",
+  "priority": 95,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "MODEL": "Qwen/Qwen3-8B",
+    "TRL_SPEC": "trl==1.20.0",
+    "SPIKE_MODES": "fsdp2_offload bnb8bit lora",
+    "TOKEN_BUDGET": "16384",
+    "MAX_MODEL_LEN": "20480"
+  },
+  "requires": [],
+  "done_marker": "runs/grpo/spikes/trl/DONE",
+  "retries": 1,
+  "filler": false,
+  "timeout_min": 180,
+  "min_left_min": 90,
+  "min_tmp_gb": 150,
+  "cooldown_min": 10,
+  "note": "Milestone 2.4 (Gate A #2): Patched TRL AsyncGRPOTrainer 2+2 8B spike (FSDP2 offload, 8-bit AdamW, LoRA + compare.py)"
+}

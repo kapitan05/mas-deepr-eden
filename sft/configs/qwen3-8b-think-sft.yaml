@@ -1,0 +1,59 @@
+# Full-parameter SFT, Qwen3-8B (thinking mode, template: qwen3), 2x RTX PRO 6000.
+# Memory probe 1984209: 8B full-FT ZeRO-3 = 75-80 GB/GPU at 8k-24k (Liger + sdpa).
+# Curated 3k-5k thinking questions -> ~15k-20k role rows x 3 epochs.
+# dataset_dir / output_dir / deepspeed / run_name are overridden on the CLI
+# by jobs/sft/train_lib.sh.
+
+### model
+model_name_or_path: Qwen/Qwen3-8B
+trust_remote_code: true
+flash_attn: sdpa             # FA2 not built for sm_120
+enable_liger_kernel: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: full
+deepspeed: sft/configs/ds_z3.json
+
+### dataset (observation turns masked; <think>...</think> spans trained)
+dataset: mas_deepr_sft
+dataset_dir: runs/data/sft-8b-think
+template: qwen3
+eval_dataset: mas_deepr_sft_val_manager,mas_deepr_sft_val_browser,mas_deepr_sft_val_synthesizer
+eval_on_each_dataset: true
+cutoff_len: 20480            # export drops longer rows (no truncation)
+overwrite_cache: true
+preprocessing_num_workers: 16
+dataloader_num_workers: 4
+
+### output
+output_dir: runs/sft/qwen3-8b-think
+logging_steps: 5
+save_steps: 15
+save_total_limit: 1
+save_only_model: false
+plot_loss: true
+overwrite_output_dir: false
+report_to: wandb
+run_name: sft-qwen3-8b-think
+include_num_input_tokens_seen: true
+
+### eval
+eval_strategy: steps
+eval_steps: 30
+per_device_eval_batch_size: 1
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 256  # x2 GPUs x1 = 512 rows / step (~100-123 traj)
+learning_rate: 4.0e-5
+num_train_epochs: 3.0
+lr_scheduler_type: cosine
+warmup_steps: 0.1
+weight_decay: 0.0
+max_grad_norm: 1.0
+optim: adamw_torch
+seed: 42
+bf16: true
+ddp_timeout: 3600

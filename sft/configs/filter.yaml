@@ -17,9 +17,32 @@ list_f1_threshold: 0.8
 allow_failed_last_call: true
 # A finding must cite a URL from its own input; invented URLs reject the trace.
 require_shown_sources: true
+# The student must learn to write a reason before every tool call.
+require_call_reasons: true
+# Facts must come from the evidence, not the teacher's memory. Browser: every
+# number (year, count) in a finding must be in its tool results or prompt.
+require_grounded_numbers: true
+# Step drop (user decision 2026-12-28): a flagged row is dropped alone, plus a
+# Manager / Synthesizer row repeating a flagged number or URL; the question
+# stays with >= 1 clean Browser row. Replaces whole-trajectory rejection.
+step_drop: true
+# Short final answer: found in the tool results as text (exact phrase or all
+# words), else prompts/judge_grounded.yaml decides; unsupported -> dropped.
+require_grounded_answer: true
+# Long final answer (user decision 2026-12-28): numbers that no finding and no
+# tool result shows go to the judge (prompts/judge_numbers.yaml); made up ->
+# only the Synthesizer row is dropped, the question's other rows stay.
+check_answer_numbers: true
 # Long (no item rubrics): prompts/judge_long.yaml must find the answer complete
 # and sourced, and it must hold a URL. Replaced two generic rubrics that passed
 # 7 of 20 answers with their last three quarters cut off.
 ungraded_policy: judge_long
+# lenient: drop only cut-off answers and refusals (+ no URL); keep answers that
+# cover part of the question and say what the evidence lacks. strict: also
+# complete + sourced (pilot: kept 50% of long answers).
+long_pass: lenient
 long_score_threshold: 0.999
 judge_votes: 3
+# W&B Inference gpt-oss-120b list price (USD / 1M tokens), for telemetry cost.
+judge_input_price_per_mtok: 0.15
+judge_output_price_per_mtok: 0.60

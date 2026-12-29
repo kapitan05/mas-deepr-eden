@@ -1,0 +1,25 @@
+{
+  "id": "eval-final-teacher-235b-think-frames",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W2",
+  "kind": "eval-final",
+  "priority": 50,
+  "filler": true,
+  "profile": "qwen3-235b-think",
+  "env": {
+    "MODEL_LABEL": "teacher-qwen3-235b-think",
+    "BENCHES": "frames",
+    "SERVE_TIMEOUT": "5400"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/eval_final/smoke-base-8b-think/DONE"
+  ],
+  "done_marker": "runs/eval_final/teacher-qwen3-235b-think/frames/results.json",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 200,
+  "cooldown_min": 5,
+  "note": "Final benchmarks, the 8B student's teacher Qwen3-235B-A22B-Thinking-2507-AWQ (TP=2, node-local weights; user 2026-12-27: teacher row in thinking mode). FILLER (before the gen backlog, prio 50 > 10): runs only in W2 slots with nothing regular to do, yields to gen/SFT (USR1 -> rc 75, resumes). One task per benchmark (here frames, 824 q) so several jobs run one model in parallel; the label's DONE comes when all four have results."
+}

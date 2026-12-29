@@ -1,0 +1,26 @@
+# Thinking teacher for 8B thinking SFT distillation (TP=2 on 2x RTX PRO 6000).
+# tokenizer_id points at the 8B student so filter/export count student tokens.
+name: qwen3-235b-think
+model_id: QuantTrio/Qwen3-235B-A22B-Thinking-2507-AWQ
+tokenizer_id: Qwen/Qwen3-8B
+family: qwen3
+thinking: true
+lf_template: qwen3
+tool_call_parser: hermes
+reasoning_parser: qwen3
+disable_thinking_in_request: false
+tp: 2
+max_model_len: 32768
+cutoff_len: 20480
+max_completion_len: 8192
+temperature: 0.6
+top_p: 0.95
+# Qwen3 thinking card: TopK 20, MinP 0; presence_penalty 0..2 against endless
+# repetition (base 8B smoke 2026-12-27: 2/66 calls looped to the 32k context)
+top_k: 20
+min_p: 0.0
+presence_penalty: 1.0
+final_turn_keeps_tools: false
+supports_code_exec: false
+memory: folding
+gpu_memory_utilization: 0.92

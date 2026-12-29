@@ -2633,7 +2633,7 @@ wheels = [
 [[package]]
 name = "mas-deepr"
 version = "0.1.0"
-source = { git = "https://github.com/kapitan05/mas-deepr.git?rev=7c4ad7e5940382b1fc60608027f64c31ab518a53#7c4ad7e5940382b1fc60608027f64c31ab518a53" }
+source = { git = "https://github.com/kapitan05/mas-deepr.git?rev=5752f7067ef455ced140ae929ed66b1fbf2f4704#5752f7067ef455ced140ae929ed66b1fbf2f4704" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "agent-framework-openai" },
@@ -2691,7 +2691,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=5.2.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jinja2", specifier = ">=3.1.6" },
-    { name = "mas-deepr", extras = ["obs"], git = "https://github.com/kapitan05/mas-deepr.git?rev=7c4ad7e5940382b1fc60608027f64c31ab518a53" },
+    { name = "mas-deepr", extras = ["obs"], git = "https://github.com/kapitan05/mas-deepr.git?rev=5752f7067ef455ced140ae929ed66b1fbf2f4704" },
     { name = "polars", specifier = ">=1.44.2" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "pyyaml", specifier = ">=6.0.3" },

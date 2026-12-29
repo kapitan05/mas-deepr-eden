@@ -11,9 +11,9 @@ Messages use the OpenAI chat format exactly as sent on the wire to the
 teacher, so what we train on is byte-for-byte what the model saw.
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
 Role = Literal["manager", "browser", "synthesizer", "compressor"]
 Origin = Literal["regen", "rewrite"]
@@ -32,12 +32,25 @@ class ToolCall(BaseModel):
 
 
 class ChatMessage(BaseModel):
-    """One OpenAI-format chat message."""
+    """One OpenAI-format chat message.
+
+    ``reasoning_content`` holds the model's ``<think>...</think>`` chain of
+    thought when training/evaluating a thinking profile; omitted from serialized
+    output when ``None`` so non-thinking JSONL stays byte-identical.
+    """
 
     role: Literal["system", "user", "assistant", "tool"]
     content: str | None = None
+    reasoning_content: str | None = None
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = cast(dict[str, Any], handler(self))
+        if data.get("reasoning_content") is None:
+            data.pop("reasoning_content", None)
+        return data
 
 
 class ToolSpec(BaseModel):

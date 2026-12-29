@@ -46,6 +46,7 @@ from trl.trainer.async_grpo_trainer import AsyncRolloutLoop, Rollout
 from mas_deepr_eden.grpo.bridge import TokenBridgeTransport, collect_turns
 from mas_deepr_eden.obs.live import enabled as live_enabled
 from mas_deepr_eden.obs.live import project_name
+from mas_deepr_eden.sft import mcp_patch
 
 SHOWN = ("perf/", "tools/", "completions/", "rollout/", "reward", "sample/stal")
 
@@ -102,8 +103,24 @@ class MasRolloutLoop(AsyncRolloutLoop):
         def log_request(row: dict[str, Any]) -> None:
             self.requests.write(json.dumps(row) + "\n")
 
+        mcp_patch.apply()
+        enable_thinking = os.environ.get("THINKING", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        chat_template_path = os.environ.get("CHAT_TEMPLATE") or None
+        chat_template = (
+            Path(chat_template_path).read_text(encoding="utf-8")
+            if chat_template_path
+            else None
+        )
         transport = TokenBridgeTransport(
-            self.tokenizer, self.generate_one_turn, log_request
+            self.tokenizer,
+            self.generate_one_turn,
+            log_request,
+            enable_thinking=enable_thinking,
+            chat_template=chat_template,
         )
         # Weave traces (sampled questions) from this rollout process.
         init_tracing(f"{project_name()}-traces", sample_rate=sample_rate_from_env(0.02))
@@ -113,7 +130,9 @@ class MasRolloutLoop(AsyncRolloutLoop):
                 api_key="bridge",
                 base_url="http://bridge/v1",
                 max_retries=0,
-                http_client=httpx.AsyncClient(transport=transport, timeout=None),
+                http_client=httpx.AsyncClient(
+                    transport=transport, timeout=httpx.Timeout(180.0)
+                ),
             )
 
         factory._build_async_client = bridged  # spawned process: ours alone
@@ -204,7 +223,9 @@ def main() -> None:
         max_steps=steps,
         per_device_train_batch_size=8,
         num_generations=4,
-        max_completion_length=2048,  # per LLM request
+        max_completion_length=int(
+            os.environ.get("MAX_COMPLETION_LEN", "4096")
+        ),  # per LLM request
         vllm_server_base_url=os.environ["VLLM_URL"],
         weight_sync_steps=1,
         max_staleness=4,
