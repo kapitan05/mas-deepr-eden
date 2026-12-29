@@ -68,6 +68,16 @@ REPO_ROOT = Path(os.environ.get("CODE") or Path(__file__).resolve().parents[3])
 class MasRolloutLoop(AsyncRolloutLoop):
     """Runs in TRL's spawned rollout process; settings from ``GRPO_*`` env."""
 
+    async def _init_kv_cap(self) -> None:
+        """TRL's start (KV tokens / max_model_len), raised to initial_concurrency
+        (never above max_concurrent_rollouts); TRL's control loop then grows or
+        cuts it from the server's KV usage as before."""
+        await super()._init_kv_cap()
+        start = RunnerConfig.from_env().initial_concurrency
+        if start:
+            cap = min(start, self.config.max_concurrent_rollouts)
+            self._kv_cap = max(int(getattr(self, "_kv_cap", 1)), cap)
+
     async def setup(self) -> None:
         await super().setup()
         self.cfg = RunnerConfig.from_env()

@@ -79,6 +79,10 @@ class RunnerConfig(BaseModel):
     gradient_accumulation_steps: int = Field(default=4, ge=1)
     token_budget: int | None = Field(default=None, ge=1024)
     max_concurrent_rollouts: int = Field(default=32, ge=1)
+    # start of TRL's KV-driven rollout cap (TRL: KV tokens / max_model_len = a
+    # full 32k context per rollout -> 14 on one GPU; pilot s1 12-29: KV 11% at
+    # 23 rollouts, learner waited 69%). TRL still cuts 30% above KV 0.8.
+    initial_concurrency: int | None = Field(default=32, ge=1)
     # sampling: None = the profile's value (evals use the same); GRPO never
     # sends presence_penalty: the trainer's log-probs would not carry it
     temperature: float | None = Field(default=None, gt=0.0)
