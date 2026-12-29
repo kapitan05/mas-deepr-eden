@@ -53,7 +53,7 @@ from mas_deepr_eden.grpo.runner_core import (
     resumable_checkpoints,
     write_json_atomic,
 )
-from mas_deepr_eden.grpo.trl_train import JsonlLogCallback, MasGRPOTrainer, _parallelism
+from mas_deepr_eden.grpo.trl_train import JsonlLogCallback, MasGRPOTrainer
 from mas_deepr_eden.profiles import load_profile
 
 EXIT_MISMATCH = 2
@@ -363,9 +363,6 @@ def main() -> int:
     kwargs = async_grpo_kwargs(
         cfg, profile, {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
     )
-    parallel = _parallelism(cfg)
-    if parallel is not None:
-        kwargs["parallelism_config"] = parallel
     args = AsyncGRPOConfig(**kwargs)
     reward = MasReward(
         stage=cfg.stage,

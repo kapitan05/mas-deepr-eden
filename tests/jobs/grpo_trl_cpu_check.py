@@ -125,8 +125,7 @@ def main() -> int:
         }
         assert got["top_k"] == 20 and got["temperature"] == 0.6, got
         assert got["remove_unused_columns"] is False
-        par = trl_train._parallelism(cfg)
-        return {"args": got, "parallelism": repr(par)}
+        return {"args": got}
 
     @check("2_pickle_and_classes")
     def _c2() -> Any:

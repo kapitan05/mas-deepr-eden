@@ -39,7 +39,8 @@ case "$*" in
   *mas_deepr_eden.sft.preflight*) exit 0 ;;
   *mas_deepr_eden.sft.hf_backup*) echo "hf $*" >> "$STUB_LOG/hf.txt"; exit 0 ;;
   *"import trl, vllm"*) echo "trl 1.20.0 vllm 0.34.0"; exit 0 ;;
-  *fsdp2_accelerate_yaml*) printf 'fsdp_version: 2\nfsdp_offload_params: true\n'; exit 0 ;;
+  *"offload_params=True"*) printf 'fsdp_version: 2\nfsdp_offload_params: true\n'; exit 0 ;;
+  *"offload_params=False"*) printf 'fsdp_version: 2\nfsdp_offload_params: false\n'; exit 0 ;;
 esac
 exec python3 "$@"
 EOF
@@ -171,7 +172,9 @@ check "1: final eval snapshot" test -f "$H/evals/step-4/READY" -a -f "$H/evals/s
 check "1: vLLM DP=2 + replay flags" grep -q -- "--data-parallel-size 2 --enable-scale-out .*--return-sampling-mask" "$STUB_LOG/served.txt"
 check "1: vLLM processed logprobs + nccl sync" grep -q -- "--logprobs-mode processed_logprobs.*" "$STUB_LOG/served.txt"
 check "1: learner got vLLM url, MCP, ctx" grep -q "start=0 out=$T/nodeB url=http://.*:[0-9]* model=Qwen/Qwen3-8B profile=qwen3-8b-think ctx=[0-9]* mcp=http://127.0.0.1" "$STUB_LOG/train.txt"
-check "1: default memory mode -> multi_gpu bf16" grep -q -- "--multi_gpu --mixed_precision bf16 -m mas_deepr_eden.grpo.trl_train" "$STUB_LOG/accelerate.txt"
+check "1: default memory mode -> FSDP2 config file (not DDP)" grep -q -- "--num_processes 2 --main_process_port [0-9]* --config_file .*accelerate_fsdp2.yaml -m mas_deepr_eden.grpo.trl_train" "$STUB_LOG/accelerate.txt"
+check "1: no --multi_gpu (DDP = 8B OOM)" bash -c "! grep -q -- --multi_gpu $STUB_LOG/accelerate.txt"
+check "1: default yaml without offload" grep -q "fsdp_offload_params: false" "${NODE_DIR[1]}/accelerate_fsdp2.yaml"
 check "1: checkpoint mirrored home (COMPLETE)" test -f "$H/resume/checkpoint-4/COMPLETE"
 check "1: groups.jsonl mirrored" test "$(wc -l < "$H/groups.jsonl")" = 4
 check "1: run lock released" test ! -e "$H/RUN_LOCK"

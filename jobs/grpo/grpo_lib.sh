@@ -118,16 +118,16 @@ grpo_install_trl() {  # grpo_install_trl VENV_DIR: vLLM + TRL + learner deps (pr
 }
 
 grpo_accelerate_args() {  # grpo_accelerate_args MODE NPROC OUT_DIR PY -> array GRPO_ACC
-  # fsdp2_offload: FSDP2 from an accelerate config file; fsdp2/bnb8bit: the
-  # trainer's ParallelismConfig (trl_train._parallelism) under --multi_gpu
-  local mode=$1 nproc=$2 out=$3 py=$4
+  # several learners (fsdp2, fsdp2_offload, bnb8bit): FSDP2 from an accelerate
+  # config file (offload for fsdp2_offload); --multi_gpu would be plain DDP
+  # (memory probe 2026-12-29: 8B OOM at step 1). One learner (W2 LoRA): bf16.
+  local mode=$1 nproc=$2 out=$3 py=$4 off=False
   GRPO_ACC=(--num_processes "$nproc" --main_process_port "$(free_port)")
-  if [ "$mode" = fsdp2_offload ]; then
+  if [ "$nproc" -gt 1 ]; then
+    [ "$mode" = fsdp2_offload ] && off=True
     "$py" -c "from mas_deepr_eden.grpo.runner_core import fsdp2_accelerate_yaml as y; \
-print(y(num_processes=$nproc, offload_params=True), end='')" > "$out/accelerate_fsdp2.yaml" || return 1
+print(y(num_processes=$nproc, offload_params=$off), end='')" > "$out/accelerate_fsdp2.yaml" || return 1
     GRPO_ACC+=(--config_file "$out/accelerate_fsdp2.yaml")
-  elif [ "$nproc" -gt 1 ]; then
-    GRPO_ACC+=(--multi_gpu --mixed_precision bf16)
   else
     GRPO_ACC+=(--mixed_precision bf16)
   fi

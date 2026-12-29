@@ -334,17 +334,6 @@ class EvalExportCallback(TrainerCallback):
         save_eval_snapshot(self.trainer_ref[0], self.root / f"step-{step}", self.lora)
 
 
-def _parallelism(cfg: RunnerConfig) -> Any:
-    # fsdp2_offload: FSDP2 comes from the accelerate config file instead
-    if cfg.memory_mode == "fsdp2_offload" or cfg.n_learners <= 1:
-        return None
-    from accelerate.utils import ParallelismConfig
-
-    return ParallelismConfig(
-        dp_replicate_size=1, dp_shard_size=cfg.n_learners, tp_size=1, cp_size=1
-    )
-
-
 def _peft(cfg: RunnerConfig) -> Any:
     if cfg.memory_mode != "lora":
         return None
@@ -385,9 +374,8 @@ def main() -> int:
     kwargs = async_grpo_kwargs(
         cfg, profile, {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
     )
-    parallel = _parallelism(cfg)
-    if parallel is not None:
-        kwargs["parallelism_config"] = parallel
+    # FSDP2 (n_learners > 1) comes from the accelerate config file
+    # (grpo_accelerate_args -> runner_core.fsdp2_accelerate_yaml)
     args = AsyncGRPOConfig(**kwargs)
 
     reward = MasReward(

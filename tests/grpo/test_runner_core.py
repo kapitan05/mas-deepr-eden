@@ -186,6 +186,10 @@ def test_fsdp2_yaml_offload_flag() -> None:
     off = fsdp2_accelerate_yaml(num_processes=2, offload_params=False)
     assert "fsdp_offload_params: true" in on and "fsdp_version: 2" in on
     assert "fsdp_offload_params: false" in off and "num_processes: 2" in off
+    # TRL's fsdp2.yaml: checkpointing comes from the trainer, never both
+    for y in (on, off):
+        assert "fsdp_activation_checkpointing: false" in y
+        assert "distributed_type: FSDP" in y
 
 
 # -- rows -----------------------------------------------------------------------

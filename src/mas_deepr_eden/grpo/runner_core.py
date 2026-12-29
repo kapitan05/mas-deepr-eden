@@ -614,7 +614,12 @@ def async_grpo_kwargs(
 
 
 def fsdp2_accelerate_yaml(*, num_processes: int, offload_params: bool) -> str:
-    """accelerate FSDP2 config (same shape as the Gate A TRL spike)."""
+    """accelerate FSDP2 config for every multi-learner full-weight mode (TRL's
+    own accelerate_configs/fsdp2.yaml + the offload flag). Activation
+    checkpointing stays off here: the trainer's gradient_checkpointing does it
+    (transformers refuses both at once). Memory probe 2026-12-29: launching
+    with --multi_gpu + ParallelismConfig gave plain DDP (full fp32 model,
+    gradients and Adam state per GPU: CUDA OOM at step 1 for 8B)."""
     flag = "true" if offload_params else "false"
     return (
         "compute_environment: LOCAL_MACHINE\n"
@@ -623,9 +628,9 @@ def fsdp2_accelerate_yaml(*, num_processes: int, offload_params: bool) -> str:
         "downcast_bf16: 'no'\n"
         "enable_cpu_affinity: false\n"
         "fsdp_config:\n"
-        "  fsdp_activation_checkpointing: true\n"
+        "  fsdp_activation_checkpointing: false\n"
         "  fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP\n"
-        f"  fsdp_cpu_ram_efficient_loading: {flag}\n"
+        "  fsdp_cpu_ram_efficient_loading: true\n"
         f"  fsdp_offload_params: {flag}\n"
         "  fsdp_reshard_after_forward: true\n"
         "  fsdp_state_dict_type: FULL_STATE_DICT\n"
