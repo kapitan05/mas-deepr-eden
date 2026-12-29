@@ -12,9 +12,11 @@
 # gradient checkpointing, lr 1e-6), same accelerate launch (grpo_accelerate_args).
 # Results (home): runs/grpo/mem-probe/<case>/{fresh,resume}.log, probe.rank*.jsonl,
 #   step_metrics.jsonl, gpu.csv, ckpt_du.txt; runs/grpo/mem-probe/RESULTS.tsv, DONE.
-# A failing case (OOM, host-memory kill, timeout) is a result, not a task
-# failure: exit 0 once every case ran; 75 on USR1 (finished cases are kept and
-# skipped on the rerun); 1 when the environment cannot be built.
+# A failing case (OOM, host-memory kill, timeout, resume MISMATCH) is a
+# result, not a task failure. A crash (status fail(rc): a code/config bug,
+# e.g. try 1 on 12-29) is not: that case stays not-done and the task exits 1
+# without DONE (the worker retries once; the rerun redoes only those cases).
+# 75 on USR1 (finished cases kept); 1 when the environment cannot be built.
 # Env: PROBE_CASES, PROBE_MODEL (Qwen/Qwen3-8B), PROBE_PHASE_TIMEOUT_MIN (45),
 #      PROBE_MIN_SAVE_GB (150: less free /tmp -> no save/resume for the case).
 set -uo pipefail
@@ -38,6 +40,7 @@ case "$GPUS" in *,*) ;; *) say "needs 2 GPUs, got '$GPUS'"; exit 1 ;; esac
 
 CP=""
 STOP=0
+CRASHED=""
 on_usr1() { STOP=1; say "USR1: stopping"; [ -n "$CP" ] && kill -TERM "$CP" 2>/dev/null; }
 trap on_usr1 USR1
 SMI=""
@@ -101,11 +104,21 @@ for c in $CASES; do
   rm -rf "$O"   # one checkpoint is ~100 GB of node-local /tmp
   echo "fresh_rc=$RF resume_rc=$RR budget=$BUDGET" > "$D/rc.txt"
   say "$NAME: fresh rc=$RF resume rc=$RR"
-  [ "$STOP" = 0 ] && touch "$D/case.done"
   "$PY" -m mas_deepr_eden.grpo.mem_probe_report "$HOME_OUT" > "$HOME_OUT/RESULTS.tsv.tmp" \
     && mv "$HOME_OUT/RESULTS.tsv.tmp" "$HOME_OUT/RESULTS.tsv"
+  if awk -F'\t' -v c="$NAME" '$1 == c && $3 ~ /^fail/ {f = 1} END {exit !f}' \
+      "$HOME_OUT/RESULTS.tsv"; then
+    CRASHED="$CRASHED $NAME"; say "$NAME: CRASHED (not a memory result), see $D/*.log"
+    K="$D/crash-$(date +%m%d-%H%M%S)"; mkdir -p "$K"; cp "$D"/*.log "$D/rc.txt" "$K/" 2>/dev/null
+  elif [ "$STOP" = 0 ]; then
+    touch "$D/case.done"
+  fi
 done
 [ "$STOP" = 1 ] && { say "stopped: rerun continues with the cases not done"; exit 75; }
+if [ -n "$CRASHED" ]; then
+  column -t -s $'\t' "$HOME_OUT/RESULTS.tsv" 2>/dev/null
+  say "crashed cases:$CRASHED -> exit 1 (no DONE)"; exit 1
+fi
 column -t -s $'\t' "$HOME_OUT/RESULTS.tsv" 2>/dev/null || cat "$HOME_OUT/RESULTS.tsv"
 { date +%F' '%T; cat "$HOME_OUT/RESULTS.tsv"; } > "$HOME_OUT/DONE"
 say "done: $HOME_OUT/RESULTS.tsv"
