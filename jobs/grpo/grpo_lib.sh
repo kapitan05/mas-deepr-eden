@@ -111,6 +111,28 @@ PY
   return "$rc"
 }
 
+grpo_install_trl() {  # grpo_install_trl VENV_DIR: vLLM + TRL + learner deps (production + probe)
+  uv pip install -q --python "$1/bin/python" "$VLLM_SPEC" "$VLLM_EXTRA" "${GRPO_TRL_SPEC:-trl==1.20.0}" \
+    accelerate "transformers[kernels]" peft bitsandbytes || return 1
+  "$1/bin/python" -c "import trl, vllm; print('trl', trl.__version__, 'vllm', vllm.__version__)"
+}
+
+grpo_accelerate_args() {  # grpo_accelerate_args MODE NPROC OUT_DIR PY -> array GRPO_ACC
+  # fsdp2_offload: FSDP2 from an accelerate config file; fsdp2/bnb8bit: the
+  # trainer's ParallelismConfig (trl_train._parallelism) under --multi_gpu
+  local mode=$1 nproc=$2 out=$3 py=$4
+  GRPO_ACC=(--num_processes "$nproc" --main_process_port "$(free_port)")
+  if [ "$mode" = fsdp2_offload ]; then
+    "$py" -c "from mas_deepr_eden.grpo.runner_core import fsdp2_accelerate_yaml as y; \
+print(y(num_processes=$nproc, offload_params=True), end='')" > "$out/accelerate_fsdp2.yaml" || return 1
+    GRPO_ACC+=(--config_file "$out/accelerate_fsdp2.yaml")
+  elif [ "$nproc" -gt 1 ]; then
+    GRPO_ACC+=(--multi_gpu --mixed_precision bf16)
+  else
+    GRPO_ACC+=(--mixed_precision bf16)
+  fi
+}
+
 grpo_log() { echo "$(date +%F' '%T) [grpo $GRPO_RUN] $*"; }
 
 grpo_event() {

@@ -138,13 +138,9 @@ load_profile_vars "$GRPO_PROFILE" || fail "bad profile $GRPO_PROFILE"
 MAX_MODEL_LEN=${GRPO_MAX_MODEL_LEN:-${PROFILE_MAX_MODEL_LEN:-32768}}
 . "$SRC/jobs/sft/_mas_env.sh" || fail "project env"     # uv sync, mas-deepr clone
 VENV=$UV_PROJECT_ENVIRONMENT
-uv pip install -q --python "$VENV/bin/python" "$VLLM_SPEC" "$VLLM_EXTRA" "$TRL_SPEC" \
-  accelerate "transformers[kernels]" peft bitsandbytes \
-  || fail "pip install vllm/trl"
+GRPO_TRL_SPEC=$TRL_SPEC grpo_install_trl "$VENV" || fail "pip install / import vllm+trl"
 PY=$VENV/bin/python
 GRPO_PY=$PY
-"$PY" -c "import trl, vllm; print('trl', trl.__version__, 'vllm', vllm.__version__)" \
-  || fail "trl/vllm import"
 nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu --format=csv,noheader \
   -l 30 > "$LOGP-gpu-$ROLE.csv" 2>/dev/null &
 PIDS+=($!)
@@ -227,17 +223,8 @@ export GRPO_OUT_DIR=$NODE_OUT GRPO_STOP_FILE=$NODE_OUT/STOP GRPO_PROFILE
 export GRPO_COST_LEDGER=${GRPO_COST_LEDGER:-$HOME_OUT/judge_cost.json}  # judge spend across jobs (cap: GRPO_MAX_JUDGE_COST_USD)
 export MAS_CONTEXT_WINDOW_TOKENS=$MAX_MODEL_LEN
 MODE=${GRPO_MEMORY_MODE:-fsdp2}
-ACC=(--num_processes "$NPROC" --main_process_port "$(free_port)")
-if [ "$MODE" = fsdp2_offload ]; then
-  "$PY" -c "from mas_deepr_eden.grpo.runner_core import fsdp2_accelerate_yaml as y; \
-print(y(num_processes=$NPROC, offload_params=True), end='')" > "$NODE_OUT/accelerate_fsdp2.yaml" \
-    || fail "accelerate config"
-  ACC+=(--config_file "$NODE_OUT/accelerate_fsdp2.yaml")
-elif [ "$NPROC" -gt 1 ]; then
-  ACC+=(--multi_gpu --mixed_precision bf16)
-else
-  ACC+=(--mixed_precision bf16)
-fi
+grpo_accelerate_args "$MODE" "$NPROC" "$NODE_OUT" "$PY" || fail "accelerate config"
+ACC=("${GRPO_ACC[@]}")
 ( while sleep "$MIRROR_S"; do mirror_all; done ) &
 MIRROR_PID=$!
 PIDS+=("$MIRROR_PID")

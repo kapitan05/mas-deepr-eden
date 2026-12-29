@@ -1,7 +1,7 @@
 {
   "id": "grpo-pilot-s2-8b-think",
   "cmd": "bash jobs/grpo/pilot_task.sh",
-  "priority": 44,
+  "priority": 56,
   "code_rev": "night/grpo-runner",
   "shape": "W2",
   "kind": "grpo-pilot",
