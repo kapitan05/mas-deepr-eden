@@ -20,4 +20,4 @@ Ours: `configs/tasks/grpo/grpo-stage{1,2}-8b-think.json` (TRL 1.20 AsyncGRPO, `s
 | Judge | gpt-4.1-mini | gemini-3.1-flash-lite | cost cap |
 
 Unchanged: stage 1 = 100 steps (= ~3,200 questions, 1.6 passes over the 2,000-question pool).
-Open (user): stage-2 step count vs the $50 judge cap at ~32 questions per step.
+Stage 2 (user decision B, 12-29): 500 steps (= ~16,000 questions, 4.4 passes over the 3,599-question pool, ~75 h), judge cap $80 (pilot s2: ~$0.01 per long-answer group, ~$0.15 per step).
