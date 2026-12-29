@@ -405,3 +405,22 @@ def test_runner_config_cost_env(tmp_path: Path) -> None:
         )
     )
     assert cfg.max_judge_cost_usd == 50.0 and str(cfg.cost_ledger).endswith(".json")
+
+
+def test_every_grpo_var_in_wrappers_and_tasks_is_known() -> None:
+    """Each GRPO_* name in the wrappers / task JSONs is a RunnerConfig field or
+    wrapper-only (else RunnerConfig.from_env stops the learner at start)."""
+    import re
+
+    from mas_deepr_eden.grpo.runner_core import _WRAPPER_ONLY_VARS, RunnerConfig
+
+    root = Path(__file__).resolve().parents[2]
+    files = [
+        *sorted((root / "jobs/grpo").glob("*.sh")),
+        *sorted((root / "configs/tasks").rglob("*.json")),
+    ]
+    used: set[str] = set()
+    for f in files:
+        used |= set(re.findall(r"\bGRPO_[A-Z0-9_]+\b", f.read_text()))
+    fields = {f"GRPO_{n.upper()}" for n in RunnerConfig.model_fields}
+    assert not sorted(used - fields - set(_WRAPPER_ONLY_VARS))

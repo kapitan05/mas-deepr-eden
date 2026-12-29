@@ -205,6 +205,26 @@ _WRAPPER_ONLY_VARS = frozenset(
         "GRPO_MAX_MODEL_LEN",
         "GRPO_TRL_SPEC",
         "GRPO_FAKE",
+        # task env / wrapper state (pilot s1 12-29 died on GRPO_HF_PUSH)
+        "GRPO_HF_PUSH",
+        "GRPO_ACC",
+        "GRPO_FAILED",
+        "GRPO_LOCK_HB",
+        "GRPO_LOCK_HELD",
+        "GRPO_PY",
+        "GRPO_WATCHDOG_PID",
+        "GRPO_WATCHDOG_POLL_S",
+        "GRPO_MCP_BOOT_S",
+        "GRPO_MCP_DIR",
+        "GRPO_MCP_LOG",
+        "GRPO_MCP_PID",
+        "GRPO_MCP_PID_FILE",
+        "GRPO_MCP_PORT",
+        "GRPO_MCP_PROBE_TIMEOUT_S",
+        "GRPO_MCP_PY",
+        "GRPO_MCP_STACK_LOG",
+        "GRPO_MCP_STALL_DUMP_S",
+        "GRPO_MCP_STALL_RESTART_S",
     }
 )
 
