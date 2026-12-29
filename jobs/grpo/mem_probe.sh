@@ -19,13 +19,15 @@
 # 75 on USR1 (finished cases kept); 1 when the environment cannot be built.
 # Env: PROBE_CASES, PROBE_MODEL (Qwen/Qwen3-8B), PROBE_PHASE_TIMEOUT_MIN (45),
 #      PROBE_MIN_SAVE_GB (150: less free /tmp -> no save/resume for the case).
+#      PROBE_RUN (mem-probe: output runs/grpo/<it>), PROBE_ALLOC_CONF
+#      (PYTORCH_CUDA_ALLOC_CONF, default expandable_segments:True like the learner).
 set -uo pipefail
 SRC=${SRC:-${CODE:-$HOME/mas-deepr-eden}}
 . "$SRC/jobs/sft/_common.sh"
 export GRPO_PROFILE=${GRPO_PROFILE:-qwen3-8b-think}
 export HF_HOME=${GRPO_HF_HOME:-/tmp/$USER-hf}
-GRPO_RUN=mem-probe
-. "$SRC/jobs/grpo/grpo_lib.sh"   # HOME_OUT=runs/grpo/mem-probe, NODE_OUT=/tmp/$USER-grpo/mem-probe
+GRPO_RUN=${PROBE_RUN:-mem-probe}
+. "$SRC/jobs/grpo/grpo_lib.sh"   # HOME_OUT=runs/grpo/$GRPO_RUN, NODE_OUT=/tmp/$USER-grpo/$GRPO_RUN
 . "$SRC/jobs/sft/_profile.sh"
 CASES=${PROBE_CASES:-fsdp2:32768 fsdp2_offload:32768 bnb8bit:32768}
 MODEL=${PROBE_MODEL:-Qwen/Qwen3-8B}
@@ -59,7 +61,8 @@ print(s('$MODEL', allow_patterns=['*.json', '*.safetensors', '*.txt', 'tokenizer
 
 run_phase() {  # run_phase PHASE MAX_STEPS SAVE_STEPS WORST OUT LOG -> rc
   local env_args=(
-    GRPO_RUN=mem-probe GRPO_PROFILE="$GRPO_PROFILE" GRPO_MODEL="$MODEL"
+    GRPO_RUN="$GRPO_RUN" GRPO_PROFILE="$GRPO_PROFILE" GRPO_MODEL="$MODEL"
+    PYTORCH_CUDA_ALLOC_CONF="${PROBE_ALLOC_CONF-expandable_segments:True}"
     GRPO_PROMPTS="$POOL" GRPO_PROMPT_LIMIT=8 GRPO_OUT_DIR="$5"
     GRPO_VLLM_URL=http://127.0.0.1:9 GRPO_MAX_STEPS="$2" GRPO_SAVE_STEPS="$3"
     GRPO_SAVE_TOTAL_LIMIT=1 GRPO_MEMORY_MODE="$MODE" GRPO_TOKEN_BUDGET="$BUDGET"

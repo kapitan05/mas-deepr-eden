@@ -229,7 +229,11 @@ ACC=("${GRPO_ACC[@]}")
 MIRROR_PID=$!
 PIDS+=("$MIRROR_PID")
 grpo_event "learner start ($ROLE): model=$GRPO_MODEL steps=$GRPO_MAX_STEPS mode=$MODE vllm=$GRPO_VLLM_URL resume_step=$MY_STEP"
-CUDA_VISIBLE_DEVICES=$LEARNER_GPUS "$VENV/bin/accelerate" launch "${ACC[@]}" \
+# learner only (not vLLM): expandable segments cut fragmentation (memory probe
+# 12-29, 8B fsdp2: 80.3 GiB allocated but 94.0 of 95 reserved). GRPO_ALLOC_CONF=
+# (empty) = PyTorch default.
+CUDA_VISIBLE_DEVICES=$LEARNER_GPUS PYTORCH_CUDA_ALLOC_CONF=${GRPO_ALLOC_CONF-expandable_segments:True} \
+  "$VENV/bin/accelerate" launch "${ACC[@]}" \
   -m mas_deepr_eden.grpo.trl_train > "$LOGP-learner.log" 2>&1 &
 LP=$!
 PIDS+=("$LP")

@@ -1,0 +1,23 @@
+{
+  "id": "grpo-memprobe-8b-expseg",
+  "cmd": "bash jobs/grpo/mem_probe.sh",
+  "priority": 54,
+  "code_rev": "night/grpo-runner",
+  "shape": "W2",
+  "kind": "grpo-pilot",
+  "profile": "qwen3-8b-think",
+  "retries": 1,
+  "timeout_min": 300,
+  "min_left_min": 120,
+  "min_tmp_gb": 150,
+  "cooldown_min": 10,
+  "env": {
+    "PROBE_CASES": "fsdp2:32768",
+    "PROBE_RUN": "mem-probe-expseg"
+  },
+  "requires": [
+    "runs/data/rl/rl_prompts_stage1.jsonl"
+  ],
+  "done_marker": "runs/grpo/mem-probe-expseg/DONE",
+  "note": "12-29: memory probe fsdp2 without offload fits (80.3 GiB alloc) but reserved 94.0/95 GiB (fragmentation). Same case with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (now the learner default in train_grpo.sh): headroom check. Results runs/grpo/mem-probe-expseg/RESULTS.tsv."
+}

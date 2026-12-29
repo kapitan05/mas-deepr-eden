@@ -207,6 +207,7 @@ _WRAPPER_ONLY_VARS = frozenset(
         "GRPO_FAKE",
         # task env / wrapper state (pilot s1 12-29 died on GRPO_HF_PUSH)
         "GRPO_HF_PUSH",
+        "GRPO_ALLOC_CONF",
         "GRPO_ACC",
         "GRPO_FAILED",
         "GRPO_LOCK_HB",
