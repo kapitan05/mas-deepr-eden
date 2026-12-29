@@ -1,6 +1,6 @@
 # Test: which Gemini model for the GRPO judge
 
-For appendix? or disgard?
+For the appendix.
 
 **Question:** which Gemini model grades most like GPT-4.1-mini, the RL judge of DR-Tulu?
 
