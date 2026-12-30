@@ -104,6 +104,12 @@ DEFAULT_CONFIG: dict[str, str] = {
     # merges back over lower-priority work). Comma-separated fnmatch patterns.
     "W4_ONLY_FOR": "",
     "W4_LANE_ALLOW": "",
+    # keeper.final_fallback (user 12-30: never wait for a human): comma-separated
+    # run_dir:task:minutes. run_dir/TRAIN_DONE exists, no FINAL_MODEL, and the
+    # tracking task is parked/cancelled/done, or TRAIN_DONE is older than
+    # minutes -> select_final --fallback (final step = epoch 5 unless both
+    # candidates have all five subsets graded).
+    "FINAL_FALLBACK": "",
 }
 
 

@@ -17,6 +17,13 @@ Usage::
         --repo . --epoch 3
 
 Exit 0: written (or already there); 2: a candidate has no tracking metrics.
+
+``--fallback`` (user 2026-12-30: never wait for a human, no idle GPUs): compare
+only when both candidates have all five subsets graded; otherwise write the
+final step (epoch 5; epoch 3 if the final export is missing) and say why in
+FINAL_MODEL.json. Exit 2 then only when no export is READY at all. Called by
+track_final.sh (SELECT_FALLBACK=1) and by the login-node keeper when the
+tracking task fails or runs past its deadline (FINAL_FALLBACK).
 """
 
 import argparse
@@ -68,6 +75,10 @@ def choose(
     return best, common, scores
 
 
+def ready_step(eval_root: Path, step: int | None) -> bool:
+    return step is not None and (eval_root / f"step-{step}" / "READY").exists()
+
+
 def atomic_write(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
@@ -79,6 +90,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--epoch", type=int, default=3, help="the earlier candidate")
+    parser.add_argument(
+        "--fallback",
+        action="store_true",
+        help="incomplete tracking: final step instead of exit 2 (user 12-30)",
+    )
+    parser.add_argument("--reason", default="", help="why the fallback ran (report)")
     args = parser.parse_args(argv)
     run_dir = args.run_dir if args.run_dir.is_absolute() else args.repo / args.run_dir
     out = run_dir / "FINAL_MODEL"
@@ -88,22 +105,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     eval_root = run_dir / "evals"
     last = final_step(eval_root)
     marker = eval_root / f"epoch-{args.epoch}"
-    if last is None or not marker.exists():
-        print(json.dumps({"error": f"no final step or no {marker.name}"}))
-        return 2
-    early = int(marker.read_text().split()[0])
+    early: int | None = None
+    if marker.exists():
+        early = int(marker.read_text().split()[0])
     candidates = []
-    for label, step in ((f"epoch-{args.epoch}", early), ("final", last)):
-        metrics = step_metrics(eval_root / f"step-{step}", args.repo / SETS)
-        if not metrics:
-            print(
-                json.dumps({"error": f"step-{step} ({label}) has no tracking metrics"})
-            )
+    problem = ""
+    if last is None or early is None:
+        problem = f"no final step or no {marker.name}"
+    else:
+        for label, step in ((f"epoch-{args.epoch}", early), ("final", last)):
+            metrics = step_metrics(eval_root / f"step-{step}", args.repo / SETS)
+            if not metrics:
+                problem = f"step-{step} ({label}) has no tracking metrics"
+                break
+            if args.fallback and set(metrics) != set(BENCHES):
+                problem = f"step-{step} ({label}) graded {sorted(metrics)} only"
+                break
+            candidates.append((label, step, metrics))
+    fallback: dict[str, str] = {}
+    if problem and not args.fallback:
+        print(json.dumps({"error": problem}))
+        return 2
+    if problem:
+        if ready_step(eval_root, last):
+            label, step = "final", int(last or 0)
+        elif ready_step(eval_root, early):
+            label, step = f"epoch-{args.epoch}", int(early or 0)
+        else:
+            print(json.dumps({"error": f"{problem}; no READY export to fall back to"}))
             return 2
-        candidates.append((label, step, metrics))
-    if early == last:
-        candidates = candidates[1:]
-    (label, step, _), common, scores = choose(candidates)
+        fallback = {"fallback": "incomplete tracking", "problem": problem}
+        if args.reason:
+            fallback["reason"] = args.reason
+        common: list[str] = []
+        scores: dict[str, float] = {}
+        candidates = []
+    else:
+        if early == last:
+            candidates = candidates[1:]
+        (label, step, _), common, scores = choose(candidates)
     weights = eval_root / f"step-{step}"
     try:
         rel = weights.resolve().relative_to(args.repo.resolve())
@@ -114,7 +154,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "chosen": label,
         "step": step,
         "weights": str(rel),
-        "rule": "mean of the tracking benches both have; tie -> final step",
+        "rule": (
+            "fallback (user 12-30): tracking incomplete -> final step (epoch 5)"
+            if fallback
+            else "mean of the tracking benches both have; tie -> final step"
+        ),
+        **fallback,
         "metrics_compared": common,
         "scores": {k: round(v, 4) for k, v in scores.items()},
         "candidates": {lbl: {"step": s, **m} for lbl, s, m in candidates},

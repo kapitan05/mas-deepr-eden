@@ -325,3 +325,66 @@ def test_arm_w1_for_ready_final_evals(board: Board) -> None:
     (board.root / ".arm-intent.json").unlink()
     for dt in (0, 700, 1400):
         assert keeper.arm_jobs(board, fake2, now + dt) == []
+
+
+def _sft_run(board: Board) -> Path:
+    """An SFT run with epoch-3 and final exports (READY), no tracking results."""
+    run = board.repo / "runs/sft/r"
+    for step in (120, 200):
+        d = run / "evals" / f"step-{step}"
+        d.mkdir(parents=True)
+        (d / "READY").touch()
+    (run / "evals/epoch-3").write_text("120\n")
+    return run
+
+
+def test_final_fallback_after_deadline(board: Board) -> None:
+    """User 12-30: no FINAL_MODEL `minutes` after TRAIN_DONE -> select_final
+    --fallback writes the final step (epoch 5); never before, never twice."""
+    write_config(board, FINAL_FALLBACK="runs/sft/r:track:60")
+    add_task(
+        board, id="track", shape="W2", requires=["runs/sft/r/TRAIN_DONE"], cmd="true"
+    )
+    run = _sft_run(board)
+    now = time.time()
+    assert keeper.final_fallback(board, now) == []  # no TRAIN_DONE
+    (run / "TRAIN_DONE").touch()
+    assert keeper.final_fallback(board, now + 30 * 60) == []  # before the deadline
+    assert keeper.final_fallback(board, now + 61 * 60) == ["runs/sft/r"]
+    assert (run / "FINAL_MODEL").read_text() == "runs/sft/r/evals/step-200\n"
+    rep = json.loads((run / "FINAL_MODEL.json").read_text())
+    assert rep["fallback"] == "incomplete tracking" and "keeper" in rep["reason"]
+    ev = "\n".join(board.tail_events(10))
+    assert "keeper: FINAL_MODEL fallback for runs/sft/r (no FINAL_MODEL 61 min" in ev
+    assert keeper.final_fallback(board, now + 120 * 60) == []  # already there
+
+
+def test_final_fallback_when_task_cancelled_or_parked(board: Board) -> None:
+    write_config(board, FINAL_FALLBACK="runs/sft/r:track:600")
+    add_task(
+        board, id="track", shape="W2", requires=["runs/sft/r/TRAIN_DONE"], cmd="true"
+    )
+    run = _sft_run(board)
+    (run / "TRAIN_DONE").touch()
+    now = time.time()
+    assert keeper.final_fallback(board, now) == []  # task ready, deadline far
+    st = board.state("track")
+    st.status = "parked"
+    board.save_state("track", st)
+    assert keeper.final_fallback(board, now + 1) == ["runs/sft/r"]
+    assert "(track parked)" in "\n".join(board.tail_events(5))
+
+
+def test_final_fallback_retries_every_30_min_without_exports(board: Board) -> None:
+    write_config(board, FINAL_FALLBACK="runs/sft/r:track:0")
+    run = board.repo / "runs/sft/r"
+    run.mkdir(parents=True)
+    (run / "TRAIN_DONE").touch()  # no exports, task not on the board
+    now = time.time()
+    assert keeper.final_fallback(board, now) == []
+    assert "rc=2" in "\n".join(board.tail_events(5))
+    n = len(board.tail_events(50))
+    assert keeper.final_fallback(board, now + 60) == []
+    assert len(board.tail_events(50)) == n  # no event spam
+    _sft_run(board)
+    assert keeper.final_fallback(board, now + 1900) == ["runs/sft/r"]

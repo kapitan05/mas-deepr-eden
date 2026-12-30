@@ -26,11 +26,16 @@ Each tick, for every board (runs/queue, test boards runs/queue-test-*):
                    ARM_READY_S; at most ARM_W1_MAX W1 jobs armed + running
      W4_WAITING is touched while an armed W4 job is pending: idle lanes of
      other jobs then exit at once, so the node goes to it.
+  6. FINAL_FALLBACK (user 12-30): the SFT model GRPO starts from never waits
+     for a human: tracking task failed/parked or past its deadline after
+     TRAIN_DONE -> select_final --fallback (epoch 5 unless fully tracked).
 Stdlib only (system python3 on the login node).
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -573,6 +578,64 @@ def arm_jobs(b: Board, runner: Runner = run, now: float | None = None) -> list[s
     return armed
 
 
+def final_fallback(b: Board, now: float | None = None) -> list[str]:
+    """FINAL_FALLBACK entries run_dir:task:minutes (board.DEFAULT_CONFIG): write
+    run_dir/FINAL_MODEL via select_final --fallback when TRAIN_DONE exists, no
+    FINAL_MODEL does, and the tracking task is parked / cancelled / missing /
+    done (its select failed), or TRAIN_DONE is older than `minutes`. A failed
+    try (no READY export) is retried every 30 min. Returns the run dirs written."""
+    entries = _csv(b.config().get("FINAL_FALLBACK", ""))
+    if not entries:
+        return []
+    now = time.time() if now is None else now
+    tasks, _ = b.load_tasks()
+    st = b.statuses(tasks)
+    seen_p = b.root / ".final-fallback.json"
+    try:
+        seen = json.loads(seen_p.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    written: list[str] = []
+    for entry in entries:
+        parts = entry.split(":")
+        if len(parts) != 3 or not parts[2].replace(".", "", 1).isdigit():
+            continue
+        run_rel, tid, minutes = parts
+        run = b.repo / run_rel
+        done = run / "TRAIN_DONE"
+        if not done.exists() or (run / "FINAL_MODEL").exists():
+            continue
+        s = st[tid][0] if tid in tasks else "missing"
+        age = now - done.stat().st_mtime
+        if s in ("parked", "cancelled", "missing"):
+            why = f"{tid} {s}"
+        elif s == "done":
+            why = f"{tid} done without FINAL_MODEL"
+        elif age >= float(minutes) * 60:
+            why = f"no FINAL_MODEL {age / 60:.0f} min after TRAIN_DONE ({tid} {s})"
+        else:
+            continue
+        if now - float(seen.get(run_rel, 0)) < 1800:
+            continue
+        seen[run_rel] = now
+        from mas_deepr_eden.sft import select_final
+
+        out = io.StringIO()
+        argv = ["--run-dir", run_rel, "--repo", str(b.repo), "--fallback"]
+        with contextlib.redirect_stdout(out):
+            try:
+                rc = select_final.main([*argv, "--reason", f"keeper: {why}"])
+            except Exception as e:  # never break the keeper tick
+                rc = 1
+                print(repr(e))
+        report = " ".join(out.getvalue().split())[:400]
+        b.event(f"keeper: FINAL_MODEL fallback for {run_rel} ({why}): rc={rc} {report}")
+        if rc == 0:
+            written.append(run_rel)
+        write_json_atomic(seen_p, seen)
+    return written
+
+
 def due(b: Board, name: str, every_s: float, now: float) -> bool:
     p = b.root / f".keeper-{name}"
     try:
@@ -599,6 +662,10 @@ def tick(repo: Path, runner: Runner = run) -> None:
                 arm_jobs(b, runner, now)
             except Exception as e:
                 print(time.strftime("%F %T"), "keeper: arm_jobs error:", repr(e))
+            try:
+                final_fallback(b, now)
+            except Exception as e:
+                print(time.strftime("%F %T"), "keeper: final_fallback error:", repr(e))
         if name == "queue" and due(b, "pool", float(cfg["POOL_EVERY_S"]), now):
             top_up(b, runner)
         if due(b, "board", float(cfg["BOARD_EVERY_S"]), now):

@@ -70,3 +70,50 @@ def test_missing_metrics_or_marker(tmp_path: Path) -> None:
         (run / f"evals/step-120/track/{bench}/per_question.jsonl").unlink()
     assert main(["--run-dir", str(run), "--repo", str(tmp_path)]) == 2
     assert not (run / "FINAL_MODEL").exists()
+
+
+def _full(tmp_path: Path, e3: float, e5: float) -> Path:
+    _sets(tmp_path)
+    run = tmp_path / "runs/sft/r"
+    ev = run / "evals"
+    _step(ev, 120, {b: e3 for b in BENCHES})
+    _step(ev, 200, {b: e5 for b in BENCHES})
+    (ev / "epoch-3").write_text("120\n")
+    return run
+
+
+def test_fallback_compares_when_all_five_graded(tmp_path: Path) -> None:
+    run = _full(tmp_path, e3=0.7, e5=0.4)
+    assert main(["--run-dir", str(run), "--repo", str(tmp_path), "--fallback"]) == 0
+    rep = json.loads((run / "FINAL_MODEL.json").read_text())
+    assert rep["chosen"] == "epoch-3" and "fallback" not in rep
+    assert (run / "FINAL_MODEL").read_text() == "runs/sft/r/evals/step-120\n"
+
+
+def test_fallback_final_step_when_tracking_incomplete(tmp_path: Path) -> None:
+    """User 12-30: never wait for a human. Partial grading (sqav2 missing for
+    epoch 3) or no metrics at all -> epoch 5, with the reason recorded."""
+    run = _run(tmp_path, e3=0.9, e5=0.1)  # epoch 3 better on the common benches
+    args = ["--run-dir", str(run), "--repo", str(tmp_path), "--fallback"]
+    assert main([*args, "--reason", "task parked"]) == 0
+    assert (run / "FINAL_MODEL").read_text() == "runs/sft/r/evals/step-200\n"
+    rep = json.loads((run / "FINAL_MODEL.json").read_text())
+    assert rep["chosen"] == "final" and rep["fallback"] == "incomplete tracking"
+    assert rep["reason"] == "task parked" and "graded" in rep["problem"]
+    assert (run / "evals/step-200/KEEP").exists()
+
+
+def test_fallback_without_marker_or_final(tmp_path: Path) -> None:
+    run = _full(tmp_path, e3=0.5, e5=0.5)
+    (run / "evals/epoch-3").unlink()
+    args = ["--run-dir", str(run), "--repo", str(tmp_path), "--fallback"]
+    assert main(args) == 0  # no epoch-3 marker: final step
+    assert (run / "FINAL_MODEL").read_text() == "runs/sft/r/evals/step-200\n"
+    (run / "FINAL_MODEL").unlink()
+    (run / "evals/epoch-3").write_text("120\n")
+    (run / "evals/step-200/READY").unlink()  # final export not ready: epoch 3
+    assert main(args) == 0
+    assert (run / "FINAL_MODEL").read_text() == "runs/sft/r/evals/step-120\n"
+    (run / "FINAL_MODEL").unlink()
+    (run / "evals/step-120/READY").unlink()  # nothing exported: exit 2
+    assert main(args) == 2 and not (run / "FINAL_MODEL").exists()

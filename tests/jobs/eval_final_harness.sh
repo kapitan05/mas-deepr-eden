@@ -389,6 +389,12 @@ check "15d: failed attempt (rc $RC) -> gate open too" bash -c "[ $RC -eq 2 ] && 
 track out15e.log PRUNE_RESUME=node; RC=$?
 check "15e: no GATE_FILE -> no gate file" bash -c "[ $RC -eq 0 ] && [ \$(ls $TRK/evals | grep -c GATE) -eq 2 ]"
 check "15e: PRUNE_RESUME=node runs the keep-on-node prune first" grep -q "prune-sft-resume.*no resume checkpoint" "$T/out15e.log"
+# 15f. SELECT_FALLBACK=1 (user 12-30: never wait for a human): epoch 3 lacks a
+#      graded subset -> no comparison, FINAL_MODEL = final step (epoch 5)
+rm -f "$TRK/FINAL_MODEL" "$TRK/FINAL_MODEL.json" "$TRK/evals/step-20/track/sqav2/per_question.jsonl"
+track out15f.log SELECT_FINAL=1 SELECT_FALLBACK=1; RC=$?
+check "15f: fallback -> rc 0, FINAL_MODEL = final step-30" bash -c "[ $RC -eq 0 ] && grep -qx 'runs/sft/trk/evals/step-30' $TRK/FINAL_MODEL"
+check "15f: reason recorded" bash -c "grep -q '\"fallback\": \"incomplete tracking\"' $TRK/FINAL_MODEL.json && grep -q 'select_final rc=0' $T/out15f.log"
 check "15c: SQAv2 subset private" bash -c "[ \$(stat -c %a $REPO/runs/data/eval_final/track/sqav2.jsonl) = 600 ]"
 
 # 12. no stray processes: every stub server of the runs is gone
