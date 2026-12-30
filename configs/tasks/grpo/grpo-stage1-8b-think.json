@@ -3,7 +3,7 @@
   "cmd": "bash jobs/grpo/train_grpo.sh",
   "shape": "W4",
   "kind": "grpo",
-  "priority": 75,
+  "priority": 85,
   "profile": "qwen3-8b-think",
   "env": {
     "GRPO_RUN": "grpo-stage1-8b-think",
@@ -37,5 +37,5 @@
   "min_tmp_gb": 250,
   "code_rev": "night/grpo-runner",
   "cooldown_min": 10,
-  "note": "User decisions 2026-12-28 #6/#8: Stage 1 = 100 steps from the selected 8B-think SFT checkpoint (verifiable short-form rewards, no judge), T 1.0, top_p 1.0 (profile top_k/min_p kept), W&B on; evals/step-50 + final; writes runs/grpo/grpo-stage1-8b-think/FINAL_MODEL (stage 2 start). Queue ONLY after PR #13 is merged. Resumes across W4 jobs. 12-29 user: DR-Tulu batch = 32 questions x 8 answers per optimizer step (open-instruct num_unique_prompts_rollout 32, num_mini_batches 1). TRL sizes a step in tokens (2 learners x GA x ~31k-token rows), so GA is set from measured tokens per group (pilot s1 62k -> GA 32; pilot s2 mix 73-76k -> GA 40); actual groups/step = W&B batch/groups_per_step. lr 5e-7 and symmetric clip 0.2 as DR-Tulu; concurrency 128 (start 64) so rollouts keep up. 12-29: save_total_limit 1 (an 8B checkpoint = 107 GiB; a save briefly holds 2 = 214 GiB on node /tmp); train_grpo.sh frees node /tmp first (finished runs' node dirs, then the teacher/judge HF caches) or fails fast. Home copy (resume/) only if the home quota has room (older copy goes first), else skipped with an event."
+  "note": "User decisions 2026-12-28 #6/#8: Stage 1 = 100 steps from the selected 8B-think SFT checkpoint (verifiable short-form rewards, no judge), T 1.0, top_p 1.0 (profile top_k/min_p kept), W&B on; evals/step-50 + final; writes runs/grpo/grpo-stage1-8b-think/FINAL_MODEL (stage 2 start). Queue ONLY after PR #13 is merged. Resumes across W4 jobs. 12-29 user: DR-Tulu batch = 32 questions x 8 answers per optimizer step (open-instruct num_unique_prompts_rollout 32, num_mini_batches 1). TRL sizes a step in tokens (2 learners x GA x ~31k-token rows), so GA is set from measured tokens per group (pilot s1 62k -> GA 32; pilot s2 mix 73-76k -> GA 40); actual groups/step = W&B batch/groups_per_step. lr 5e-7 and symmetric clip 0.2 as DR-Tulu; concurrency 128 (start 64) so rollouts keep up. 12-29: save_total_limit 1 (an 8B checkpoint = 107 GiB; a save briefly holds 2 = 214 GiB on node /tmp); train_grpo.sh frees node /tmp first (finished runs' node dirs, then the teacher/judge HF caches) or fails fast. Home copy (resume/) only if the home quota has room (older copy goes first), else skipped with an event. | 12-30 user: the 2-node jobs run GRPO only (W4_ONLY_FOR in config.env): stage 2 follows stage 1 at once, all evals after GRPO; prio 85 > every eval (77/74/72), so a released fix merges back over them."
 }
