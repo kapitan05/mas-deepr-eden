@@ -368,7 +368,7 @@ check "15a: TRACKING.tsv: base ref row + step-10 row" bash -c "grep -qP '^base-q
 track out15a2.log TRACK_ONLY=epoch-1 CUDA_VISIBLE_DEVICES=0; RC=$?
 check "15a: rerun is a no-op (rc 0, nothing served)" bash -c "[ $RC -eq 0 ] && [ \$(grep -c . $STUB_LOG/served.txt) -eq 2 ]"
 # 15b. USR1 while step-20/30 generate -> children stopped, rc 75, no EVALS_DONE
-( export TASK_LOCAL=/tmp/$USER-fh-trkb TASK_PROFILE=qwen3-8b-think RUN=trk CUDA_VISIBLE_DEVICES=0,1 STUB_GEN_SLEEP_SET=healthbench
+( export TASK_LOCAL=/tmp/$USER-fh-trkb TASK_PROFILE=qwen3-8b-think RUN=trk CUDA_VISIBLE_DEVICES=0,1 STUB_GEN_SLEEP_SET=healthbench GATE_FILE=runs/sft/trk/evals/GATE
   exec bash "$SRC/jobs/sft/track_final.sh" ) > "$T/out15b.log" 2>&1 &
 TP=$!
 for _ in $(seq 60); do [ "$(grep -c 'generate .*healthbench' "$STUB_LOG/calls.txt")" -ge 2 ] && break; sleep 0.5; done
@@ -376,12 +376,19 @@ kill -USR1 $TP; wait $TP; RC=$?
 check "15b: USR1 -> rc 75" [ "$RC" -eq 75 ]
 check "15b: both exports ran in parallel on own GPUs" bash -c "grep -q 'gpu=0 ' $STUB_LOG/served.txt && grep -q 'gpu=1 ' $STUB_LOG/served.txt"
 check "15b: no EVALS_DONE / FINAL_MODEL" test ! -e "$TRK/evals/EVALS_DONE" -a ! -e "$TRK/FINAL_MODEL"
+check "15b: stop (75) leaves the gate closed" test ! -e "$TRK/evals/GATE"
 # 15c. resume: both finish, TRACKING.tsv, EVALS_DONE, FINAL_MODEL = epoch 3 (better)
-track out15c.log CUDA_VISIBLE_DEVICES=0,1 SELECT_FINAL=1 STUB_SCORES=track-trk-step-20=0.7,track-trk-step-30=0.6; RC=$?
+track out15c.log CUDA_VISIBLE_DEVICES=0,1 SELECT_FINAL=1 STUB_SCORES=track-trk-step-20=0.7,track-trk-step-30=0.6 GATE_FILE=runs/sft/trk/evals/GATE; RC=$?
 check "15c: rc 0, EVALS_DONE" bash -c "[ $RC -eq 0 ] && test -s $TRK/evals/EVALS_DONE"
 check "15c: step-20 + step-30 DONE, step-40 not" test -f "$TRK/evals/step-20/track/DONE" -a -f "$TRK/evals/step-30/track/DONE" -a ! -e "$TRK/evals/step-40/track"
-check "15c: TRACKING.tsv rows: base, 10, 20, 30" bash -c "cut -f1 $TRK/evals/TRACKING.tsv | tr '\n' ' ' | grep -qx 'label base-qwen3-8b-think step-10 step-20 step-30 '"
+check "15c: TRACKING.tsv rows: base, DR-Tulu (graded above), 10, 20, 30" bash -c "cut -f1 $TRK/evals/TRACKING.tsv | tr '\n' ' ' | grep -qx 'label base-qwen3-8b-think dr-tulu-8b-published step-10 step-20 step-30 '"
 check "15c: FINAL_MODEL = epoch 3 export (0.7 > 0.6)" bash -c "grep -qx 'runs/sft/trk/evals/step-20' $TRK/FINAL_MODEL && grep -q '\"chosen\": \"epoch-3\"' $TRK/FINAL_MODEL.json"
+check "15c: done -> gate open" test -f "$TRK/evals/GATE"
+track out15d.log TRACK_ONLY=bogus GATE_FILE=runs/sft/trk/evals/GATE2; RC=$?
+check "15d: failed attempt (rc $RC) -> gate open too" bash -c "[ $RC -eq 2 ] && test -f $TRK/evals/GATE2"
+track out15e.log PRUNE_RESUME=node; RC=$?
+check "15e: no GATE_FILE -> no gate file" bash -c "[ $RC -eq 0 ] && [ \$(ls $TRK/evals | grep -c GATE) -eq 2 ]"
+check "15e: PRUNE_RESUME=node runs the keep-on-node prune first" grep -q "prune-sft-resume.*no resume checkpoint" "$T/out15e.log"
 check "15c: SQAv2 subset private" bash -c "[ \$(stat -c %a $REPO/runs/data/eval_final/track/sqav2.jsonl) = 600 ]"
 
 # 12. no stray processes: every stub server of the runs is gone

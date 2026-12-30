@@ -3,7 +3,7 @@
   "cmd": "bash jobs/sft/eval_final.sh",
   "shape": "W1",
   "kind": "eval-final",
-  "priority": 65,
+  "priority": 74,
   "profile": "qwen3-8b-think",
   "env": {
     "MODEL_LABEL": "sft-qwen3-8b-think",
@@ -21,5 +21,5 @@
   "min_left_min": 120,
   "min_tmp_gb": 90,
   "cooldown_min": 5,
-  "note": "Final benchmarks, the selected 8B-think SFT checkpoint (FINAL_MODEL written after Gate C). One task per benchmark (here research_qa, 776 q) so several jobs run one model in parallel; the label's DONE comes when all four have results."
+  "note": "Final benchmarks, the selected 8B-think SFT checkpoint (FINAL_MODEL written after Gate C). One task per benchmark (here research_qa, 776 q) so several jobs run one model in parallel; the label's DONE comes when all four have results. | 12-30 user: prio 74 = below GRPO stage 1 (75, yields to it), equal to stage 2 (74, so a W4 job's lanes finish these before merging back for stage 2)."
 }
