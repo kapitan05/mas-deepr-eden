@@ -111,6 +111,10 @@ class RunnerConfig(BaseModel):
     # out_dir/eval-export/step-N (the wrapper copies it home); 0 = final only
     eval_every: int = Field(default=0, ge=0)
     stop_file: Path | None = None  # created by the wrapper on USR1
+    # every checkpoint lost (no node copy, no home copy): the wrapper restarts
+    # from the newest export evals/step-N (weights only; optimizer state fresh)
+    # and the trainer keeps step N + the prompt position (its rollout_state.json)
+    segment_from: Path | None = None
     # judge spend cap over the whole run (all jobs): past it the run stops at
     # the next step end and finishes there (final export + done). Ledger: a
     # home file (the wrapper sets GRPO_COST_LEDGER), so node switches keep it.
@@ -217,6 +221,7 @@ _WRAPPER_ONLY_VARS = frozenset(
         "GRPO_CKPT_GB",
         "GRPO_NODE_BASE",
         "GRPO_SFT_NODE_BASE",
+        "GRPO_SEGMENT_RESTART",
         "GRPO_EXPORT_MB",
         "GRPO_HOME_LIMIT_GB",
         "GRPO_HOME_FS",

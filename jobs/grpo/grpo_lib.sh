@@ -500,6 +500,17 @@ _grpo_home_free_mb() {  # MB left under the home quota; empty = unknown (no chec
 # oldest, so save_total_limit + 1 must fit beside our HF caches on node /tmp).
 # Removes node dirs of finished GRPO runs, then evicts re-downloadable model
 # caches (tmp_room.sh). 0 = room ok or not needed | other = still short.
+grpo_newest_export() {  # grpo_newest_export HOME_OUT -> newest evals/step-N with READY + weights
+  local d best="" bs=0 s
+  for d in "$1"/evals/step-*; do
+    s=${d##*-}
+    [[ $s =~ ^[0-9]+$ ]] && [ -f "$d/READY" ] || continue
+    compgen -G "$d/*.safetensors" > /dev/null || continue
+    if [ "$s" -gt "$bs" ]; then bs=$s; best=$d; fi
+  done
+  echo "$best"
+}
+
 grpo_home_room() {  # home quota: resume copies of OTHER finished GRPO runs (DONE) are dead weight
   local d n
   for d in "$REPO"/runs/grpo/*/resume; do
@@ -677,7 +688,8 @@ grpo_export_eval_ckpt() {  # grpo_export_eval_ckpt WEIGHTS_DIR STEP PY_BIN
         --dir "$dst" --repo "$HF_MODEL_REPO" --repo-type model \
         --path-in-repo "step-$step" \
         --allow '*.safetensors' '*.json' '*.txt' '*.jinja' \
-      && touch "$dst/ON_HF" || grpo_event "HF weight push step-$step FAILED"
+      && echo "$HF_MODEL_REPO step-$step" > "$dst/ON_HF" \
+      || grpo_event "HF weight push step-$step FAILED"
   fi
 }
 

@@ -132,6 +132,22 @@ else
   fi
   say "role=$ROLE (local ckpt step $MY_STEP, peer $OTHER_STEP)"
 fi
+# -- 1b. every checkpoint lost (both nodes and the home copy): continue from the
+# newest export evals/step-N (weights only, optimizer state fresh); the trainer
+# keeps step N and the prompt position (trl_train.SegmentStartCallback). Both
+# ranks decide alike from home files. GRPO_SEGMENT_RESTART=0: start over instead
+# (to restart a stage from scratch, also move its evals/ away).
+ANY_STEP=$MY_STEP
+if [ "$NNODES" != 1 ] && [ "$OTHER_STEP" -gt "$ANY_STEP" ]; then ANY_STEP=$OTHER_STEP; fi
+if [ "$ANY_STEP" = 0 ] && [ "${GRPO_SEGMENT_RESTART:-1}" = 1 ] && [ ! -f "$HOME_OUT/DONE" ] \
+    && [ -z "$(grpo_latest_ckpt "$HOME_OUT/resume" COMPLETE)" ]; then
+  SEG=$(grpo_newest_export "$HOME_OUT")
+  if [ -n "$SEG" ]; then
+    GRPO_MODEL=$SEG; GRPO_SEGMENT_FROM=$SEG; export GRPO_MODEL GRPO_SEGMENT_FROM
+    say "segment restart from $SEG"
+    [ "$ROLE" = policy ] || grpo_event "no checkpoint on either node or at home: continuing from export $(basename "$SEG") (weights only, optimizer state fresh)"
+  fi
+fi
 if [ "$ROLE" != policy ]; then   # this node writes the checkpoints
   grpo_home_room
   grpo_node_room "${GRPO_MEMORY_MODE:-fsdp2}" \

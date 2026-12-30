@@ -77,6 +77,10 @@ steps = sorted(int(p.name[11:]) for p in out.glob("checkpoint-*") if p.name[11:]
 start = steps[-1] if steps else 0
 def note(s):
     with log.open("a") as f: f.write(s + "\n")
+seg = os.environ.get("GRPO_SEGMENT_FROM", "")
+if start == 0 and seg:  # trl_train.segment_position: the export's step
+    start = int((Path(seg) / "READY").read_text().split()[0])
+note(f"seg={seg or '-'}")
 note(f"start={start} out={out} url={os.environ.get('GRPO_VLLM_URL')} model={os.environ['GRPO_MODEL']} "
      f"profile={os.environ.get('GRPO_PROFILE')} ctx={os.environ.get('MAS_CONTEXT_WINDOW_TOKENS')} "
      f"mcp={os.environ.get('MAS_MCP_SERVER_URL', '')[:16]} gpus={os.environ.get('CUDA_VISIBLE_DEVICES')} "
@@ -455,6 +459,29 @@ check "26: SFT without FINAL_MODEL kept" test -d "$T/sftB/sft-nofinal/checkpoint
 check "26: SFT still training kept" test -d "$T/sftB/sft-run/checkpoint-91"
 check "26: logged" bash -c "grep -q 'removed resume copy of finished run grpo-fin' $H/events.log && grep -q 'removed SFT node dir of finished run sft-fin' $H/events.log"
 rm -rf "$R/runs/grpo/grpo-fin" "$R/runs/grpo/grpo-run" "$R/runs/sft/sft-fin" "$R/runs/sft/sft-nofinal" "$R/runs/sft/sft-run"
+# 27. every checkpoint lost (both nodes + home): continue from the newest export
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+for s in 2 4; do mkdir -p "$H/evals/step-$s"; echo w > "$H/evals/step-$s/model-00001-of-00001.safetensors"; echo "$s" > "$H/evals/step-$s/READY"; done
+mkdir -p "$H/evals/step-6"; echo 6 > "$H/evals/step-6/READY"   # no weights: not a candidate
+: > "$STUB_LOG/train.txt"; : > "$STUB_LOG/served.txt"
+MAXS=8 run_pair t27; wait_pair
+check "27: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
+check "27: event" grep -q "continuing from export step-4 (weights only" "$H/events.log"
+check "27: learner starts at the export's step" bash -c "grep -qx 'seg=$H/evals/step-4' $STUB_LOG/train.txt && grep -q 'start=4 out=.*model=$H/evals/step-4 ' $STUB_LOG/train.txt"
+check "27: policy serves the export" grep -q "args=serve $H/evals/step-4 " "$STUB_LOG/served.txt"
+check "27: DONE at 8" grep -q "step=8" "$H/DONE"
+# 27b. a node checkpoint exists -> normal resume, no segment
+rm -f "$H/DONE"; rm -rf "$H/resume" "$H/evals/step-8"; : > "$H/events.log"
+: > "$STUB_LOG/train.txt"
+MAXS=10 run_pair t27b; wait_pair
+check "27b: resumed from the node checkpoint" bash -c "grep -qx seg=- $STUB_LOG/train.txt && grep -q '^start=8 out=' $STUB_LOG/train.txt"
+check "27b: no segment event" bash -c "! grep -q 'continuing from export' $H/events.log"
+# 27c. switched off -> starts from the stage's model at 0
+rm -rf "$H" "$T"/nodeA "$T"/nodeB
+mkdir -p "$H/evals/step-2"; echo w > "$H/evals/step-2/m.safetensors"; echo 2 > "$H/evals/step-2/READY"
+: > "$STUB_LOG/train.txt"
+MAXS=4 run_pair t27c GRPO_SEGMENT_RESTART=0; wait_pair
+check "27c: off -> start=0" bash -c "grep -qx seg=- $STUB_LOG/train.txt && grep -q '^start=0 out=' $STUB_LOG/train.txt"
 NODE_DIR=("${ND_SAVED[@]}")
 
 echo

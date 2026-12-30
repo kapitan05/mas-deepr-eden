@@ -60,6 +60,11 @@ from mas_deepr_eden.grpo.runner_core import (
     trained_steps,
     write_json_atomic,
 )
+from mas_deepr_eden.grpo.segment import (
+    SegmentStartCallback,
+    rollout_position,
+    segment_position,
+)
 from mas_deepr_eden.profiles import load_profile
 
 REPO_ROOT = Path(os.environ.get("CODE") or Path(__file__).resolve().parents[3])
@@ -289,6 +294,7 @@ def save_eval_snapshot(trainer: Any, out: Path, lora: bool) -> None:
         if getattr(base, "generation_config", None) is not None:
             base.generation_config.save_pretrained(tmp)
         trainer.processing_class.save_pretrained(tmp)
+        (tmp / "rollout_state.json").write_text(json.dumps(rollout_position(trainer)))
         (tmp / "READY").write_text(f"{int(trainer.state.global_step)}\n")
         shutil.rmtree(out, ignore_errors=True)
         tmp.rename(out)
@@ -380,6 +386,23 @@ def main() -> int:
         print("GRPO judge cost cap reached earlier: resume, stop, finish", flush=True)
         cfg.stop_file.touch()
 
+    ckpts = resumable_checkpoints(cfg.out_dir)
+    resume = str(ckpts[0]) if ckpts else None
+    seg_step, seg_prompt = 0, 0
+    if resume is None and cfg.segment_from is not None:
+        seg_step, seg_prompt = segment_position(cfg.segment_from)
+        if is_main:
+            print(
+                f"GRPO segment restart: every checkpoint lost, weights of "
+                f"{cfg.segment_from} (step {seg_step}, prompt {seg_prompt}); "
+                "optimizer state fresh",
+                flush=True,
+            )
+        if seg_step >= cfg.max_steps:  # the export is the final model already
+            if is_main:
+                write_json_atomic(done_file, {"step": seg_step, "segment": True})
+            return 0
+
     rows = load_rows(cfg.prompts, limit=cfg.prompt_limit)
     kwargs = async_grpo_kwargs(
         cfg, profile, {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
@@ -406,6 +429,8 @@ def main() -> int:
         "args": args,
         "train_dataset": Dataset.from_list(rows),
         "callbacks": [
+            # first: before TRL's own train-begin callback starts the rollouts
+            SegmentStartCallback(trainer_ref, seg_step, seg_prompt),
             stop_cb,
             JsonlLogCallback(cfg.out_dir, cfg.max_steps),
             EvalExportCallback(
@@ -419,8 +444,6 @@ def main() -> int:
     trainer = MasGRPOTrainer(**t_kwargs)
     trainer_ref.append(trainer)
 
-    ckpts = resumable_checkpoints(cfg.out_dir)
-    resume = str(ckpts[0]) if ckpts else None
     if is_main:
         print(
             "GRPO start "
@@ -429,6 +452,7 @@ def main() -> int:
                     "run": cfg.run,
                     "model": cfg.model,
                     "resume": resume,
+                    "segment_from": str(cfg.segment_from) if seg_step else None,
                     "prompts": len(rows),
                     "max_steps": cfg.max_steps,
                     "memory_mode": cfg.memory_mode,
