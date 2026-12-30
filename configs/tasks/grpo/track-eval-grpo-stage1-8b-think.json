@@ -3,13 +3,14 @@
   "cmd": "bash jobs/sft/track_final.sh",
   "shape": "W2",
   "kind": "eval",
-  "priority": 73,
+  "priority": 77,
   "profile": "qwen3-8b-think",
   "env": {
     "RUN": "grpo-stage1-8b-think",
     "RUN_DIR": "runs/grpo/grpo-stage1-8b-think",
     "POLICY_HF_HOME": "local",
-    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub",
+    "GATE_FILE": "runs/grpo/grpo-stage1-8b-think/evals/TRACK_GATE"
   },
   "requires": [
     "runs/grpo/grpo-stage1-8b-think/DONE"
@@ -20,5 +21,5 @@
   "min_left_min": 120,
   "min_tmp_gb": 110,
   "cooldown_min": 5,
-  "note": "User decisions 2026-12-28 #9 + tracking redesign: tracking evals of every grpo-stage1-8b-think export (evals/step-N + final) on the final-benchmark subsets (FRAMES/ResearchQA/HealthBench/SimpleQA/SQAv2, 100 each; no in-domain), one per GPU, same sets as the SFT tracking (jobs/sft/track_final.sh); base/teacher rows from their final results; evals/TRACKING.tsv + W&B track/*."
+  "note": "User decisions 2026-12-28 #9 + tracking redesign: tracking evals of every grpo-stage1-8b-think export (evals/step-N + final) on the final-benchmark subsets (FRAMES/ResearchQA/HealthBench/SimpleQA/SQAv2, 100 each; no in-domain), one per GPU, same sets as the SFT tracking (jobs/sft/track_final.sh); base/teacher rows from their final results; evals/TRACKING.tsv + W&B track/*. | 12-30 user: runs between stage 1 and stage 2 (prio 77, before the SFT final evals at 74); GATE_FILE opens stage 2 after any attempt that isn't a stop, so a failed eval never blocks it."
 }

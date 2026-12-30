@@ -537,12 +537,17 @@ grpo_node_room() {  # grpo_node_room MEMORY_MODE
     done
   fi
   # SFT node dirs (LF output_dir: 1-2 full 107 GiB checkpoints) of runs whose
-  # training is done and final model chosen (weights at home): dead weight
+  # training is done and final model chosen: removed only once the user said so
+  # (runs/sft/<run>/DELETE_OK, user 12-30); until then kept (HF caches go first)
   for d in "${GRPO_SFT_NODE_BASE:-/tmp/$USER-sft}"/*/; do
     [ -d "$d" ] || continue
     n=$(basename "$d")
     [ -f "$REPO/runs/sft/$n/TRAIN_DONE" ] && [ -s "$REPO/runs/sft/$n/FINAL_MODEL" ] || continue
-    rm -rf "$d" && grpo_event "node room: removed SFT node dir of finished run $n"
+    if [ ! -f "$REPO/runs/sft/$n/DELETE_OK" ]; then
+      grpo_event "node room: SFT node dir of $n kept (no DELETE_OK yet)"
+      continue
+    fi
+    rm -rf "$d" && grpo_event "node room: removed SFT node dir of finished run $n (DELETE_OK)"
   done
   NEED_GB=$need TMP_ROOM_DIR=$(dirname "$NODE_OUT") HF_HUB_CACHE=${HF_HOME:-/tmp/$USER-hf}/hub \
     EVICT_HF=${GRPO_TMP_EVICT_HF-QuantTrio/Qwen3-235B-A22B-Thinking-2507-AWQ openai/gpt-oss-120b} \

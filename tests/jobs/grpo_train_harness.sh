@@ -447,18 +447,20 @@ check "25b: room for copy + export -> mirrored" test -f "$H/resume/checkpoint-4/
 rm -rf "$H" "$T"/nodeA "$T"/nodeB "$T/sftB"
 for n in grpo-fin grpo-run; do mkdir -p "$R/runs/grpo/$n/resume/checkpoint-9"; echo w > "$R/runs/grpo/$n/resume/checkpoint-9/w"; done
 touch "$R/runs/grpo/grpo-fin/DONE"
-for n in sft-fin sft-nofinal sft-run; do mkdir -p "$T/sftB/$n/checkpoint-91" "$R/runs/sft/$n"; done
-touch "$R/runs/sft/sft-fin/TRAIN_DONE" "$R/runs/sft/sft-nofinal/TRAIN_DONE"
+for n in sft-fin sft-keep sft-nofinal sft-run; do mkdir -p "$T/sftB/$n/checkpoint-91" "$R/runs/sft/$n"; done
+touch "$R/runs/sft/sft-fin/TRAIN_DONE" "$R/runs/sft/sft-keep/TRAIN_DONE" "$R/runs/sft/sft-nofinal/TRAIN_DONE" "$R/runs/sft/sft-fin/DELETE_OK"
 echo "runs/sft/sft-fin/evals/step-80" > "$R/runs/sft/sft-fin/FINAL_MODEL"
+echo "runs/sft/sft-keep/evals/step-80" > "$R/runs/sft/sft-keep/FINAL_MODEL"
 run_pair t26 GRPO_SFT_NODE_BASE="$T/sftB" GRPO_TMP_NEED_GB=1 FAKE_FREE_GB="$T/fakefree"; wait_pair
 check "26: rc 0/0 (got $RC0/$RC1)" [ "$RC0" = 0 ] && [ "$RC1" = 0 ]
 check "26: finished GRPO run's home copy removed" test ! -e "$R/runs/grpo/grpo-fin/resume/checkpoint-9"
 check "26: unfinished GRPO run's home copy kept" test -f "$R/runs/grpo/grpo-run/resume/checkpoint-9/w"
-check "26: finished SFT node dir removed" test ! -e "$T/sftB/sft-fin"
+check "26: finished SFT node dir with DELETE_OK removed" test ! -e "$T/sftB/sft-fin"
+check "26: finished SFT node dir without DELETE_OK kept" test -d "$T/sftB/sft-keep/checkpoint-91"
 check "26: SFT without FINAL_MODEL kept" test -d "$T/sftB/sft-nofinal/checkpoint-91"
 check "26: SFT still training kept" test -d "$T/sftB/sft-run/checkpoint-91"
-check "26: logged" bash -c "grep -q 'removed resume copy of finished run grpo-fin' $H/events.log && grep -q 'removed SFT node dir of finished run sft-fin' $H/events.log"
-rm -rf "$R/runs/grpo/grpo-fin" "$R/runs/grpo/grpo-run" "$R/runs/sft/sft-fin" "$R/runs/sft/sft-nofinal" "$R/runs/sft/sft-run"
+check "26: logged" bash -c "grep -q 'removed resume copy of finished run grpo-fin' $H/events.log && grep -q 'removed SFT node dir of finished run sft-fin' $H/events.log && grep -q 'SFT node dir of sft-keep kept' $H/events.log"
+rm -rf "$R/runs/grpo/grpo-fin" "$R/runs/grpo/grpo-run" "$R/runs/sft/sft-fin" "$R/runs/sft/sft-keep" "$R/runs/sft/sft-nofinal" "$R/runs/sft/sft-run"
 # 27. every checkpoint lost (both nodes + home): continue from the newest export
 rm -rf "$H" "$T"/nodeA "$T"/nodeB
 for s in 2 4; do mkdir -p "$H/evals/step-$s"; echo w > "$H/evals/step-$s/model-00001-of-00001.safetensors"; echo "$s" > "$H/evals/step-$s/READY"; done
