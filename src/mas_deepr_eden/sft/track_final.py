@@ -100,12 +100,17 @@ def step_of(path: Path) -> int | None:
     return int(tail) if path.name.startswith("step-") and tail.isdigit() else None
 
 
-def exports(run_dir: Path) -> list[Path]:
-    """READY exports with weights, step > 0, by step."""
+def exports(run_dir: Path, *, with_pruned: bool = False) -> list[Path]:
+    """READY exports with weights, step > 0, by step; ``with_pruned`` adds the
+    tracked exports whose weights were deleted later (WEIGHTS_PRUNED,
+    prune_exports.py), so their rows stay in TRACKING.tsv."""
     out = []
     for d in (run_dir / "evals").glob("step-*"):
         s = step_of(d)
-        if s and (d / "READY").exists() and any(d.glob("*.safetensors")):
+        if not s:
+            continue
+        live = (d / "READY").exists() and any(d.glob("*.safetensors"))
+        if live or (with_pruned and (d / "WEIGHTS_PRUNED").exists()):
             out.append((s, d))
     return [d for _, d in sorted(out)]
 
@@ -157,7 +162,7 @@ def summary(
             sc = model_scores(root, ids)
             if sc:
                 rows.append({"label": label, "step": None, **sc, "mean": mean5(sc)})
-    for d in exports(run_dir):
+    for d in exports(run_dir, with_pruned=True):
         sc = model_scores(d / "track", ids)
         rows.append({"label": d.name, "step": step_of(d), **sc, "mean": mean5(sc)})
     head = ["label", "step", *BENCHES, "mean"]

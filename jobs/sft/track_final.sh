@@ -109,4 +109,10 @@ fi
 if [ "${PRUNE_RESUME:-0}" = 1 ]; then  # user OK 12-29: home quota for the GRPO backup copy
   REPO=$REPO bash "$SRC/jobs/sft/prune_sft_resume.sh" "$RUN_DIR" "$REPO" || log "resume checkpoint kept"
 fi
+if [ "${PRUNE_EXPORTS:-0}" = 1 ]; then  # user OK 12-29 (A): unchosen exports, on HF + tracked
+  py=python3
+  [ -x "${UV_PROJECT_ENVIRONMENT:-/nonexistent}/bin/python" ] && py=$UV_PROJECT_ENVIRONMENT/bin/python
+  (cd "$REPO" && PYTHONPATH="$SRC/src" "$py" -m mas_deepr_eden.sft.prune_exports \
+    --run-dir "$RUN_DIR" --repo "$REPO") || log "export prune warning (weights kept)"
+fi
 exit 0
