@@ -9,6 +9,10 @@
 #
 #   RUN / RUN_DIR      run name / dir (default runs/sft/$RUN; GRPO: runs/grpo/<run>)
 #   TASK_PROFILE       the student's profile (serving, thinking, sampling)
+#   GATE_FILE          touched at the end of any attempt that isn't a stop (75)
+#   PRUNE_RESUME=node  first: home copy of the resume checkpoint removed when this
+#                      node holds it (prune_sft_resume.sh KEEP_ON_NODE=1); =1 at
+#                      the end: deleted after FINAL_MODEL. PRUNE_EXPORTS=1 likewise
 #   TRACK_ONLY=epoch-1 while training runs: only the export named by the marker
 #                      evals/epoch-1 (its step); then evals/TRACKED-epoch-1
 #                      (task requires evals/epoch-1, done marker TRACKED-epoch-1)
@@ -21,6 +25,13 @@ SRC=${SRC:-${CODE:-$HOME/mas-deepr-eden}}
 unset CODE_REV
 . "$SRC/jobs/sft/_common.sh"
 abs() { case "$1" in /*) echo "$1" ;; *) echo "$REPO/$1" ;; esac; }
+# GATE_FILE (repo-relative): touched when an attempt ends with anything but 75
+# (done or failed). GRPO stage 2 requires stage 1's gate (user 12-30: stage-1
+# tracking + SFT final evals between the stages; a failed eval never blocks it)
+if [ -n "${GATE_FILE:-}" ]; then
+  GATE=$(abs "$GATE_FILE")
+  trap 'rc=$?; [ "$rc" = 75 ] || { mkdir -p "$(dirname "$GATE")" && touch "$GATE"; }' EXIT
+fi
 PROFILE=${MODEL_PROFILE:-${TASK_PROFILE:-}}
 [ -n "$PROFILE" ] || { echo "track_final: TASK_PROFILE required"; exit 2; }
 RUN=${RUN:-qwen3-8b-think}
@@ -54,6 +65,10 @@ finish() {  # summary (+ W&B), EVALS_DONE, FINAL_MODEL
     || log "summary warning"
 }
 
+if [ "${PRUNE_RESUME:-0}" = node ] && [ -z "$ONLY" ]; then  # user 12-30: first, on the node SFT ran on
+  KEEP_ON_NODE=1 REPO=$REPO bash "$SRC/jobs/sft/prune_sft_resume.sh" "$RUN_DIR" "$REPO" \
+    || log "home copy of the resume checkpoint kept (see events.log)"
+fi
 mapfile -t TODO < <(todo)
 if [ ${#TODO[@]} -gt 0 ]; then
   [ -s "$SETS/manifest.json" ] || (cd "$REPO" && umask 077 && python3 "$TF" build-sets \
@@ -105,5 +120,14 @@ if [ "${SELECT_FINAL:-0}" = 1 ]; then  # user decision 2026-12-28 #5
     --epoch "${SELECT_EPOCH:-3}" > "$LOCAL/select_final.json"; S=$?
   log "select_final rc=$S $(head -c 600 "$LOCAL/select_final.json")"
   [ "$S" -eq 0 ] || log "FINAL_MODEL not written: needs a human (final evals wait on it)"
+fi
+if [ "${PRUNE_RESUME:-0}" = 1 ]; then  # user OK 12-29: home quota for the GRPO backup copy
+  REPO=$REPO bash "$SRC/jobs/sft/prune_sft_resume.sh" "$RUN_DIR" "$REPO" || log "resume checkpoint kept"
+fi
+if [ "${PRUNE_EXPORTS:-0}" = 1 ]; then  # user OK 12-29 (A): unchosen exports, on HF + tracked
+  py=python3
+  [ -x "${UV_PROJECT_ENVIRONMENT:-/nonexistent}/bin/python" ] && py=$UV_PROJECT_ENVIRONMENT/bin/python
+  (cd "$REPO" && PYTHONPATH="$SRC/src" "$py" -m mas_deepr_eden.sft.prune_exports \
+    --run-dir "$RUN_DIR" --repo "$REPO") || log "export prune warning (weights kept)"
 fi
 exit 0

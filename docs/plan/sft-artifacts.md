@@ -3,7 +3,7 @@
 Three copies of everything that matters:
 
 - **Eden:** the working copy, `~/mas-deepr-eden`. Home is Lustre: fast, but it has failed twice.
-- **HF dataset:** private, `razantsaumaksim/mas-deepr-eden-runs`. `jobs/sft/backup_artifacts.sh` pushes to it at the end of every training/eval job, and by hand.
+- **HF dataset:** private, `mas-deepr/mas-deepr-eden-runs`. `jobs/sft/backup_artifacts.sh` pushes to it at the end of every training/eval job, and by hand.
 - **Mac snapshot:** `jobs/backup_runs.sh`, everything except weights.
 
 Model weights live in the HF model repos (`sft-<run>`, one revision per exported step) and on Eden under `runs/sft/<run>/evals/step-N/`. W&B holds the curves. The files hold the numbers to cite.
