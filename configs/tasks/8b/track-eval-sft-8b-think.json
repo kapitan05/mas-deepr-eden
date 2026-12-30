@@ -10,8 +10,8 @@
     "POLICY_HF_HOME": "local",
     "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub",
     "SELECT_FINAL": "1",
-    "PRUNE_RESUME": "1",
-    "PRUNE_EXPORTS": "1"
+    "PRUNE_RESUME": "node",
+    "PRUNE_EXPORTS": "0"
   },
   "requires": [
     "runs/sft/qwen3-8b-think/TRAIN_DONE"
@@ -22,5 +22,5 @@
   "min_left_min": 120,
   "min_tmp_gb": 90,
   "cooldown_min": 5,
-  "note": "User 2026-12-28: tracking evals on the final benchmarks (FRAMES 100, ResearchQA 100, HealthBench 100, SimpleQA 100, SQAv2 100; no in-domain set: ~100% on it) of every 8B-think export not yet tracked (epochs 1/3 have their own tasks, so mostly the final step), one per GPU; base/teacher rows from their final results; evals/TRACKING.tsv + W&B track/*. SELECT_FINAL=1 (decision #5): FINAL_MODEL = better of epoch 3 and the final step (mean of the 5 subset scores; tie -> final), which starts the 5 final SFT evals. PRUNE_RESUME=1 (user OK 12-29): once FINAL_MODEL is READY, delete runs/sft/qwen3-8b-think/resume (107 GB) so GRPO has home quota for its backup copy. PRUNE_EXPORTS=1 (user OK 12-29, A): then delete the weights of the unchosen exports (epoch 1, loser of epoch 3/final) once on HF, tracked and named by no open task; track/ results kept."
+  "note": "User 2026-12-28: tracking evals on the final benchmarks (FRAMES 100, ResearchQA 100, HealthBench 100, SimpleQA 100, SQAv2 100; no in-domain set: ~100% on it) of every 8B-think export not yet tracked (epochs 1/3 have their own tasks, so mostly the final step), one per GPU; base/teacher rows from their final results; evals/TRACKING.tsv + W&B track/*. SELECT_FINAL=1 (decision #5): FINAL_MODEL = better of epoch 3 and the final step (mean of the 5 subset scores; tie -> final), which starts the 5 final SFT evals. PRUNE_RESUME=1 (user OK 12-29): once FINAL_MODEL is READY, delete runs/sft/qwen3-8b-think/resume (107 GB) so GRPO has home quota for its backup copy. PRUNE_EXPORTS=1 (user OK 12-29, A): then delete the weights of the unchosen exports (epoch 1, loser of epoch 3/final) once on HF, tracked and named by no open task; track/ results kept. | 12-30 user: no automatic deletion; unchosen exports kept until the user confirms; resume ckpt: PRUNE_RESUME=node removes only the home copy once this node holds it (kept on the node until DELETE_OK; then prune by hand)."
 }
