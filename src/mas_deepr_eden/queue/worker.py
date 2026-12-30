@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import json
 import os
 import re
@@ -211,6 +212,8 @@ class Worker:
         self.stopping = False
         self.stop_reason = ""
         self.lane_no = 0
+        self.w4_job = role == "lane"  # lane 1 of a split W4 job; run_w4 sets lane 0
+        self.reserved_note: str | None = None  # last W4-reserve event (no repeats)
         self.reported_errors: set[str] = set()
         signal.signal(signal.SIGUSR1, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
@@ -538,7 +541,37 @@ class Worker:
         hold = self.f("IDLE_HOLD_MIN")
         if not release and hold != 0 and any(self.waiting(tasks, k) for k in kinds):
             limit = float("inf") if hold < 0 else max(limit, hold)
+        if self.w4_reserved(tasks) is not None:  # GRPO W4 work goes on: hold
+            if hold < 0:
+                limit = float("inf")
+            else:
+                limit = max(limit, hold or self.f("GRACE_MIN"))
         return limit
+
+    def w4_reserved(self, tasks: dict[str, Task]) -> list[str] | None:
+        """Patterns the lanes of this W4 job may start now; None: any task.
+        See W4_ONLY_FOR in board.DEFAULT_CONFIG."""
+        only = _csv(self.cfg.get("W4_ONLY_FOR", ""))
+        if not self.w4_job or not only:
+            return None
+        allow = _csv(self.cfg.get("W4_LANE_ALLOW", ""))
+
+        def match(tid: str, pats: list[str]) -> bool:
+            return any(fnmatch.fnmatchcase(tid, p) for p in pats)
+
+        st = self.b.statuses(tasks)
+        mine = [st[i][0] for i in tasks if match(i, only)]
+        guard = [st[i][0] for i in tasks if match(i, only) or match(i, allow)]
+        if all(s in ("done", "cancelled") for s in mine) or "parked" in guard:
+            note = "W4 reserve off: GRPO tasks done or one parked, lanes take any task"
+            out = None
+        else:
+            note = f"W4 reserved for GRPO: lanes start only {','.join(allow) or '-'}"
+            out = allow
+        if note != self.reserved_note:
+            self.reserved_note = note
+            self.event(note)
+        return out
 
     def w4_waiting(self) -> bool:
         try:
@@ -691,9 +724,15 @@ class Worker:
             if ln.merge_task is not None:
                 self.yield_runs(ln.runs, ln.merge_task)
                 no_new = True
-        if not no_new:
+        allow = self.w4_reserved(tasks)
+        if not no_new and allow is None:
             self.maybe_yield(ln.runs, tasks, ln.kind, ln.free, ln.total)
-        skip: set[str] = set()
+        skip = {
+            x.id
+            for x in tasks.values()
+            if allow is not None
+            and not any(fnmatch.fnmatchcase(x.id, p) for p in allow)
+        }
         while not no_new and not (ln.kind == "CPU" and ln.runs):
             ctx = LaneCtx(
                 ln.kind,
@@ -953,6 +992,7 @@ class Worker:
         return True
 
     def run_w4(self, gpus: list[str]) -> None:
+        self.w4_job = True
         nodes = expand_nodelist(os.environ.get("SLURM_JOB_NODELIST", self.node))
         if len(nodes) < 2:
             self.event(f"W4 job but nodelist {nodes}: single lane")
