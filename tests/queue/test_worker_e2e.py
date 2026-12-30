@@ -668,3 +668,97 @@ def test_w4_waiting_flag_releases_held_lanes(board: Board) -> None:
     p = start(board, "603")
     wait(p, board, timeout=40)
     assert time.time() - t0 < 30
+
+
+EV_WHEN_CMD = (
+    "if [ -f {o}/big.1 ]; then echo after; else echo before; fi > {o}/{id}.when"
+)
+
+
+def test_w4_reserved_for_grpo_lanes_run_only_allowed(
+    board: Board, keeper_env: dict[str, str]
+) -> None:
+    """W4_ONLY_FOR (user 12-30): while the W4 task is unfinished, the split
+    lanes start only W4_LANE_ALLOW tasks (the prerequisite), never other ready
+    work; once the W4 task is done, the lanes take any task."""
+    write_config(
+        board,
+        W4_ONLY_FOR="big",
+        W4_LANE_ALLOW="pre",
+        IDLE_EXIT_MIN="0.05",
+        GRACE_MIN="0.1",
+    )
+    o = board.repo / "out"
+    _big(board, o, priority=10, requires=["out/go"])
+    add_task(board, id="pre", shape="W2", priority=20, cmd=f"sleep 3; touch {o}/go")
+    add_task(
+        board, id="ev", shape="W2", priority=5, cmd=EV_WHEN_CMD.format(o=o, id="ev")
+    )
+    add_task(
+        board, id="ev1", shape="W1", priority=4, cmd=EV_WHEN_CMD.format(o=o, id="ev1")
+    )
+    p = _w4_worker(board, keeper_env)
+    wait(p, board, timeout=150)
+    assert all(status(board, x) == "done" for x in ("pre", "big", "ev", "ev1"))
+    assert (o / "ev.when").read_text().strip() == "after"
+    assert (o / "ev1.when").read_text().strip() == "after"
+    ev = "\n".join(board.tail_events(120))
+    assert "W4 reserved for GRPO: lanes start only pre" in ev
+    assert "W4 reserve off" in ev
+
+
+def test_w4_reserved_lanes_hold_while_w4_task_waits(
+    board: Board, keeper_env: dict[str, str]
+) -> None:
+    """Reserved and nothing allowed to run: the lanes hold (GRACE_MIN, not
+    IDLE_EXIT_MIN) and do not start other work until the W4 task can run."""
+    write_config(board, W4_ONLY_FOR="big", IDLE_EXIT_MIN="0.05", GRACE_MIN="1.5")
+    o = board.repo / "out"
+    _big(board, o, priority=10, requires=["out/go"])
+    add_task(
+        board, id="ev", shape="W2", priority=5, cmd=EV_WHEN_CMD.format(o=o, id="ev")
+    )
+    p = _w4_worker(board, keeper_env)
+    time.sleep(8)  # well past IDLE_EXIT_MIN (3 s)
+    assert p.poll() is None and status(board, "ev") == "ready"
+    (o / "go").touch()
+    wait(p, board, timeout=150)
+    assert status(board, "big") == "done" and status(board, "ev") == "done"
+    assert (o / "ev.when").read_text().strip() == "after"
+
+
+def test_w4_reserve_off_while_w4_task_parked_then_merge_back(
+    board: Board, keeper_env: dict[str, str]
+) -> None:
+    """The W4 task fails and parks (fix pending): the lanes run other work so
+    the job stays alive; the released task merges back over lower priority."""
+    write_config(board, W4_ONLY_FOR="big", IDLE_EXIT_MIN="0.05", GRACE_MIN="1.5")
+    o = board.repo / "out"
+    _big(
+        board,
+        o,
+        priority=10,
+        retries=0,
+        cmd=f"test -f {o}/fixed || exit 1; "
+        f'echo "$TASK_NODE_RANK $TASK_NNODES" > {o}/big.$TASK_NODE_RANK',
+    )
+    add_task(
+        board,
+        id="w2a",
+        shape="W2",
+        priority=5,
+        cooldown_min=0,
+        done_marker="out/w2a.done",
+        cmd=W4_WAITER_CMD.format(o=o, id="w2a"),
+    )
+    p = _w4_worker(board, keeper_env)
+    until(lambda: status(board, "big") == "parked", timeout=90)
+    until(lambda: status(board, "w2a") == "running", timeout=60)
+    (o / "fixed").touch()
+    assert cli.main(["--board", str(board.root), "release", "big"]) == 0
+    wait(p, board, timeout=150)
+    assert status(board, "big") == "done" and status(board, "w2a") == "done"
+    assert (o / "w2a.yielded").read_text().count("y") == 1
+    ev = "\n".join(board.tail_events(120))
+    assert "W4 reserve off" in ev
+    assert "W4 task big ready: lanes stop 1 task(s), merge back" in ev

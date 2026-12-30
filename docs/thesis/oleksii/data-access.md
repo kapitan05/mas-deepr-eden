@@ -20,6 +20,6 @@
 |---|---|---|
 | [GitHub: agents](https://github.com/kapitan05/mas-deepr), [GitHub: training](https://github.com/kapitan05/mas-deepr-eden) | code | everybody |
 | [W&B](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden) | live training curves, benchmark scores | you, after you accept the invite in your email |
-| [HF ours](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs) | full text of all runs, SFT training set | only Maksim for now. Make a free Hugging Face account and send Maksim the user name |
+| [HF ours](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs) | full text of all runs, SFT training set | you, after you accept the invite to the organization `mas-deepr` |
 | [HF DR-Tulu](https://huggingface.co/rl-research/DR-Tulu-8B-results) | their answers and grades | everybody |
 | [SQAv2 questions](https://huggingface.co/datasets/allenai/asta-bench) | restricted benchmark | you, after you accept the terms on that page |

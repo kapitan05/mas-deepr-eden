@@ -97,7 +97,7 @@ mas-deepr multi-agent system (Manager → Browser → Synthesizer, hermes tool c
   - Eval weights (8 GB) go to `runs/sft/<run>/evals/step-N` + private HF model repo `razantsaumaksim/sft-<run>`.
   - Resume: `sbatch -w <same node>` for the node copy; otherwise the job restores the home copy.
 - **Backups:**
-  - HF private dataset `razantsaumaksim/mas-deepr-eden-runs`: generation pushes every 30 min. `HF_TOKEN` + `HF_BACKUP_REPO` are in Eden `.env`. HF free plan = 100 GB private.
+  - HF private dataset `mas-deepr/mas-deepr-eden-runs`: generation pushes every 30 min. `HF_TOKEN` + `HF_BACKUP_REPO` are in Eden `.env`. HF free plan = 100 GB private.
   - Mac `~/eden-backups/mas-deepr-eden/` (`jobs/backup_runs.sh`; `JOB=<id>` pulls a running job's node-local out via `srun --jobid --overlap`).
   - Direct ssh to compute nodes is refused.
 - Cluster: stud-2/3 have 2× RTX PRO 6000 96 GB each. stud-1 is CPU only (drained 2026-12-22). 1-day job limit. Never use the 08-dyp account. The other users' 1-GPU jobs are ahead in the queue.
