@@ -30,7 +30,7 @@ import markdown  # type: ignore[import-untyped]
 Row = dict[str, Any]
 Link = tuple[str, str]
 
-HF = "https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs"
+HF = "https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs"
 WANDB = "https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden"
 DRTULU_HF = "https://huggingface.co/rl-research/DR-Tulu-8B-results"
 PAPER: Link = ("DR-Tulu paper", "https://arxiv.org/abs/2511.19399")

@@ -33,7 +33,7 @@
 
 ![data_filter_by_source](../figures/qwen3-8b-think/data_filter_by_source.png)
 
-**Ready.** Raw data: [every question (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/blob/main/gen/v3-think/every-question.csv), [every question (local)](../../../runs/thesis/cache/gen/v3-think/every-question.csv), [counts (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/blob/main/gen/v3-think/report/filter_report.json), [counts (local)](../../../runs/thesis/cache/gen/v3-think/report/filter_report.json).
+**Ready.** Raw data: [every question (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/blob/main/gen/v3-think/every-question.csv), [every question (local)](../../../runs/thesis/cache/gen/v3-think/every-question.csv), [counts (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/blob/main/gen/v3-think/report/filter_report.json), [counts (local)](../../../runs/thesis/cache/gen/v3-think/report/filter_report.json).
 
 ### Chapter 5. Table: SFT data before and after the filter
 
@@ -45,7 +45,7 @@
 | Synthesizer rows (final answers) | 8,547 | 4,345 | 51% |
 | all rows | 41,270 | 27,641 | 67% |
 
-**Ready.** Raw data: [counts (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/blob/main/gen/v3-think/filtered.stats.json), [counts (local)](../../../runs/thesis/cache/gen/v3-think/filtered.stats.json), [teacher runs (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/gen/v3-think), [extra long questions (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/gen/v3-think-restlong), [final training set (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/data/sft-8b-think).
+**Ready.** Raw data: [counts (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/blob/main/gen/v3-think/filtered.stats.json), [counts (local)](../../../runs/thesis/cache/gen/v3-think/filtered.stats.json), [teacher runs (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/gen/v3-think), [extra long questions (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/gen/v3-think-restlong), [final training set (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/data/sft-8b-think).
 
 ### Chapter 5. Plot: SFT training and validation loss
 
@@ -180,19 +180,19 @@
 | PopQA, TyDi QA | short | 504 | 424 | 84% | 2.7 | 2,971 | 1,031 |
 | MuSiQue | short | 733 | 461 | 63% | 3.9 | 4,541 | 1,186 |
 
-**Ready.** Raw data: [every question (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/blob/main/gen/v3-think/every-question.csv), [every question (local)](../../../runs/thesis/cache/gen/v3-think/every-question.csv).
+**Ready.** Raw data: [every question (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/blob/main/gen/v3-think/every-question.csv), [every question (local)](../../../runs/thesis/cache/gen/v3-think/every-question.csv).
 
 ### Plot: why rows were dropped
 
 ![data_record_rejects](../figures/qwen3-8b-think/data_record_rejects.png)
 
-**Ready.** Raw data: [counts (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/blob/main/gen/v3-think/report/filter_report.json), [counts (local)](../../../runs/thesis/cache/gen/v3-think/report/filter_report.json).
+**Ready.** Raw data: [counts (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/blob/main/gen/v3-think/report/filter_report.json), [counts (local)](../../../runs/thesis/cache/gen/v3-think/report/filter_report.json).
 
 ### Plot: row length by agent
 
 ![data_tokens_by_role](../figures/qwen3-8b-think/data_tokens_by_role.png)
 
-**Ready.** Raw data: [training set numbers (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/blob/main/data/sft-8b-think/dataset_stats.json), [training set numbers (local)](../../../runs/thesis/cache/data/sft-8b-think/dataset_stats.json).
+**Ready.** Raw data: [training set numbers (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/blob/main/data/sft-8b-think/dataset_stats.json), [training set numbers (local)](../../../runs/thesis/cache/data/sft-8b-think/dataset_stats.json).
 
 ### Plot: small tests during SFT
 
@@ -267,7 +267,7 @@
 | gemini-3.5-flash-lite | 87.5% | 0.80 | 0.86 | 0.75 | $0.058 |
 | GPT-4.1-mini | | | | 0.77 | |
 
-**Ready.** Raw data: [description](judge-test.md), [our test (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/judge-test), [their grades, ResearchQA](https://huggingface.co/rl-research/DR-Tulu-8B-results/blob/main/25505-researchqa-final_run-reader-max-tool-calls-10-s2_eval_results.json).
+**Ready.** Raw data: [description](judge-test.md), [our test (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/judge-test), [their grades, ResearchQA](https://huggingface.co/rl-research/DR-Tulu-8B-results/blob/main/25505-researchqa-final_run-reader-max-tool-calls-10-s2_eval_results.json).
 
 ### Text: prompts of the three agents
 
@@ -275,12 +275,12 @@
 
 ### Text: example runs
 
-**Not chosen yet.** Raw data: [sample of teacher runs (local)](../../../runs/thesis/traces.html), [all teacher runs (HF)](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/gen/v3-think).
+**Not chosen yet.** Raw data: [sample of teacher runs (local)](../../../runs/thesis/traces.html), [all teacher runs (HF)](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/gen/v3-think).
 
 ## Raw scores
 
 |  | FRAMES | SimpleQA | ResearchQA | HealthBench | SQAv2 | W&B |
 |---|---|---|---|---|---|---|
-| Base Qwen3-8B | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/frames), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/sqav2), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-base-qwen3-8b-think) |
-| Teacher Qwen3-235B | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/frames), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/healthbench/per_question.jsonl) | pending | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-teacher-qwen3-235b-think) |
-| DR-Tulu-8B, our judge | not published | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/simpleqa), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/research_qa), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/healthbench), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/razantsaumaksim/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/sqav2), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-dr-tulu-8b-published) |
+| Base Qwen3-8B | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/frames), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/sqav2), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-base-qwen3-8b-think) |
+| Teacher Qwen3-235B | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/frames), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/healthbench/per_question.jsonl) | pending | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-teacher-qwen3-235b-think) |
+| DR-Tulu-8B, our judge | not published | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/simpleqa), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/research_qa), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/healthbench), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/sqav2), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-dr-tulu-8b-published) |
