@@ -524,8 +524,17 @@ grpo_home_room() {  # home quota: resume copies of OTHER finished GRPO runs (DON
 
 grpo_node_room() {  # grpo_node_room MEMORY_MODE
   case "$1" in fsdp2|fsdp2_offload) ;; *) return 0 ;; esac
-  local need base d n
-  need=${GRPO_TMP_NEED_GB:-$(( (${GRPO_SAVE_TOTAL_LIMIT:-2} + 1) * ${GRPO_CKPT_GB:-110} + 10 ))}
+  local need base d n lim have=0 c
+  # peak: save_total_limit checkpoints + the one being written (+ an eval
+  # snapshot, 16 GB). This run's own complete checkpoints already on the node
+  # count toward it (TRL rotates them): 12-31, a resume on stud-3 (139 GB free,
+  # 1 checkpoint there, SFT checkpoint kept) asked for 230 GB and would fail.
+  lim=${GRPO_SAVE_TOTAL_LIMIT:-2}
+  for c in "$NODE_OUT"/checkpoint-*/; do
+    [ -f "$c/trainer_state.json" ] && have=$((have + 1))
+  done
+  [ "$have" -gt "$lim" ] && have=$lim
+  need=${GRPO_TMP_NEED_GB:-$(( (lim + 1 - have) * ${GRPO_CKPT_GB:-110} + ${GRPO_TMP_MARGIN_GB:-20} ))}
   [ "$need" -gt 0 ] || return 0
   base=${GRPO_NODE_BASE:-/tmp/$USER-grpo}
   if [ "$(dirname "$NODE_OUT")" = "$base" ]; then
