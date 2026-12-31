@@ -522,6 +522,17 @@ grpo_home_room() {  # home quota: resume copies of OTHER finished GRPO runs (DON
   done
 }
 
+learner_stop_75() {  # learner_stop_75 LOG: 0 when the learner stopped on request and
+  # torchrun's failure report lists exit 75 (+ only SIGTERM -15: torchrun ends the
+  # other ranks once the first exits non-zero); torchrun maps that to rc 1.
+  # Resume reads only complete checkpoints, so a cut save cannot be resumed.
+  local log=$1 codes
+  [ -f "$log" ] && grep -q "^GRPO stopped on request at step" "$log" || return 1
+  codes=$(grep -oE "exitcode +: +-?[0-9]+" "$log" | grep -oE -- "-?[0-9]+$" | sort -u | tr '\n' ' ')
+  case " $codes" in *" 75 "*) ;; *) return 1 ;; esac
+  [ -z "$(printf '%s\n' $codes | grep -vxE -- '75|-15')" ]
+}
+
 grpo_node_room() {  # grpo_node_room MEMORY_MODE
   case "$1" in fsdp2|fsdp2_offload) ;; *) return 0 ;; esac
   local need base d n lim have=0 c

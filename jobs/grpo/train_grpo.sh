@@ -275,6 +275,12 @@ while [ -z "$rc" ]; do
   fi
 done
 [ -e "$RDV/vllm_died" ] && { VLLM_DIED=1; tail -30 "$LOGP-vllm.log"; }
+# accelerate launch (torchrun) reports a rank's exit 75 (stopped on request, saved)
+# as ChildFailedError rc 1 (12-31: a requested stop at step 69 became "retry")
+if [ "$rc" != 0 ] && [ "$rc" != 75 ] && learner_stop_75 "$LOGP-learner.log"; then
+  say "learner rc=$rc: torchrun wrapped a requested stop (every failed rank exit 75): 75"
+  rc=75
+fi
 grep -E "^GRPO " "$LOGP-learner.log" | cut -c1-400
 [ "$rc" = 0 ] || [ "$rc" = 75 ] || { grep -v -i warn "$LOGP-learner.log" | tail -40 | cut -c1-300; }
 kill "$MIRROR_PID" 2>/dev/null; wait "$MIRROR_PID" 2>/dev/null
