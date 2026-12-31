@@ -736,3 +736,34 @@ def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def apply_learning_rate(optimizer: Any, scheduler: Any, lr: float) -> list[float]:
+    """Set the configured learning rate after a resume; returns the old base
+    rates ([] = nothing changed).
+
+    HF Trainer restores ``optimizer.pt`` + ``scheduler.pt`` on resume, and the
+    scheduler's ``base_lrs`` then win over ``args.learning_rate``: a changed
+    ``GRPO_LEARNING_RATE`` would be silently ignored (user 12-31: 5e-7 -> 1e-6
+    mid stage 1). Each base rate becomes ``lr``; each group's current rate
+    keeps its schedule factor (constant: 1). Works on accelerate's wrappers
+    (``AcceleratedOptimizer.param_groups``, ``AcceleratedScheduler.scheduler``).
+    Call on every rank: each holds its own optimizer shard.
+    """
+    sched = getattr(scheduler, "scheduler", scheduler)
+    groups = optimizer.param_groups
+    bases = list(getattr(sched, "base_lrs", None) or [g["lr"] for g in groups])
+    if len(bases) != len(groups):
+        raise ValueError(f"{len(bases)} scheduler base rates, {len(groups)} groups")
+    if all(math.isclose(b, lr, rel_tol=1e-9) for b in bases):
+        return []
+    for g, b in zip(groups, bases, strict=True):
+        factor = g["lr"] / b if b > 0 else 1.0
+        g["lr"] = lr * factor
+        if "initial_lr" in g:
+            g["initial_lr"] = lr
+    if hasattr(sched, "base_lrs"):
+        sched.base_lrs = [lr] * len(groups)
+    if hasattr(sched, "_last_lr"):
+        sched._last_lr = [g["lr"] for g in groups]
+    return bases

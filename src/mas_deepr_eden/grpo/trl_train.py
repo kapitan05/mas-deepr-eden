@@ -49,6 +49,7 @@ from mas_deepr_eden.grpo.runner_core import (
     MasReward,
     RolloutHealth,
     RunnerConfig,
+    apply_learning_rate,
     async_grpo_kwargs,
     completion_message,
     cost_capped,
@@ -213,6 +214,31 @@ class StopFileCallback(TrainerCallback):
             control.should_training_stop = True
             if self.save:
                 control.should_save = True
+
+
+class LrOverrideCallback(TrainerCallback):
+    """The configured learning rate wins over the one a resumed checkpoint
+    brings back (HF Trainer loads optimizer + scheduler state before
+    ``on_train_begin``); the change is printed and logged to lr_changes.jsonl."""
+
+    def __init__(self, trainer_ref: list[Any], lr: float, out_dir: Path) -> None:
+        self.trainer_ref = trainer_ref
+        self.lr = lr
+        self.out_dir = out_dir
+
+    def on_train_begin(self, args: Any, state: Any, control: Any, **_: Any) -> None:
+        tr = self.trainer_ref[0]
+        old = apply_learning_rate(tr.optimizer, tr.lr_scheduler, self.lr)
+        if old and state.is_world_process_zero:
+            rec = {
+                "t": round(time.time(), 1),
+                "step": int(state.global_step),
+                "old": old,
+                "new": self.lr,
+            }
+            print("GRPO learning rate override " + json.dumps(rec), flush=True)
+            with (self.out_dir / "lr_changes.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
 
 
 class JsonlLogCallback(TrainerCallback):
@@ -431,6 +457,7 @@ def main() -> int:
         "callbacks": [
             # first: before TRL's own train-begin callback starts the rollouts
             SegmentStartCallback(trainer_ref, seg_step, seg_prompt),
+            LrOverrideCallback(trainer_ref, cfg.learning_rate, cfg.out_dir),
             stop_cb,
             JsonlLogCallback(cfg.out_dir, cfg.max_steps),
             EvalExportCallback(

@@ -206,7 +206,7 @@ fi
 grpo_run_lock || fail "run lock held by another job"
 grpo_restore_state || fail "state restore"
 # extra append-only files grpo_lib does not carry: never let a shorter node copy win
-EXTRA_FILES=(groups.jsonl health.jsonl telemetry.jsonl)
+EXTRA_FILES=(groups.jsonl health.jsonl telemetry.jsonl lr_changes.jsonl)
 for f in "${EXTRA_FILES[@]}"; do
   if [ -s "$HOME_OUT/$f" ] && [ "$(_grpo_line_count "$HOME_OUT/$f")" -gt "$(_grpo_line_count "$NODE_OUT/$f")" ]; then
     cp "$HOME_OUT/$f" "$NODE_OUT/$f"
