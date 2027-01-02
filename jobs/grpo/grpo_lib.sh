@@ -67,6 +67,18 @@ _grpo_file_step() {  # read integer step from <file>.step (else 0)
   echo "${v:-0}"
 }
 
+_grpo_status_updated() {  # integer "updated" epoch seconds from status.json (else 0)
+  [ -s "$1" ] || { echo 0; return 0; }
+  local py_bin=${GRPO_PY:-python3}
+  "$py_bin" - "$1" <<'PY' 2>/dev/null || echo 0
+import json, sys
+try:
+    print(max(0, int(float(json.load(open(sys.argv[1], encoding="utf-8")).get("updated", 0)))))
+except Exception:
+    print(0)
+PY
+}
+
 _grpo_status_step() {  # read integer step from status.json (else 0)
   [ -s "$1" ] || { echo 0; return 0; }
   local py_bin=${GRPO_PY:-python3}
@@ -643,7 +655,10 @@ grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
     local n_st h_st
     n_st=$(_grpo_status_step "$NODE_OUT/status.json")
     h_st=$(_grpo_status_step "$HOME_OUT/status.json")
-    if [ "$n_st" -ge "$h_st" ]; then
+    # after a resume from an older checkpoint the node step is below home's stale
+    # step: a newer "updated" (written by this run's trainer) still wins
+    if [ "$n_st" -ge "$h_st" ] || \
+       [ "$(_grpo_status_updated "$NODE_OUT/status.json")" -gt "$(_grpo_status_updated "$HOME_OUT/status.json")" ]; then
       _grpo_timeout 180 rsync -aI "$NODE_OUT/status.json" "$HOME_OUT/status.json" 2>/dev/null || true
     fi
   fi
