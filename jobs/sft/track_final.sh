@@ -18,7 +18,8 @@
 #                      (task requires evals/epoch-1, done marker TRACKED-epoch-1)
 #   (unset)            after TRAIN_DONE / DONE: every export, then TRACKING.tsv,
 #                      evals/EVALS_DONE and, with SELECT_FINAL=1, FINAL_MODEL
-#                      (select_final.py: better of epoch SELECT_EPOCH and final)
+#                      (select_final.py: better of epoch SELECT_EPOCH and final;
+#                      SELECT_FALLBACK=1: incomplete tracking -> final step, user 12-30)
 # Exit 0 = done, 75 = stopped / more to do, else a failed attempt.
 set -uo pipefail
 SRC=${SRC:-${CODE:-$HOME/mas-deepr-eden}}
@@ -117,7 +118,8 @@ fi
 log "EVALS_DONE: $(tr '\n' ' ' < "$RUN_DIR/evals/TRACKING.tsv" | cut -c1-400)"
 if [ "${SELECT_FINAL:-0}" = 1 ]; then  # user decision 2026-12-28 #5
   python3 "$SRC/src/mas_deepr_eden/sft/select_final.py" --run-dir "$RUN_DIR" --repo "$REPO" \
-    --epoch "${SELECT_EPOCH:-3}" > "$LOCAL/select_final.json"; S=$?
+    --epoch "${SELECT_EPOCH:-3}" ${SELECT_FALLBACK:+--fallback --reason "track_final: tracking incomplete"} \
+    > "$LOCAL/select_final.json"; S=$?
   log "select_final rc=$S $(head -c 600 "$LOCAL/select_final.json")"
   [ "$S" -eq 0 ] || log "FINAL_MODEL not written: needs a human (final evals wait on it)"
 fi

@@ -201,6 +201,7 @@ check "1: status.json final step" python3 -c "import json,sys;sys.exit(0 if json
 check "1: status.json per-role val losses (from trainer_state)" python3 -c "import json,sys;s=json.load(open('$H/status.json'));sys.exit(0 if s['val_step']==30 and set(s['val_losses'])=={'manager','browser','synthesizer'} else 1)"
 check "1: progress.tsv final row has val losses" bash -c "head -1 $H/progress.tsv | grep -q val_losses && tail -1 $H/progress.tsv | grep -q 'manager=' && [ \$(tail -1 $H/progress.tsv | cut -f2) = 30 ]"
 check "1: home copy made, then cleaned at the end" bash -c "grep -q 'home copy of checkpoint' $H/events.log && ! ls -d $H/resume/checkpoint-* 2>/dev/null"
+check "1: node checkpoint kept after TRAIN_DONE (no DELETE_OK)" bash -c "ls -d $T/node/r1/checkpoint-* >/dev/null 2>&1 && grep -q '\"step\": 30' $H/resume/KEPT_ON_NODE && grep -q 'kept on' $H/events.log"
 check "1: constraints frozen" test -s "$H/lf-constraints.txt"
 check "1: events tell the story" bash -c "grep -q 'A/B chose ZeRO z2' $H/events.log && grep -q 'resume test PASSED' $H/events.log && grep -q TRAIN_DONE $H/events.log"
 check "1: trainer log has 2 segments (resume)" python3 -c "

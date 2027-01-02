@@ -22,5 +22,5 @@
   "min_left_min": 120,
   "min_tmp_gb": 90,
   "cooldown_min": 5,
-  "note": "Final benchmarks, the selected 8B-think SFT checkpoint, SQAv2 (100 q). | 12-30 user: prio 74 = below GRPO stage 1 (75, yields to it), equal to stage 2 (74, so a W4 job's lanes finish these before merging back for stage 2)."
+  "note": "Final benchmarks, the selected 8B-think SFT checkpoint, SQAv2 (100 q). | 12-30 user: the 2-node jobs run GRPO only (W4_ONLY_FOR), so these run after GRPO (leftover time of the last W4 job, or 1-GPU jobs); prio 74 < GRPO stages (85/84)."
 }

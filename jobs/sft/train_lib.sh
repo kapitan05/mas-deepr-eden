@@ -637,8 +637,21 @@ train_stage() {
   [ -n "$last" ] && export_ckpt "$NODE_OUT" "$last" || { event "final export failed"; return 1; }
   cp "$NODE_OUT/trainer_state.json" "$HOME_OUT/" 2>/dev/null
   touch "$HOME_OUT/TRAIN_DONE"; event "TRAIN_DONE (final step $last)"
-  # full checkpoints are not needed once the final weights are exported
-  [ -f "$HOME_OUT/evals/step-$last/READY" ] && rm -rf "$HOME_OUT"/resume/checkpoint-* "$NODE_OUT"/checkpoint-*
+  # full checkpoints after the final export: the home copy goes (home quota for
+  # GRPO) once this node holds the final one; the node copy stays until the user
+  # confirms (runs/sft/<run>/DELETE_OK, user 12-30). 12-31: this line used to
+  # delete the node copy too and lost the 8B checkpoint-265.
+  if [ -f "$HOME_OUT/evals/step-$last/READY" ]; then
+    local nc; nc=$(latest "$NODE_OUT")
+    [ "${nc##*-}" = "$last" ] && rm -rf "$HOME_OUT"/resume/checkpoint-*
+    if [ -f "$HOME_OUT/DELETE_OK" ]; then
+      rm -rf "$NODE_OUT"/checkpoint-*; event "node checkpoints removed (DELETE_OK)"
+    elif [ -n "$nc" ]; then
+      printf '{"t": "%s", "host": "%s", "path": "%s", "step": %s, "why": "kept on the node until the user confirms (DELETE_OK, user 12-30)"}\n' \
+        "$(date +%FT%T)" "$(hostname)" "$nc" "${nc##*-}" > "$HOME_OUT/resume/KEPT_ON_NODE"
+      event "checkpoint $(basename "$nc") kept on $(hostname):$nc until the user confirms (DELETE_OK)"
+    fi
+  fi
   return 0
 }
 

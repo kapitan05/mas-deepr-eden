@@ -96,6 +96,20 @@ DEFAULT_CONFIG: dict[str, str] = {
     # STANDBY_TASKS task of higher priority, e.g. "eval,eval-final".
     "YIELD_KINDS": "",
     "W4_WAITING_FRESH_S": "600",  # keeper flag age: an armed W4 job is pending
+    # W4 jobs for GRPO only (user 12-30): while a W4_ONLY_FOR task is unfinished
+    # and no W4_ONLY_FOR / W4_LANE_ALLOW task is parked, the split lanes of a W4
+    # job start only W4_LANE_ALLOW tasks (what the W4 tasks wait on, e.g. the
+    # SFT tracking eval that writes FINAL_MODEL). One parked (fix pending) or
+    # all done: lanes take any task (the job stays alive; a released W4 task
+    # merges back over lower-priority work). Comma-separated fnmatch patterns.
+    "W4_ONLY_FOR": "",
+    "W4_LANE_ALLOW": "",
+    # keeper.final_fallback (user 12-30: never wait for a human): comma-separated
+    # run_dir:task:minutes. run_dir/TRAIN_DONE exists, no FINAL_MODEL, and the
+    # tracking task is parked/cancelled/done, or TRAIN_DONE is older than
+    # minutes -> select_final --fallback (final step = epoch 5 unless both
+    # candidates have all five subsets graded).
+    "FINAL_FALLBACK": "",
 }
 
 
