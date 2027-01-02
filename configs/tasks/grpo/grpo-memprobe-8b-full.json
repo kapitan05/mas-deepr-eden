@@ -1,0 +1,22 @@
+{
+  "id": "grpo-memprobe-8b-full",
+  "cmd": "bash jobs/grpo/mem_probe.sh",
+  "priority": 55,
+  "code_rev": "night/grpo-runner",
+  "shape": "W2",
+  "kind": "grpo-pilot",
+  "profile": "qwen3-8b-think",
+  "retries": 1,
+  "timeout_min": 300,
+  "min_left_min": 120,
+  "min_tmp_gb": 150,
+  "cooldown_min": 10,
+  "env": {
+    "PROBE_CASES": "fsdp2:32768 fsdp2_offload:32768 bnb8bit:32768"
+  },
+  "requires": [
+    "runs/data/rl/rl_prompts_stage1.jsonl"
+  ],
+  "done_marker": "runs/grpo/mem-probe/DONE",
+  "note": "User plan 2026-12-29: does the 8B FULL fine-tuning GRPO learner fit 2 GPUs (= the W4 learner node), with or without CPU offload? TRL's own training path without vLLM (synthetic rollouts at token budget 32768 = longest possible sample), fp32 master weights, production accelerate launch. Per memory mode: 4 steps + checkpoint + resume with weight/optimizer fingerprint check. Results runs/grpo/mem-probe/RESULTS.tsv. Kind grpo-pilot: yields to SFT; finished cases are kept."
+}

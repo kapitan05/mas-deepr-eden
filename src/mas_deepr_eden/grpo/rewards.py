@@ -77,6 +77,8 @@ MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gemini-2.5-flash-lite": (0.10, 0.01, 0.40),
+    # user 2026-12-28: stage-2 judge; no cache discount assumed (cost cap side)
+    "gemini-3.1-flash-lite": (0.25, 0.25, 1.50),
     "gemini-2.5-flash": (0.30, 0.03, 2.50),
 }
 
@@ -89,67 +91,166 @@ _FINAL_ANSWER_RE = re.compile(r"FINAL\s+ANSWER\s*:", re.IGNORECASE)
 # Official DR-Tulu / open-instruct Evolving Rubric Prompts
 # ---------------------------------------------------------------------------
 
+# DR-Tulu RLER (paper fork dr-tulu/rl/open-instruct, search_rewards/utils/
+# rubric_utils.py), copied verbatim. Only change: their scoring string is a
+# plain (not f-) string, so it sends '{{"score": x}}'; we send '{"score": x}'.
 RUBRIC_SCORING_PROMPT = (
     "You will be given a question someone asked (in <question></question> tags) "
     "and the corresponding response (in <response></response> tags) given to them "
-    "by an assistant. You will then be given a specific criterion of the response "
+    "by an assistant.  You will then be given a specific criterion of the response "
     "to evaluate (in <criterion></criterion> tags).\n"
     "Return a score on a scale of 0 to 2 indicating how appropriate the response "
-    "is based on the given criterion (0 = not met, 1 = partially met, 2 = fully met). "
-    "Judge only the specified aspect(s), not any other qualities of the answer. "
+    "is based on the given criterion. Judge only the specified aspect(s), not any "
+    'other qualities of the answer.  Output JSON in the format: {"score": x}.'
+)
+
+# Ours, for negative (weight < 0) rubrics only. DR-Tulu scores them with the
+# prompt above and weight -1. Measured 2026-12-29 with gemini-3.1-flash-lite:
+# that prompt reads a pitfall as "how appropriate" (clean answer -> 2, answer
+# with the pitfall -> 0: 4/4 cases inverted, so weight -1 penalized the clean
+# answer). This wording: 6/6 correct; positives unchanged (verbatim, 3/3).
+NEGATIVE_RUBRIC_SCORING_PROMPT = (
+    "You will be given a question someone asked (in <question></question> tags) "
+    "and the corresponding response (in <response></response> tags) given to them "
+    "by an assistant.  You will then be given a specific pitfall criterion (in "
+    "<criterion></criterion> tags): it describes a mistake or undesirable property "
+    "that a response may have.\n"
+    "Return a score on a scale of 0 to 2 indicating how strongly the response "
+    "exhibits that pitfall (0 = not at all, 1 = partially, 2 = clearly). Judge "
+    "only the specified aspect(s), not any other qualities of the answer.  "
     'Output JSON in the format: {"score": x}.'
 )
 
+# Ours: all criteria of one response in one call (cost: per-criterion calls as
+# in DR-Tulu would be ~$90 for stage 2 vs the $50 cap). Same two scales as the
+# two prompts above; each criterion line carries its polarity tag.
 BATCH_RUBRIC_SCORING_PROMPT = (
-    "You will be given a question (in <question></question> tags), an assistant "
-    "response (in <response></response> tags), and a numbered list of evaluation "
-    "criteria (in <criteria></criteria> tags).\n"
-    "For EACH criterion index, return an integer score on a scale of 0 to 2 "
-    "(0 = criterion not met / negative flaw absent, 1 = partially met, "
-    "2 = criterion fully met / negative flaw clearly exhibited). "
-    "Judge each criterion strictly and independently.\n"
+    "You will be given a question someone asked (in <question></question> tags), "
+    "the corresponding response (in <response></response> tags) given to them by "
+    "an assistant, and a numbered list of criteria (in <criteria></criteria> "
+    "tags). Each criterion is tagged [desired] (a property of a good response) or "
+    "[pitfall] (a mistake or undesirable property a response may have).\n"
+    "For each [desired] criterion, return a score on a scale of 0 to 2 indicating "
+    "how appropriate the response is based on that criterion. For each [pitfall] "
+    "criterion, return a score on a scale of 0 to 2 indicating how strongly the "
+    "response exhibits that pitfall (0 = not at all, 1 = partially, 2 = clearly). "
+    "Judge each criterion independently and only on the specified aspect(s), not "
+    "any other qualities of the answer.\n"
     'Output ONLY valid JSON: {"scores": [{"index": 0, "score": x}, ...]}.'
 )
 
+# DR-Tulu verbatim; sent as the whole user message (no system prompt) followed
+# by "Question: ...\n\nResponses:\nResponse 1:\n...\n\n" and
+# "\n\nExisting Rubrics:\n<json of the active rubrics>".
 INSTANCE_WISE_RUBRIC_GENERATION_PROMPT = (
-    "You are an expert evaluator generating evolving rubrics to assess "
-    "model responses.\n\n"
+    "\n"
+    "You are an expert evaluator generating adaptive rubrics to assess "
+    "model responses.\n"
+    "\n"
     "## Task\n"
-    "Identify the most discriminative criteria that distinguish high-quality "
-    "from low-quality answers. Capture subtle quality differences that existing "
-    "rubrics miss.\n\n"
+    "Identify the most discriminative criteria that distinguish "
+    "high-quality from low-quality answers. Capture subtle quality "
+    "differences that existing rubrics miss.\n"
+    "\n"
+    "## Output Components\n"
+    "- **Description**: Detailed, specific description of what makes a "
+    "response excellent/problematic\n"
+    "- **Title**: Concise abstract label (general, not question-specific)\n"
+    "\n"
     "## Categories\n"
-    "1. **Positive Rubrics**: Excellence indicators distinguishing superior "
-    "responses (weight +1)\n"
-    "2. **Negative Rubrics**: Critical flaws definitively degrading quality "
-    "(weight -1)\n\n"
+    "1. **Positive Rubrics**: Excellence indicators distinguishing "
+    "superior responses\n"
+    "2. **Negative Rubrics**: Critical flaws definitively degrading quality\n"
+    "\n"
     "## Core Guidelines\n"
-    "1. **Discriminative Power**: Focus ONLY on criteria meaningfully separating "
-    "quality levels across the provided responses. Exclude generic criteria "
-    "applying equally to all responses.\n"
-    "2. **Novelty & Non-Redundancy**: Never duplicate overlapping existing "
-    "rubrics. Return empty lists if existing rubrics are already comprehensive.\n"
-    "3. **Avoid Mirror Rubrics**: Never create positive and negative versions "
-    "of the same criterion; pick only the more discriminative direction.\n"
-    "4. **Conservative Negative Rubrics**: Target active mistakes (fabrication, "
-    "contradiction, off-topic filler, unsupported claims), not mere absence of "
-    "excellence.\n"
-    "5. **Quantity**: 1-5 total rubrics (quality over quantity).\n\n"
+    "\n"
+    "### 1. Discriminative Power\n"
+    "- Focus ONLY on criteria meaningfully separating quality levels\n"
+    "- Each rubric must distinguish between otherwise similar responses\n"
+    "- Exclude generic criteria applying equally to all responses\n"
+    "\n"
+    "### 2. Novelty & Non-Redundancy\n"
+    "With existing/ground truth rubrics:\n"
+    "- Never duplicate overlapping rubrics in meaning/scope\n"
+    "- Identify uncovered quality dimensions\n"
+    "- Add granular criteria if existing ones are broad\n"
+    "- Return empty lists if existing rubrics are comprehensive\n"
+    "\n"
+    "### 3. Avoid Mirror Rubrics\n"
+    "Never create positive/negative versions of same criterion:\n"
+    '- ❌ "Provides clear explanations" + "Lacks clear explanations"\n'
+    "- ✅ Choose only the more discriminative direction\n"
+    "\n"
+    "### 4. Conservative Negative Rubrics\n"
+    "- Identify clear failure modes, not absence of excellence\n"
+    "- Response penalized if it exhibits ANY negative rubric behavior\n"
+    "- Focus on active mistakes vs missing features\n"
+    "\n"
+    "## Selection Strategy\n"
+    "\n"
+    "### Quantity: 1-5 total rubrics (fewer high-quality > many generic)\n"
+    "\n"
+    "### Distribution Based on Response Patterns:\n"
+    "- **More positive**: Responses lack sophistication but avoid "
+    "major errors\n"
+    "- **More negative**: Systematic failure patterns present\n"
+    "- **Balanced**: Both excellence gaps and failure modes exist\n"
+    "- **Empty lists**: Existing rubrics already comprehensive\n"
+    "\n"
+    "## Analysis Process\n"
+    "1. Group responses by quality level\n"
+    "2. Find factors separating higher/lower clusters\n"
+    "3. Check if factors covered by existing rubrics\n"
+    "4. Select criteria with highest discriminative value\n"
+    "\n"
     "## Output Format\n"
-    "Return ONLY valid JSON:\n"
     "```json\n"
     "{\n"
     '  "question": "<original question verbatim>",\n'
     '  "positive_rubrics": [\n'
-    '    {"description": "<detailed excellence description>", '
-    '"title": "<concise label>"}\n'
+    '    {"description": "<detailed excellence description>", "title": '
+    '"<abstract label>"}\n'
     "  ],\n"
     '  "negative_rubrics": [\n'
-    '    {"description": "<detailed failure description>", '
-    '"title": "<concise label>"}\n'
+    '    {"description": "<detailed failure description>", "title": '
+    '"<abstract label>"}\n'
     "  ]\n"
     "}\n"
-    "```"
+    "```\n"
+    "\n"
+    "## Examples\n"
+    "\n"
+    "**Positive:**\n"
+    "```json\n"
+    '{"description": "Anticipates and addresses potential edge cases '
+    "or exceptions to the main solution, demonstrating thorough "
+    'problem understanding", "title": "Edge Case Handling"}\n'
+    "```\n"
+    "\n"
+    "**Negative:**\n"
+    "```json\n"
+    '{"description": "Conflates correlation with causation when '
+    'interpreting data or making recommendations", "title": "Causal '
+    'Misattribution"}\n'
+    "```\n"
+    "\n"
+    "## Inputs\n"
+    "1. **Question**: Original question being answered\n"
+    "2. **Responses**: Multiple model responses (Response 1, Response "
+    "2, etc.)\n"
+    "3. **Existing Rubrics** (optional): Previously generated/ground "
+    "truth rubrics\n"
+    "\n"
+    "## Critical Reminders\n"
+    "- Each rubric must distinguish between actual provided responses\n"
+    "- Exclude rubrics applying equally to all responses\n"
+    "- Prefer empty lists over redundancy when existing rubrics are "
+    "comprehensive\n"
+    "- Focus on observable, objective, actionable criteria\n"
+    "- Quality over quantity: 2 excellent rubrics > 5 mediocre ones\n"
+    "\n"
+    "Generate only the most impactful, non-redundant rubrics revealing "
+    "meaningful quality differences.\n"
 )
 
 SHORT_SEMANTIC_JUDGE_PROMPT = (
@@ -359,10 +460,10 @@ def build_chat_completion_kwargs(
     """Build Chat Completions kwargs for both reasoning and standard models."""
     kwargs: dict[str, Any] = {
         "model": config.model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": (
+            [{"role": "system", "content": system_prompt}] if system_prompt else []
+        )
+        + [{"role": "user", "content": user_prompt}],
     }
     if is_reasoning_model(config.model):
         kwargs["max_completion_tokens"] = config.max_completion_tokens
@@ -451,11 +552,11 @@ def _parse_evolving_rubrics(
 
 def _default_cache_validator(system_prompt: str, raw: str) -> bool:
     """Only cache responses that match the prompt's expected parsed schema."""
-    if system_prompt == RUBRIC_SCORING_PROMPT:
+    if system_prompt in (RUBRIC_SCORING_PROMPT, NEGATIVE_RUBRIC_SCORING_PROMPT):
         return _parse_single_score(raw) is not None
     if system_prompt == SHORT_SEMANTIC_JUDGE_PROMPT:
         return _parse_semantic_equiv(raw) is not None
-    if system_prompt == INSTANCE_WISE_RUBRIC_GENERATION_PROMPT:
+    if system_prompt == "":  # DR-Tulu rubric generation: one user message
         return _parse_evolving_rubrics(raw) is not None
     if system_prompt == BATCH_RUBRIC_SCORING_PROMPT:
         obj = extract_json_object(raw)
@@ -637,18 +738,17 @@ class RubricBuffer:
         self.entries[item.question_id] = state
         return state
 
-    def existing_rubrics_text(self, question_id: str) -> str:
+    def existing_rubrics_json(self, question_id: str) -> str:
+        """DR-Tulu "Existing Rubrics": json.dumps of the ACTIVE adaptive rubrics
+        (their buffer's active_rubrics; ground-truth rubrics are not listed)."""
         state = self.entries.get(question_id)
-        if state is None:
-            return "(none)"
-        lines: list[str] = []
-        for r in state.persistent + state.active:
-            sign = "+" if r.weight >= 0 else "-"
-            label = f" [{r.title}]" if r.title else ""
-            lines.append(
-                f"- ({sign}{abs(r.weight):g}, {r.origin}){label} {r.description}"
-            )
-        return "\n".join(lines) if lines else "(none)"
+        active = state.active if state is not None else []
+        return json.dumps(
+            [
+                {"description": r.description, "weight": r.weight, "title": r.title}
+                for r in active
+            ]
+        )
 
     def add_evolving(
         self,
@@ -658,7 +758,8 @@ class RubricBuffer:
         negative: Sequence[dict[str, Any]],
         step: int,
     ) -> tuple[int, int]:
-        """Add novel positive (+1.0) and negative (-1.0) rubrics, enforcing FIFO cap."""
+        """Add novel positive (+1.0) and negative (-1.0) rubrics to active, all of
+        them (DR-Tulu: the cap applies after scoring, see filter_after_scoring)."""
         state = self.entries[question_id]
         known_ids = {
             r.rubric_id for r in state.persistent + state.active + state.inactive
@@ -700,43 +801,54 @@ class RubricBuffer:
             state.active.append(spec)
             added_neg += 1
 
-        if len(state.active) > self.max_active_rubrics:
-            evicted = state.active[: -self.max_active_rubrics]
-            state.active = state.active[-self.max_active_rubrics :]
-            state.inactive.extend(evicted)
-
         state.steps_seen += 1
         return added_pos, added_neg
 
-    def prune_zero_variance(
+    def filter_after_scoring(
         self,
         question_id: str,
         scored_active: Sequence[RubricSpec],
         scores_per_rollout: Sequence[Sequence[float]],
-    ) -> tuple[list[int], int]:
-        """DR-Tulu pruning: move zero-variance active criteria to inactive.
+    ) -> tuple[list[int], int, int]:
+        """DR-Tulu buffer update after the step's scoring: an active rubric with
+        zero std over the judged rollouts goes inactive; then, if more than
+        max_active stay, only the max_active with the highest std stay (stable
+        order). Rubrics added after scored_active was taken are not touched.
 
-        Returns ``(kept_indices_into_scored_active, num_pruned)``.
+        Returns ``(nonzero_std_indices_into_scored_active, n_zero_std, n_capped)``.
         """
         state = self.entries[question_id]
-        kept_indices: list[int] = []
-        pruned_ids: set[str] = set()
+        stds: dict[str, float] = {}
+        nonzero: list[int] = []
         for idx, spec in enumerate(scored_active):
-            col = [row[idx] for row in scores_per_rollout if idx < len(row)]
-            if len(col) >= 2 and len({round(v, 4) for v in col}) <= 1:
-                pruned_ids.add(spec.rubric_id)
+            col = [float(row[idx]) for row in scores_per_rollout if idx < len(row)]
+            if len(col) < 2:
+                nonzero.append(idx)  # no stats (DR-Tulu keeps these)
+                continue
+            mean = sum(col) / len(col)
+            std = (sum((v - mean) ** 2 for v in col) / len(col)) ** 0.5
+            if std <= 1e-9:
+                stds[spec.rubric_id] = 0.0
             else:
-                kept_indices.append(idx)
-
-        if pruned_ids:
-            still_active: list[RubricSpec] = []
-            for spec in state.active:
-                if spec.rubric_id in pruned_ids:
-                    state.inactive.append(spec)
-                else:
-                    still_active.append(spec)
-            state.active = still_active
-        return kept_indices, len(pruned_ids)
+                stds[spec.rubric_id] = std
+                nonzero.append(idx)
+        zero_ids = {k for k, v in stds.items() if v == 0.0}
+        keep = [r for r in state.active if r.rubric_id not in zero_ids]
+        dropped = [r for r in state.active if r.rubric_id in zero_ids]
+        n_capped = 0
+        if len(keep) > self.max_active_rubrics:
+            ranked = sorted(
+                range(len(keep)),
+                key=lambda i: -stds.get(keep[i].rubric_id, float("inf")),
+            )
+            top = set(ranked[: self.max_active_rubrics])
+            capped = [r for i, r in enumerate(keep) if i not in top]
+            keep = [r for i, r in enumerate(keep) if i in top]
+            dropped.extend(capped)
+            n_capped = len(capped)
+        state.active = keep
+        state.inactive.extend(dropped)
+        return nonzero, len(zero_ids), n_capped
 
     def stats(self) -> dict[str, float]:
         n = len(self.entries)
@@ -799,6 +911,22 @@ def weighted_rubric_score(
         for r, s in zip(rubrics, scores, strict=True)
     )
     return max(-1.0, min(1.0, total / total_w))
+
+
+def pooled_rubric_score(
+    rubrics: Sequence[RubricSpec], scores: Sequence[float]
+) -> float:
+    """DR-Tulu reward (_compute_rubric_scores_and_reward): persistent and adaptive
+    rubrics pooled, ``sum(s_i * w_i) / max(sum of positive w_i, 1)``, s_i in
+    [0, 1] (judge 0-2 / 2). Clamped to [-1, 1]."""
+    if not rubrics:
+        return 0.0
+    pos_w = sum(float(r.weight) for r in rubrics if r.weight > 0)
+    total = sum(
+        max(0.0, min(1.0, float(s))) * float(r.weight)
+        for r, s in zip(rubrics, scores, strict=True)
+    )
+    return max(-1.0, min(1.0, total / max(pos_w, 1.0)))
 
 
 def combine_persistent_and_evolving(
@@ -926,10 +1054,18 @@ class RewardConfig(BaseModel):
 
     stage: Stage = "stage1"
     evolving_rubrics: bool = True
-    evolving_weight: float = 0.5
+    # pooled = DR-Tulu (one weighted sum over persistent + adaptive rubrics);
+    # split = ours before 12-29 (50/50 of the two normalized scores)
+    rubric_combine: Literal["pooled", "split"] = "pooled"
+    evolving_weight: float = 0.5  # split only
     max_active_rubrics: int = 5
-    answer_word_limit: int = 4000
+    # None = full answers to the rubric generator (DR-Tulu use_full_responses)
+    answer_word_limit: int | None = None
+    # True: one judge call per response (all criteria); False: DR-Tulu, one per
+    # criterion (~5x the cost; stage 2 would pass the $50 cap)
     batch_rubrics: bool = True
+    # negative rubrics scored with NEGATIVE_RUBRIC_SCORING_PROMPT (see there)
+    pitfall_prompt: bool = True
     short_f1_full_threshold: float = 0.9
     short_f1_partial_scale: float = 0.5
     short_semantic_judge_band: tuple[float, float] | None = None  # e.g. (0.4, 0.9)
@@ -952,14 +1088,18 @@ class GroupRewardResult:
 
 
 def _subsample_responses_for_rubric_gen(
-    responses: Sequence[str], *, word_limit: int
+    responses: Sequence[str], *, word_limit: int | None
 ) -> list[str]:
-    """Subsample group answers up to ``word_limit`` words (DR-Tulu pattern)."""
+    """Non-empty answers for rubric generation; with ``word_limit``, add answers
+    while the total stays within it (at least 2, DR-Tulu pattern)."""
     selected: list[str] = []
     total_words = 0
     for ans in responses:
         cleaned = ans.strip()
         if not cleaned:
+            continue
+        if word_limit is None:
+            selected.append(cleaned)
             continue
         words = len(cleaned.split())
         if total_words + words <= word_limit or len(selected) < 2:
@@ -1028,9 +1168,14 @@ class PhasedRewardEngine:
             f"<response>{response}</response>\n"
             f"<criterion>{spec.description}</criterion>"
         )
+        sys_prompt = (
+            NEGATIVE_RUBRIC_SCORING_PROMPT
+            if spec.weight < 0 and self.config.pitfall_prompt
+            else RUBRIC_SCORING_PROMPT
+        )
         try:
             raw = await self._call_judge(
-                system_prompt=RUBRIC_SCORING_PROMPT,
+                system_prompt=sys_prompt,
                 user_prompt=user_prompt,
                 cache_validator=lambda s: _parse_single_score(s) is not None,
             )
@@ -1059,7 +1204,8 @@ class PhasedRewardEngine:
                 return None
             return [float(v) for v in indiv if v is not None]
         criteria_lines = "\n".join(
-            f"{i}. {r.description}" for i, r in enumerate(rubrics)
+            f"{i}. [{'pitfall' if r.weight < 0 else 'desired'}] {r.description}"
+            for i, r in enumerate(rubrics)
         )
         user_prompt = (
             f"<question>{question}</question>\n"
@@ -1101,21 +1247,21 @@ class PhasedRewardEngine:
         )
         if len(selected) < 2:
             return [], []
-        resp_block = "\n\n".join(
-            f"### Response {i + 1}\n{ans}" for i, ans in enumerate(selected)
+        # DR-Tulu generate_instance_wise_adaptive_rubrics, verbatim format
+        suffix = f"Question: {item.prompt}\n\nResponses:\n"
+        for i, ans in enumerate(selected):
+            suffix += f"Response {i + 1}:\n{ans}\n\n"
+        suffix += (
+            "\n\nExisting Rubrics:\n"
+            f"{self.buffer.existing_rubrics_json(item.question_id)}"
         )
-        existing = self.buffer.existing_rubrics_text(item.question_id)
-        user_prompt = (
-            f"## Question\n{item.prompt}\n\n"
-            f"## Existing Rubrics\n{existing}\n\n"
-            f"## Model Responses\n{resp_block}"
-        )
+        user_prompt = INSTANCE_WISE_RUBRIC_GENERATION_PROMPT + suffix
         gen_effort: ReasoningEffort | None = None
         if isinstance(self.judge, OpenAIJudgeClient):
             gen_effort = self.judge.config.generation_reasoning_effort
         try:
             raw = await self._call_judge(
-                system_prompt=INSTANCE_WISE_RUBRIC_GENERATION_PROMPT,
+                system_prompt="",
                 user_prompt=user_prompt,
                 reasoning_effort=gen_effort,
                 cache_validator=lambda s: _parse_evolving_rubrics(s) is not None,
@@ -1271,16 +1417,19 @@ class PhasedRewardEngine:
             return "ok", scored
 
         eval_results = list(await asyncio.gather(*[_eval_one(r) for r in rollouts]))
-        # Prune zero-variance criteria using only successfully judged rollouts.
+        # DR-Tulu buffer update from the judged rollouts: zero-std -> inactive,
+        # then top max_active by std. The current reward still uses every rubric
+        # scored this step (pooled); split mode leaves zero-std ones out.
         judged_act_rows = [
             row[n_pers:]
             for status, row in eval_results
             if status == "ok" and row is not None
         ]
-        kept_idx, n_pruned = self.buffer.prune_zero_variance(
+        kept_idx, n_pruned, n_capped = self.buffer.filter_after_scoring(
             item.question_id, active, judged_act_rows
         )
         kept_active = [active[i] for i in kept_idx]
+        pooled = self.config.rubric_combine == "pooled"
 
         rewards: list[float] = []
         valid_mask: list[bool] = []
@@ -1306,21 +1455,28 @@ class PhasedRewardEngine:
             assert row is not None
             p_row = row[:n_pers]
             a_row = row[n_pers:]
-            p_score = weighted_rubric_score(persistent, p_row) if persistent else 0.0
-            e_score = (
-                weighted_rubric_score(kept_active, [a_row[i] for i in kept_idx])
-                if kept_active
-                else 0.0
-            )
+            if pooled:
+                p_score = pooled_rubric_score(persistent, p_row)
+                e_score = pooled_rubric_score(active, a_row)
+                raw_rubric = pooled_rubric_score(combined_specs, row)
+            else:
+                p_score = (
+                    weighted_rubric_score(persistent, p_row) if persistent else 0.0
+                )
+                e_score = (
+                    weighted_rubric_score(kept_active, [a_row[i] for i in kept_idx])
+                    if kept_active
+                    else 0.0
+                )
+                raw_rubric = combine_persistent_and_evolving(
+                    persistent_score=p_score,
+                    evolving_score=e_score,
+                    has_persistent=bool(persistent),
+                    has_evolving=bool(kept_active),
+                    evolving_weight=self.config.evolving_weight,
+                )
             pers_vals.append(p_score)
             evol_vals.append(e_score)
-            raw_rubric = combine_persistent_and_evolving(
-                persistent_score=p_score,
-                evolving_score=e_score,
-                has_persistent=bool(persistent),
-                has_evolving=bool(kept_active),
-                evolving_weight=self.config.evolving_weight,
-            )
             gate = (
                 compute_deterministic_gates(ro, answer_kind="long_form")
                 if self.config.enable_grounding_gates
@@ -1355,6 +1511,8 @@ class PhasedRewardEngine:
             "rubrics/new_pos": float(new_pos),
             "rubrics/new_neg": float(new_neg),
             "rubrics/pruned": float(n_pruned),
+            "rubrics/capped": float(n_capped),
+            "rubrics/scored": float(len(combined_specs)),
             "rubrics/kept_evolving": float(len(kept_active)),
             **self.buffer.stats(),
         }

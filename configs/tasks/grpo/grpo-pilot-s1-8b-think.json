@@ -1,0 +1,36 @@
+{
+  "id": "grpo-pilot-s1-8b-think",
+  "cmd": "bash jobs/grpo/pilot_task.sh",
+  "priority": 57,
+  "code_rev": "night/grpo-runner",
+  "shape": "W2",
+  "kind": "grpo-pilot",
+  "profile": "qwen3-8b-think",
+  "retries": 1,
+  "timeout_min": 360,
+  "min_left_min": 360,
+  "min_tmp_gb": 110,
+  "cooldown_min": 10,
+  "env": {
+    "GRPO_RUN": "grpo-pilot-s1-8b-think",
+    "GRPO_PROMPTS": "runs/data/rl/rl_prompts_stage1.jsonl",
+    "GRPO_MAX_STEPS": "6",
+    "GRPO_SAVE_STEPS": "3",
+    "GRPO_NUM_GENERATIONS": "8",
+    "GRPO_MEMORY_MODE": "lora",
+    "GRPO_MIRROR_MODE": "full",
+    "GRPO_EVAL_EVERY": "0",
+    "GRPO_TEMPERATURE": "1.0",
+    "GRPO_TOP_P": "1.0",
+    "GRPO_REPORT_TO": "wandb",
+    "PILOT_FROM_EPOCH": "1",
+    "GRPO_PROMPT_LIMIT": "64",
+    "GRPO_HF_PUSH": "0"
+  },
+  "requires": [
+    "runs/sft/qwen3-8b-think/evals/epoch-1",
+    "runs/data/rl/rl_prompts_stage1.jsonl"
+  ],
+  "done_marker": "runs/grpo/grpo-pilot-s1-8b-think/DONE",
+  "note": "Plan 2026-12-28: stage-1 pilot on ONE node (W2, LoRA learner) from the SFT epoch-1 export while SFT trains: stage-1 settings (T 1.0, top_p 1.0, 8 rollouts/prompt, W&B), 6 steps on 64 real prompts, checkpoint + home mirror + final export. Production stage 1 = W4 fsdp2 full fine-tuning. Kind grpo-pilot: yields (USR1, resumes from its checkpoint) to SFT taking over this job (YIELD_KINDS)."
+}

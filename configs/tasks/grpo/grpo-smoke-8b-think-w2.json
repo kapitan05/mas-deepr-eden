@@ -1,0 +1,33 @@
+{
+  "id": "grpo-smoke-8b-think-w2",
+  "cmd": "bash jobs/grpo/train_grpo.sh",
+  "shape": "W2",
+  "kind": "grpo",
+  "priority": 70,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "GRPO_RUN": "grpo-smoke-8b-think-w2",
+    "GRPO_MODEL": "Qwen/Qwen3-8B",
+    "GRPO_PROMPTS": "runs/data/rl/rl_prompts_stage1.jsonl",
+    "GRPO_PROMPT_LIMIT": "32",
+    "GRPO_MAX_STEPS": "4",
+    "GRPO_SAVE_STEPS": "2",
+    "GRPO_NUM_GENERATIONS": "4",
+    "GRPO_MAX_CONCURRENT_ROLLOUTS": "16",
+    "GRPO_MEMORY_MODE": "lora",
+    "GRPO_MIRROR_MODE": "off",
+    "GRPO_HEALTH_MIN_ROLLOUTS": "16",
+    "GRPO_HF_PUSH": "0"
+  },
+  "requires": [
+    "runs/data/rl/rl_prompts_stage1.jsonl"
+  ],
+  "done_marker": "runs/grpo/grpo-smoke-8b-think-w2/DONE",
+  "retries": 1,
+  "timeout_min": 240,
+  "min_left_min": 240,
+  "min_tmp_gb": 60,
+  "code_rev": "night/grpo-runner",
+  "cooldown_min": 10,
+  "note": "M3.4 runner smoke on ONE node (W2): vLLM DP=1 on gpu 0 + TRL learner (LoRA r64, bf16 base) on gpu 1, merged-weight NCCL sync. 4 steps x 4 rollouts of base Qwen3-8B thinking on Stage 1. Proves rollouts -> rewards -> masking -> update -> weight sync -> checkpoint -> DONE without needing a 2-node slot. W2 lanes are easier to get than W4."
+}

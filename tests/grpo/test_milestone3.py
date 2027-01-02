@@ -21,6 +21,10 @@ from mas_deepr_eden.grpo.prompts import (
     parse_drtulu_rl_row,
 )
 from mas_deepr_eden.grpo.rewards import (
+    BATCH_RUBRIC_SCORING_PROMPT,
+    INSTANCE_WISE_RUBRIC_GENERATION_PROMPT,
+    NEGATIVE_RUBRIC_SCORING_PROMPT,
+    RUBRIC_SCORING_PROMPT,
     JudgeCache,
     JudgeConfig,
     JudgeTelemetry,
@@ -29,11 +33,13 @@ from mas_deepr_eden.grpo.rewards import (
     RewardConfig,
     RolloutInfo,
     RubricBuffer,
+    RubricSpec,
     build_chat_completion_kwargs,
     combine_persistent_and_evolving,
     compute_deterministic_gates,
     extract_json_object,
     is_reasoning_model,
+    pooled_rubric_score,
     pricing_for_model,
 )
 from mas_deepr_eden.grpo.rollout_adapter import (
@@ -233,7 +239,9 @@ def test_extract_json_object_and_judge_cache(tmp_path: Path) -> None:
     c2.close()
 
 
-def test_rubric_buffer_fifo_cap_pruning_and_persistence(tmp_path: Path) -> None:
+def test_rubric_buffer_drtulu_filter_after_scoring_and_persistence(
+    tmp_path: Path,
+) -> None:
     item = PromptItem(
         question_id="q-long-1",
         source="dr_tulu_rl",
@@ -244,38 +252,69 @@ def test_rubric_buffer_fifo_cap_pruning_and_persistence(tmp_path: Path) -> None:
     )
     buf = RubricBuffer(max_active_rubrics=2)
     buf.ensure_query(item)
+    assert buf.existing_rubrics_json(item.question_id) == "[]"
     p, n = buf.add_evolving(
         item.question_id,
         positive=[
             {"description": "Crit A", "title": "A"},
             {"description": "Crit B", "title": "B"},
+            {"description": "Crit D", "title": "D"},
         ],
         negative=[{"description": "Crit C", "title": "C"}],
         step=1,
     )
-    assert (p, n) == (2, 1)
-    # Cap=2 evicted oldest (Crit A) into inactive.
+    assert (p, n) == (3, 1)
     state = buf.entries[item.question_id]
-    assert [r.description for r in state.active] == ["Crit B", "Crit C"]
-    assert [r.description for r in state.inactive] == ["Crit A"]
-
-    # Zero-variance pruning: Crit B is constant [1, 1], Crit C varies [0, 1].
-    kept_idx, pruned = buf.prune_zero_variance(
-        item.question_id, state.active, [[1.0, 0.0], [1.0, 1.0]]
+    # DR-Tulu: no cap when adding, all four are scored this step
+    assert [r.description for r in state.active] == [
+        "Crit A",
+        "Crit B",
+        "Crit D",
+        "Crit C",
+    ]
+    # duplicates (same normalized text) are not added again
+    assert buf.add_evolving(
+        item.question_id, positive=[{"description": "crit  a"}], negative=[], step=2
+    ) == (0, 0)
+    # scores per rollout over [A, B, D, C]: B constant -> inactive; std A 0.5,
+    # D 0.25, C 0.5 -> cap 2 keeps A and C (highest std), D capped
+    kept_idx, zero, capped = buf.filter_after_scoring(
+        item.question_id,
+        list(state.active),
+        [[1.0, 1.0, 0.5, 0.0], [0.0, 1.0, 0.0, 1.0]],
     )
-    assert kept_idx == [1]
-    assert pruned == 1
-    assert [r.description for r in state.active] == ["Crit C"]
+    assert kept_idx == [0, 2, 3] and zero == 1 and capped == 1
+    assert [r.description for r in state.active] == ["Crit A", "Crit C"]
+    assert sorted(r.description for r in state.inactive) == ["Crit B", "Crit D"]
+    js = json.loads(buf.existing_rubrics_json(item.question_id))
+    assert js == [
+        {"description": "Crit A", "weight": 1.0, "title": "A"},
+        {"description": "Crit C", "weight": -1.0, "title": "C"},
+    ]
 
-    # Checkpoint save & reload round-trip.
     p_file = tmp_path / "rubric_buffer.json"
     buf.save(p_file)
     reloaded = RubricBuffer.load(p_file)
     assert len(reloaded.entries[item.question_id].persistent) == 1
     assert [r.description for r in reloaded.entries[item.question_id].active] == [
-        "Crit C"
+        "Crit A",
+        "Crit C",
     ]
     assert len(reloaded.entries[item.question_id].inactive) == 2
+
+
+def test_pooled_rubric_score_matches_drtulu_formula() -> None:
+    r = [
+        RubricSpec(description="p1", weight=3.0),
+        RubricSpec(description="p2", weight=3.0),
+        RubricSpec(description="e+", weight=1.0),
+        RubricSpec(description="e-", weight=-1.0),
+    ]
+    # (3*1 + 3*0.5 + 1*1 - 1*1) / (3 + 3 + 1) = 4.5 / 7
+    assert pooled_rubric_score(r, [1.0, 0.5, 1.0, 1.0]) == pytest.approx(4.5 / 7)
+    # only a negative rubric: denominator max(0, 1) = 1 -> -1
+    assert pooled_rubric_score(r[3:], [1.0]) == -1.0
+    assert pooled_rubric_score([], []) == 0.0
 
 
 class _FakeJudge:
@@ -391,7 +430,12 @@ async def test_phased_reward_engine_stage2_drtulu_evolving_rubrics_and_grounding
         ]
     )
     engine = PhasedRewardEngine(
-        RewardConfig(stage="stage2", evolving_rubrics=True, evolving_weight=0.5),
+        RewardConfig(
+            stage="stage2",
+            evolving_rubrics=True,
+            evolving_weight=0.5,
+            rubric_combine="split",
+        ),
         judge=fake,
     )
     rollouts = [
@@ -424,6 +468,125 @@ async def test_phased_reward_engine_stage2_drtulu_evolving_rubrics_and_grounding
     # Long-form never penalizes missing FINAL ANSWER:.
     g_long = compute_deterministic_gates(rollouts[0], answer_kind="long_form")
     assert g_long.missing_final_penalty == 0.0
+
+
+def _long_item() -> PromptItem:
+    return PromptItem(
+        question_id="q-l1",
+        source="dr_tulu_rl",
+        prompt="Compare laser curing methods in FFF and DIW.",
+        kind="long_form",
+        rubrics=[RubricItem(criterion="Contrast FFF and DIW mechanisms.", weight=3.0)],
+    )
+
+
+async def test_stage2_drtulu_pooled_generation_format_and_polarity_tags() -> None:
+    item = _long_item()
+    gen = {
+        "question": item.prompt,
+        "positive_rubrics": [
+            {"description": "Quantifies thermal weld strength gain.", "title": "Q"}
+        ],
+        "negative_rubrics": [
+            {"description": "Confuses SLS with DIW.", "title": "Confusion"}
+        ],
+    }
+
+    def batch(*s: int) -> str:
+        return json.dumps(
+            {"scores": [{"index": i, "score": v} for i, v in enumerate(s)]}
+        )
+
+    fake = _FakeJudge(
+        ["```json\n" + json.dumps(gen) + "\n```", batch(2, 2, 0), batch(2, 0, 0)]
+    )
+    engine = PhasedRewardEngine(RewardConfig(stage="stage2"), judge=fake)
+    assert engine.config.rubric_combine == "pooled" and engine.config.batch_rubrics
+    rollouts = [
+        RolloutInfo(
+            final_answer="Detailed FFF vs DIW synthesis (https://doi.org/10.1000/a).",
+            shown_urls={"doi.org/10.1000/a"},
+        ),
+        RolloutInfo(
+            final_answer="Vague summary (https://hallucinated.org/fake).",
+            shown_urls={"doi.org/10.1000/a"},
+        ),
+    ]
+    res = await engine.score_group(item, rollouts, step=1)
+    # DR-Tulu generation call: no system prompt, verbatim prompt + suffix
+    g_sys, g_user = fake.calls[0]
+    assert g_sys == ""
+    assert g_user.startswith(INSTANCE_WISE_RUBRIC_GENERATION_PROMPT)
+    assert g_user[len(INSTANCE_WISE_RUBRIC_GENERATION_PROMPT) :] == (
+        f"Question: {item.prompt}\n\nResponses:\n"
+        f"Response 1:\n{rollouts[0].final_answer}\n\n"
+        f"Response 2:\n{rollouts[1].final_answer}\n\n"
+        "\n\nExisting Rubrics:\n[]"
+    )
+    # batched scoring: polarity tags, persistent first
+    s_sys, s_user = fake.calls[1]
+    assert s_sys == BATCH_RUBRIC_SCORING_PROMPT
+    assert "0. [desired] Contrast FFF and DIW mechanisms." in s_user
+    assert "1. [desired] Quantifies thermal weld strength gain." in s_user
+    assert "2. [pitfall] Confuses SLS with DIW." in s_user
+    assert (res.new_pos_rubrics, res.new_neg_rubrics, res.pruned_rubrics) == (1, 1, 1)
+    # pooled: rollout 0 = (3*1 + 1*1 - 1*0) / (3 + 1) = 1.0
+    assert res.rewards[0] == 1.0
+    # rollout 1 = 3/4 = 0.75 -> unseen URL: *0.5 - 0.25 = 0.125
+    assert res.rewards[1] == pytest.approx(0.125)
+    assert res.metrics["rubrics/scored"] == 3.0
+    # zero-std pitfall went inactive; positive stays active for the next step
+    st = engine.buffer.entries[item.question_id]
+    assert [r.description for r in st.active] == [
+        "Quantifies thermal weld strength gain."
+    ]
+    assert [r.weight for r in st.inactive] == [-1.0]
+
+
+async def test_stage2_per_criterion_uses_pitfall_prompt_for_negative_rubrics() -> None:
+    item = _long_item()
+    fake = _FakeJudge(['{"score": 2}'] * 8)
+    engine = PhasedRewardEngine(
+        RewardConfig(stage="stage2", evolving_rubrics=False, batch_rubrics=False),
+        judge=fake,
+    )
+    engine.buffer.ensure_query(item)
+    engine.buffer.add_evolving(
+        item.question_id,
+        positive=[],
+        negative=[{"description": "Makes fabricated claims.", "title": "Fab"}],
+        step=0,
+    )
+    rollouts = [
+        RolloutInfo(final_answer="Answer one."),
+        RolloutInfo(final_answer="Two."),
+    ]
+    res = await engine.score_group(item, rollouts, step=1)
+    sys_prompts = [s for s, _ in fake.calls]
+    assert sys_prompts.count(RUBRIC_SCORING_PROMPT) == 2  # persistent (+3)
+    assert sys_prompts.count(NEGATIVE_RUBRIC_SCORING_PROMPT) == 2  # pitfall (-1)
+    # (3*1 - 1*1) / 3
+    assert res.rewards == [pytest.approx(2 / 3, abs=1e-4)] * 2
+    off = PhasedRewardEngine(
+        RewardConfig(
+            stage="stage2",
+            evolving_rubrics=False,
+            batch_rubrics=False,
+            pitfall_prompt=False,
+        ),
+        judge=_FakeJudge(['{"score": 2}'] * 8),
+    )
+    off.buffer = engine.buffer
+    await off.score_group(item, rollouts, step=2)
+    assert {s for s, _ in off.judge.calls} == {RUBRIC_SCORING_PROMPT}  # type: ignore[union-attr]
+
+
+def test_build_kwargs_omits_empty_system_prompt() -> None:
+    cfg = JudgeConfig(model="gemini-3.1-flash-lite")
+    kw = build_chat_completion_kwargs(cfg, system_prompt="", user_prompt="u")
+    assert kw["messages"] == [{"role": "user", "content": "u"}]
+    kw = build_chat_completion_kwargs(cfg, system_prompt="s", user_prompt="u")
+    assert [m["role"] for m in kw["messages"]] == ["system", "user"]
 
 
 # ---------------------------------------------------------------------------

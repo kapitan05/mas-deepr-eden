@@ -67,6 +67,18 @@ _grpo_file_step() {  # read integer step from <file>.step (else 0)
   echo "${v:-0}"
 }
 
+_grpo_status_updated() {  # integer "updated" epoch seconds from status.json (else 0)
+  [ -s "$1" ] || { echo 0; return 0; }
+  local py_bin=${GRPO_PY:-python3}
+  "$py_bin" - "$1" <<'PY' 2>/dev/null || echo 0
+import json, sys
+try:
+    print(max(0, int(float(json.load(open(sys.argv[1], encoding="utf-8")).get("updated", 0)))))
+except Exception:
+    print(0)
+PY
+}
+
 _grpo_status_step() {  # read integer step from status.json (else 0)
   [ -s "$1" ] || { echo 0; return 0; }
   local py_bin=${GRPO_PY:-python3}
@@ -109,6 +121,28 @@ PY
   local rc=$?
   rm -f "$tmp"
   return "$rc"
+}
+
+grpo_install_trl() {  # grpo_install_trl VENV_DIR: vLLM + TRL + learner deps (production + probe)
+  uv pip install -q --python "$1/bin/python" "$VLLM_SPEC" "$VLLM_EXTRA" "${GRPO_TRL_SPEC:-trl==1.20.0}" \
+    accelerate "transformers[kernels]" peft bitsandbytes || return 1
+  "$1/bin/python" -c "import trl, vllm; print('trl', trl.__version__, 'vllm', vllm.__version__)"
+}
+
+grpo_accelerate_args() {  # grpo_accelerate_args MODE NPROC OUT_DIR PY -> array GRPO_ACC
+  # several learners (fsdp2, fsdp2_offload, bnb8bit): FSDP2 from an accelerate
+  # config file (offload for fsdp2_offload); --multi_gpu would be plain DDP
+  # (memory probe 2026-12-29: 8B OOM at step 1). One learner (W2 LoRA): bf16.
+  local mode=$1 nproc=$2 out=$3 py=$4 off=False
+  GRPO_ACC=(--num_processes "$nproc" --main_process_port "$(free_port)")
+  if [ "$nproc" -gt 1 ]; then
+    [ "$mode" = fsdp2_offload ] && off=True
+    "$py" -c "from mas_deepr_eden.grpo.runner_core import fsdp2_accelerate_yaml as y; \
+print(y(num_processes=$nproc, offload_params=$off), end='')" > "$out/accelerate_fsdp2.yaml" || return 1
+    GRPO_ACC+=(--config_file "$out/accelerate_fsdp2.yaml")
+  else
+    GRPO_ACC+=(--mixed_precision bf16)
+  fi
 }
 
 grpo_log() { echo "$(date +%F' '%T) [grpo $GRPO_RUN] $*"; }
@@ -294,6 +328,12 @@ grpo_start_mcp_with_watchdog() {  # grpo_start_mcp_with_watchdog PY_BIN MAS_DIR 
   return 0
 }
 
+_grpo_alive() {  # _grpo_alive PID: running (an exited, unreaped child is not)
+  local s
+  s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ') || return 1
+  case $s in ''|Z*) return 1 ;; esac
+}
+
 grpo_stop_mcp() {
   kill "${GRPO_WATCHDOG_PID:-}" 2>/dev/null || true
   wait "${GRPO_WATCHDOG_PID:-}" 2>/dev/null || true
@@ -302,9 +342,12 @@ grpo_stop_mcp() {
     cur_pid=$(cat "$GRPO_MCP_PID_FILE" 2>/dev/null || true)
     rm -f "$GRPO_MCP_PID_FILE"
   fi
+  local i
   for p in "$cur_pid" "${GRPO_MCP_PID:-}"; do
     [ -n "$p" ] || continue
     kill "$p" 2>/dev/null || true
+    for i in $(seq 20); do _grpo_alive "$p" || break; sleep 0.5; done
+    _grpo_alive "$p" && kill -9 "$p" 2>/dev/null   # hung server (10 s): never block the job end
     wait "$p" 2>/dev/null || true
   done
   GRPO_WATCHDOG_PID=""
@@ -452,6 +495,115 @@ grpo_restore_state() {
   return 0
 }
 
+_grpo_home_free_mb() {  # MB left under the home quota; empty = unknown (no check)
+  # GRPO_HOME_LIMIT_GB: the soft quota (Eden 12-29: 200 GiB soft / 220 hard; the
+  # project quota's usage reads wrong while an OST is down, the user one works).
+  if [ -n "${GRPO_FAKE_HOME_FREE_MB:-}" ]; then cat "$GRPO_FAKE_HOME_FREE_MB"; return 0; fi
+  command -v lfs >/dev/null 2>&1 || return 0
+  local used
+  used=$(_grpo_timeout 60 lfs quota -q -u "$USER" "${GRPO_HOME_FS:-/mnt/evafs}" 2>/dev/null \
+    | awk 'NR == 1 {gsub(/[^0-9]/, "", $2); print $2}')
+  [[ $used =~ ^[0-9]+$ ]] || return 0
+  echo $(( ${GRPO_HOME_LIMIT_GB:-200} * 1024 - used / 1024 ))
+}
+
+# Node disk room for full-weight checkpoints (memory probe 12-29: one 8B fsdp2
+# checkpoint = 107 GiB; the trainer writes the new one before it deletes the
+# oldest, so save_total_limit + 1 must fit beside our HF caches on node /tmp).
+# Removes node dirs of finished GRPO runs, then evicts re-downloadable model
+# caches (tmp_room.sh). 0 = room ok or not needed | other = still short.
+grpo_newest_export() {  # grpo_newest_export HOME_OUT -> newest evals/step-N with READY + weights
+  local d best="" bs=0 s
+  for d in "$1"/evals/step-*; do
+    s=${d##*-}
+    [[ $s =~ ^[0-9]+$ ]] && [ -f "$d/READY" ] || continue
+    compgen -G "$d/*.safetensors" > /dev/null || continue
+    if [ "$s" -gt "$bs" ]; then bs=$s; best=$d; fi
+  done
+  echo "$best"
+}
+
+grpo_home_room() {  # home quota: resume copies of OTHER finished GRPO runs (DONE) are dead weight
+  local d n
+  for d in "$REPO"/runs/grpo/*/resume; do
+    [ -d "$d" ] || continue
+    n=$(basename "$(dirname "$d")")
+    [ "$n" != "$GRPO_RUN" ] && [ -f "$REPO/runs/grpo/$n/DONE" ] || continue
+    compgen -G "$d/checkpoint-*" > /dev/null || continue
+    rm -rf "$d"/checkpoint-* && grpo_event "home room: removed resume copy of finished run $n"
+  done
+}
+
+learner_stop_75() {  # learner_stop_75 LOG: 0 when the learner stopped on request and
+  # torchrun's failure report lists exit 75 (+ only SIGTERM -15: torchrun ends the
+  # other ranks once the first exits non-zero); torchrun maps that to rc 1.
+  # Resume reads only complete checkpoints, so a cut save cannot be resumed.
+  local log=$1 codes
+  [ -f "$log" ] && grep -q "^GRPO stopped on request at step" "$log" || return 1
+  codes=$(grep -oE "exitcode +: +-?[0-9]+" "$log" | grep -oE -- "-?[0-9]+$" | sort -u | tr '\n' ' ')
+  case " $codes" in *" 75 "*) ;; *) return 1 ;; esac
+  [ -z "$(printf '%s\n' $codes | grep -vxE -- '75|-15')" ]
+}
+
+grpo_node_room() {  # grpo_node_room MEMORY_MODE
+  case "$1" in fsdp2|fsdp2_offload) ;; *) return 0 ;; esac
+  local need base d n lim have=0 c
+  # peak: save_total_limit checkpoints + the one being written (+ an eval
+  # snapshot, 16 GB). This run's own complete checkpoints already on the node
+  # count toward it (TRL rotates them): 12-31, a resume on stud-3 (139 GB free,
+  # 1 checkpoint there, SFT checkpoint kept) asked for 230 GB and would fail.
+  lim=${GRPO_SAVE_TOTAL_LIMIT:-2}
+  for c in "$NODE_OUT"/checkpoint-*/; do
+    [ -f "$c/trainer_state.json" ] && have=$((have + 1))
+  done
+  [ "$have" -gt "$lim" ] && have=$lim
+  need=${GRPO_TMP_NEED_GB:-$(( (lim + 1 - have) * ${GRPO_CKPT_GB:-110} + ${GRPO_TMP_MARGIN_GB:-20} ))}
+  [ "$need" -gt 0 ] || return 0
+  base=${GRPO_NODE_BASE:-/tmp/$USER-grpo}
+  if [ "$(dirname "$NODE_OUT")" = "$base" ]; then
+    for d in "$base"/*/; do
+      [ -d "$d" ] || continue
+      n=$(basename "$d")
+      [ "$n" != "$GRPO_RUN" ] && [ -f "$REPO/runs/grpo/$n/DONE" ] || continue
+      rm -rf "$d" && grpo_event "node room: removed node dir of finished run $n"
+    done
+  fi
+  # SFT node dirs (LF output_dir: 1-2 full 107 GiB checkpoints) of runs whose
+  # training is done and final model chosen: removed only once the user said so
+  # (runs/sft/<run>/DELETE_OK, user 12-30); until then kept (HF caches go first)
+  for d in "${GRPO_SFT_NODE_BASE:-/tmp/$USER-sft}"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    [ -f "$REPO/runs/sft/$n/TRAIN_DONE" ] && [ -s "$REPO/runs/sft/$n/FINAL_MODEL" ] || continue
+    if [ ! -f "$REPO/runs/sft/$n/DELETE_OK" ]; then
+      grpo_event "node room: SFT node dir of $n kept (no DELETE_OK yet)"
+      continue
+    fi
+    rm -rf "$d" && grpo_event "node room: removed SFT node dir of finished run $n (DELETE_OK)"
+  done
+  NEED_GB=$need TMP_ROOM_DIR=$(dirname "$NODE_OUT") HF_HUB_CACHE=${HF_HOME:-/tmp/$USER-hf}/hub \
+    EVICT_HF=${GRPO_TMP_EVICT_HF-QuantTrio/Qwen3-235B-A22B-Thinking-2507-AWQ openai/gpt-oss-120b} \
+    bash "$SRC/jobs/sft/tmp_room.sh"
+}
+
+_grpo_export_reserve_mb() {  # _grpo_export_reserve_mb STEP: home MB this stage's exports after STEP need
+  # exports: every GRPO_EVAL_EVERY steps (trainer) + the final model at GRPO_MAX_STEPS
+  local s=${1:-0} e=${GRPO_EVAL_EVERY:-0} m=${GRPO_MAX_STEPS:-0} n=0
+  [ -n "$s" ] || s=0
+  if [ "$e" -gt 0 ]; then n=$(( m / e - s / e )); [ "$n" -lt 0 ] && n=0; fi
+  local c cs   # snapshots on the node not yet exported (still being written)
+  for c in "${NODE_OUT:-/nonexistent}"/eval-export/step-*; do
+    cs=${c##*-}
+    [ -d "$c" ] && [[ $cs =~ ^[0-9]+$ ]] && [ "$cs" -le "$s" ] \
+      && [ ! -f "$HOME_OUT/evals/step-$cs/READY" ] && n=$((n + 1))
+  done
+  if [ ! -f "$HOME_OUT/evals/step-$m/READY" ] \
+      && { [ "$e" -le 0 ] || [ $(( m % e )) -ne 0 ] || [ "$n" -eq 0 ]; }; then
+    n=$((n + 1))
+  fi
+  echo $(( n * ${GRPO_EXPORT_MB:-16384} ))
+}
+
 grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
   # Pass --quiet from the background periodic watcher during active training so
   # freshly written checkpoints wait CKPT_QUIET_S seconds. Omit --quiet for the
@@ -503,7 +655,10 @@ grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
     local n_st h_st
     n_st=$(_grpo_status_step "$NODE_OUT/status.json")
     h_st=$(_grpo_status_step "$HOME_OUT/status.json")
-    if [ "$n_st" -ge "$h_st" ]; then
+    # after a resume from an older checkpoint the node step is below home's stale
+    # step: a newer "updated" (written by this run's trainer) still wins
+    if [ "$n_st" -ge "$h_st" ] || \
+       [ "$(_grpo_status_updated "$NODE_OUT/status.json")" -gt "$(_grpo_status_updated "$HOME_OUT/status.json")" ]; then
       _grpo_timeout 180 rsync -aI "$NODE_OUT/status.json" "$HOME_OUT/status.json" 2>/dev/null || true
     fi
   fi
@@ -517,6 +672,27 @@ grpo_mirror_state() {  # grpo_mirror_state [--quiet] [CKPT_DIR]
   local n; n=$(basename "$ckpt")
   [ -f "$HOME_OUT/resume/$n/COMPLETE" ] && return 0
   rm -rf "$HOME_OUT/resume/$n.part"
+  # home quota: the new copy must fit, counting the older copies it replaces;
+  # if it fits only without them they go first (the node keeps the newest);
+  # if not even then, keep the older copy and skip (one event per checkpoint).
+  # The exports still to come (evals/step-N, read by tracking/final evals and
+  # the next stage) have priority: their room is reserved first.
+  local need_mb free_mb old_mb=0 o reserve_mb
+  reserve_mb=$(_grpo_export_reserve_mb "$ckpt_step")
+  need_mb=$(( $(du -sm "$ckpt" | cut -f1) + ${GRPO_MIRROR_MARGIN_MB:-5120} + reserve_mb ))
+  free_mb=$(_grpo_home_free_mb)
+  if [ -n "$free_mb" ] && [ "$free_mb" -lt "$need_mb" ]; then
+    for o in "$HOME_OUT"/resume/checkpoint-*; do
+      [ -d "$o" ] && old_mb=$(( old_mb + $(du -sm "$o" | cut -f1) ))
+    done
+    if [ $(( free_mb + old_mb )) -lt "$need_mb" ]; then
+      [ -e "$NODE_OUT/.mirror-skipped-$n" ] || grpo_event "checkpoint mirror of $n skipped: home quota (need ${need_mb} MB incl. ${reserve_mb} MB kept for exports to come, free ${free_mb} MB + older copies ${old_mb} MB)"
+      touch "$NODE_OUT/.mirror-skipped-$n"
+      return 0
+    fi
+    for o in "$HOME_OUT"/resume/checkpoint-*; do rm -rf "$o"; done
+    grpo_event "home quota: older resume copies removed before mirroring $n (need ${need_mb} MB, free ${free_mb} MB)"
+  fi
   if _grpo_timeout 3600 cp -r "$ckpt" "$HOME_OUT/resume/$n.part" \
       && { [ ! -s "$NODE_OUT/rubric_buffer.json" ] || cp "$NODE_OUT/rubric_buffer.json" "$HOME_OUT/resume/$n.part/rubric_buffer.json"; } \
       && touch "$HOME_OUT/resume/$n.part/COMPLETE" \
@@ -552,7 +728,8 @@ grpo_export_eval_ckpt() {  # grpo_export_eval_ckpt WEIGHTS_DIR STEP PY_BIN
         --dir "$dst" --repo "$HF_MODEL_REPO" --repo-type model \
         --path-in-repo "step-$step" \
         --allow '*.safetensors' '*.json' '*.txt' '*.jinja' \
-      && touch "$dst/ON_HF" || grpo_event "HF weight push step-$step FAILED"
+      && echo "$HF_MODEL_REPO step-$step" > "$dst/ON_HF" \
+      || grpo_event "HF weight push step-$step FAILED"
   fi
 }
 

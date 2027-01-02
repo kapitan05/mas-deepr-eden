@@ -1,0 +1,24 @@
+{
+  "id": "track-eval-grpo-stage2-8b-think",
+  "cmd": "bash jobs/sft/track_final.sh",
+  "shape": "W2",
+  "kind": "eval",
+  "priority": 72,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "RUN": "grpo-stage2-8b-think",
+    "RUN_DIR": "runs/grpo/grpo-stage2-8b-think",
+    "POLICY_HF_HOME": "local",
+    "HF_HUB_CACHE": "/tmp/mrazantsau-hf/hub"
+  },
+  "requires": [
+    "runs/grpo/grpo-stage2-8b-think/DONE"
+  ],
+  "done_marker": "runs/grpo/grpo-stage2-8b-think/evals/EVALS_DONE",
+  "retries": 2,
+  "timeout_min": 1430,
+  "min_left_min": 120,
+  "min_tmp_gb": 110,
+  "cooldown_min": 5,
+  "note": "User decisions 2026-12-28 #9 + tracking redesign: tracking evals of every grpo-stage2-8b-think export (evals/step-N + final) on the final-benchmark subsets (FRAMES/ResearchQA/HealthBench/SimpleQA/SQAv2, 100 each; no in-domain), one per GPU, same sets as the SFT tracking (jobs/sft/track_final.sh); base/teacher rows from their final results; evals/TRACKING.tsv + W&B track/*."
+}

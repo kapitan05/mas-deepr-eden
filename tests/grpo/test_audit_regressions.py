@@ -1555,6 +1555,7 @@ def test_retest_03_mcp_watchdog_separate_stack_log_and_probe_before_restart(
 
     script_hung = f"""
 set -euo pipefail
+unset SLURM_JOB_ID  # log names fall back to "manual" only outside Slurm
 export REPO="{tmp_path}/hung_repo"
 export SRC="{stub_hung}"
 export HOME_OUT="{tmp_path}/hung_home"
@@ -1593,6 +1594,7 @@ kill -0 "$pid2"
 
     script_idle = f"""
 set -euo pipefail
+unset SLURM_JOB_ID  # log names fall back to "manual" only outside Slurm
 export REPO="{tmp_path}/idle_repo"
 export SRC="{stub_ok}"
 export HOME_OUT="{tmp_path}/idle_home"

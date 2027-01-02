@@ -1,0 +1,26 @@
+{
+  "id": "eval-smoke-grpo-export",
+  "cmd": "bash jobs/sft/eval_final.sh",
+  "shape": "W1",
+  "kind": "eval-final",
+  "priority": 55,
+  "profile": "qwen3-8b-think",
+  "env": {
+    "MODEL_LABEL": "smoke-grpo-export",
+    "MODEL": "runs/grpo/grpo-smoke-8b-think-w2/evals/step-4",
+    "LIMIT": "3",
+    "CONC": "8"
+  },
+  "requires": [
+    "runs/data/eval_final/manifest.json",
+    "runs/eval_final/smoke-base-8b-think/DONE",
+    "runs/grpo/grpo-smoke-8b-think-w2/evals/step-4/READY"
+  ],
+  "done_marker": "runs/eval_final/smoke-grpo-export/DONE",
+  "retries": 1,
+  "timeout_min": 300,
+  "min_left_min": 120,
+  "min_tmp_gb": 110,
+  "cooldown_min": 5,
+  "note": "Proves a GRPO export (save_eval_snapshot: merged LoRA, sharded bf16, tokenizer + chat template) serves in vLLM and runs the full eval path (3 q per benchmark, judge). Compare with smoke-base-8b-think: same questions, base vs base+4 LoRA steps."
+}
