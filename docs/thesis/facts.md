@@ -1,6 +1,6 @@
 # Facts for the thesis text
 
-For Oleksii, from Maksim. State: 28 Dec 2026.
+For Oleksii, from Maksim. State: 2 Jan 2027 (SFT done, GRPO stage 1 done, stage 2 running).
 
 - No mark = final. **(pending)** = no result yet. **(may change)** = planned, not run yet.
 - Please don't write numbers that are not here or in the generated tables.
@@ -30,7 +30,8 @@ For Oleksii, from Maksim. State: 28 Dec 2026.
 - So we keep only training questions that our tools can answer.
 - Agents are built with Microsoft Agent Framework. Tools run on an MCP server.
 
-Source: `mas-deepr` repo (`agents/topology.py`, `prompts/templates/`), `src/mas_deepr_eden/sft/generate.py`.
+Source: `mas-deepr` repo at tag `thesis-runs` (`agents/topology.py`, `prompts/templates/`), `src/mas_deepr_eden/sft/generate.py`.
+- Tag `thesis-runs` = commit 5752f70 = the exact agent code of all our runs. `main` of `mas-deepr` has newer code that our runs don't use.
 
 ## 3. Models
 
@@ -85,7 +86,9 @@ Source: `configs/profiles/`.
 - Final long answer: if a number is in no finding and no tool result, the judge checks it. Computed or rounded numbers are fine. If the number is made up, we drop the final answer row. About 1 of 4 long answers needs this check.
 - We drop only the bad step, not the whole question. If the Manager or the final answer repeats the bad number or link, we drop that row too.
 - A question stays if at least one clean Browser step is left.
-- Questions and rows after the filter: **(pending)**
+- Result: 8,558 questions -> 6,881 kept (80%). Rows 41,270 -> 27,641 (67%). Final answers (Synthesizer rows) stay least often: 51%.
+- Training set, after removing benchmark questions and too long rows: 6,649 questions, 26,694 rows, 90 million tokens per epoch. The model learns on 48% of the tokens, the rest are prompts and tool results.
+- Numbers by source: `tables.md`, "SFT data by source".
 
 **Format**
 - One question = one run of the whole system = about 5 training rows: one for the Manager, one for each Browser, one for the Synthesizer. Rows of all three agents are mixed.
@@ -100,12 +103,15 @@ Source: `sft/configs/filter.yaml`, `src/mas_deepr_eden/sft/filter.py`, `docs/pla
 ## 5. SFT training (Chapter 5)
 
 - Library: LLaMA-Factory. Full fine-tuning, not LoRA.
-- 1 node, 2 GPUs, DeepSpeed ZeRO-3. In our memory test ZeRO-3 used 86 GB per GPU and ZeRO-2 used 93 GB. A GPU has 96 GB.
-- 5 epochs, learning rate 4e-5, cosine schedule, 512 rows per update, bf16. Same learning rate and epochs as DR-Tulu.
+- 1 node, 2 GPUs, DeepSpeed ZeRO-3. Before the run we trained 4 steps with each: the same loss. ZeRO-3 used 86 GB per GPU and was faster (74.5 s per step), ZeRO-2 used 93 GB of 96 (79 s per step). So ZeRO-3.
+- 5 epochs = 265 steps, learning rate 4e-5, cosine schedule, 512 rows per update, bf16. Same learning rate and epochs as DR-Tulu.
 - 5% of the questions are kept for validation loss.
 - Final SFT model = the better of epoch 3 and the last step, measured on small tests: 100 questions from each of the 5 final benchmarks, average of the 5 scores.
 - To mention honestly: these 500 questions are also part of the final benchmarks. For SQAv2 they are the whole benchmark (100 of 100), so we choose the model on the same questions we report.
-- Training time and loss: **(pending)**
+- Training: 29-31 Dec 2026, about 10 minutes per step, about 46 hours in total on 2 GPUs (several 1-day jobs). 450 million tokens.
+- Training loss: 1.09 at step 5 -> 0.28 at step 265.
+- Validation loss was lowest at epoch 2 (Manager 0.74, Browser 0.48, Synthesizer 0.52) and grew after epoch 3 (end: 0.84, 0.55, 0.60). The model starts to memorize the training answers.
+- Chosen: epoch 3 (step 169). Small-test mean 42.6, epoch 5: 42.1 (`tables.md`, "Small tests during training").
 
 Source: `sft/configs/qwen3-8b-think-sft.yaml`, `src/mas_deepr_eden/sft/select_final.py`.
 
@@ -120,34 +126,44 @@ Source: `sft/configs/qwen3-8b-think-sft.yaml`, `src/mas_deepr_eden/sft/select_fi
 - We wrote: the part that creates the answers (it runs our three agents) and the reward.
 - TRL gets the exact tokens that each agent wrote. We train on the tokens of all agents, but not on prompts and tool results.
 - A run with an error or a cut answer is not used for training.
-- One step = a fixed amount of text (8 rows, each up to 32,768 tokens), not a fixed number of questions.
+- One step = about 32 questions with 8 answers each. TRL counts a step in tokens, not in questions (2 GPUs x 32 rows in stage 1, x 40 in stage 2, about 31,000 tokens per row), so the number of questions changes a bit. In stage 1 it was 38 on average.
 - One job on our cluster can run at most 1 day. Training saves a checkpoint every 10 steps and the next job continues from it.
-- Does full fine-tuning of the 8B fit on 2 GPUs: **(pending)**. If not: keep part of the model in CPU memory, or use an 8-bit optimizer.
+- Full fine-tuning of the 8B fits on 2 GPUs: FSDP2, nothing moved to CPU memory, at most 81 GB of 96 GB per GPU.
 
-**Setup (may change)**
+**Setup**
 - Asynchronous GRPO on 2 nodes with 2 GPUs each:
   - node 1 generates answers with the current model (vLLM)
   - node 2 trains the model (full fine-tuning, FSDP2) and runs the agents and tools
 - Node 2 sends the new weights to node 1 after every step. Node 1 sends the generated text back.
 - Asynchronous = generation doesn't stop while the model trains. Our answers are slow (several agents, web tools), so the GPUs would wait a lot. Answers from a model more than 2 versions old are not used.
-- 8 answers per question, learning rate 1e-6, temperature 1.0, top_p 1.0.
+- 8 answers per question, temperature 1.0, top_p 1.0, top_k 20. Learning rate: see the table below.
 - One answer = one full run of all agents. All agents get the same reward.
-- Test run of the 8B on 2 nodes: **(pending)**
+- Before the real runs: short test runs (pilots) of both stages, and a test of the 2-node setup.
 
 **Two stages**
 
 | | Stage 1 | Stage 2 |
 |---|---|---|
 | Goal | correct short answers | good long answers |
-| Steps | 100 | 600 planned, depends on time |
-| Questions | 2,000 short (2WikiMultiHopQA 1,440, HotpotQA 560) | 3,599: 1,800 short + 1,799 long (DR-Tulu RL data) |
+| Steps | 100 | 500 |
+| Questions | 2,000 short (2WikiMultiHopQA 1,440, HotpotQA 560) | 3,598: 1,799 short (2WikiMultiHopQA 1,295, HotpotQA 504) + 1,799 long (DR-Tulu RL data) |
 | Reward | exact match or token F1, no judge | short: as in stage 1; long: rubrics with a judge |
+| Learning rate | 5e-7 (as DR-Tulu) for steps 1-69, then 1e-6 | 1e-6 |
 
-- GRPO questions are not in the SFT data.
+- GRPO questions are not in the SFT data. The short questions of stage 2 are new, none is from stage 1.
 - Penalties: a link the agents never saw, a wrong tool call. For short questions also a missing final answer line.
 - Stage 2 rubrics follow DR-Tulu (RLER): the score is one weighted sum over the fixed rubrics of the question and new rubrics that the judge writes during training.
 - Difference from DR-Tulu: they use only long questions in RL. We mix short and long.
-- Judge budget: at most $50.
+- Judge budget: at most $80. The run stops if it is reached.
+- Why we raised the learning rate: with 5e-7 the reward stayed flat for 69 steps. DR-Tulu had 4,000 steps, we have 600. With 1e-6 the training stayed stable.
+
+**Stage 1 result** (done 31 Dec 2026)
+- 100 steps, 15.2 hours of updates, about 9 minutes per step.
+- The reward of one step jumps, because every step has other questions. Mean of the first 10 steps 0.492, of the last 10 steps 0.475 (`tables.md`, "GRPO training").
+- Fairer check: 1,821 questions came twice. The second time the mean reward was 0.499, the first time 0.485. 695 questions better, 588 worse (sign test p = 0.003). A small gain. Computed from `groups.jsonl` of the run.
+- The model of step 100 is the start of stage 2.
+
+**Stage 2**: running, step 52 of 500 on 2 Jan 2027. Results **(pending)**.
 
 Source: branch `night/grpo-runner`: `configs/tasks/grpo/`, `src/mas_deepr_eden/grpo/`.
 
@@ -158,13 +174,16 @@ Source: branch `night/grpo-runner`: `configs/tasks/grpo/`, `src/mas_deepr_eden/g
 - Test questions were in the training data: 8 of the 100 SQAv2 questions are in the data published by DR-Tulu. We excluded all of them.
 - Data generation stopped when the shared connection to the search tools broke. Now every tool call opens its own connection.
 - A job on the cluster can run only 1 day, and the shared disk sometimes freezes. So all jobs write to the local disk, copy to the shared disk, and continue from the last saved point.
+- GRPO: when a job continued from a checkpoint, the old learning rate came back from the checkpoint. Fixed, every change is now logged.
+- GRPO stage 2: on 1 Jan the Gemini account hit its monthly spending limit for about 1.5 hours. Judge calls failed and those answers were not used for training.
+- GRPO stage 2: one job ended while the checkpoint was being saved, so steps 21-29 were done again. The plots keep only the repeated steps. Now a job stops 35 minutes before its end.
 
 ## 8. Hardware
 
 - Cluster: Eden (MiNI PW). 2 GPU nodes, each with 2x RTX PRO 6000 Blackwell (96 GB). One job can run at most 24 hours.
 - So every job saves its state and continues in the next job.
-- DR-Tulu for comparison: SFT 136 GPU hours on 8 H100, final RL run 27,000 GPU hours on 16 H100 (70 days, 4,000 steps). We plan 700 GRPO steps.
-- Our GPU hours: **(pending)**
+- DR-Tulu for comparison: SFT 136 GPU hours on 8 H100, final RL run 27,000 GPU hours on 16 H100 (70 days, 4,000 steps). We plan 600 GRPO steps (100 + 500).
+- Our GPU hours so far: SFT training about 92 (46 hours x 2 GPUs). GRPO stage 1 about 61 (15.2 hours x 4 GPUs, without start-up). Data generation, evals and stage 2: **(pending)**.
 
 ## 9. Benchmarks (Chapter 6)
 
@@ -184,7 +203,7 @@ Source: branch `night/grpo-runner`: `configs/tasks/grpo/`, `src/mas_deepr_eden/g
 - We don't aim at a direct comparison of scores. The judge, the tools and the agent design are different.
 - We compare the growth: how much the score grows from base to SFT, and from SFT to GRPO.
 - If our growth is similar or larger, the multi-agent approach has potential in deep research. It is not a proof that it is better.
-- We still want to see both systems next to each other. So we grade DR-Tulu's published answers with our judge. This is the row "DR-Tulu-8B, our judge" in section 10.
+- We still want to see both systems next to each other. So we grade DR-Tulu's published answers with our judge. This is the row "DR-Tulu-8B (published answers)" in section 10.
 - Scores from the DR-Tulu paper, with their judges. Use them only for the growth, not next to our scores:
 
 | Benchmark | Base | SFT | RL | SFT gain | RL gain |
@@ -201,7 +220,7 @@ Source: branch `night/grpo-runner`: `configs/tasks/grpo/`, `src/mas_deepr_eden/g
 - The system matters a lot. In the DR-Tulu paper the same Qwen3-8B gets 16.5 with one simple search, but 5.9 as their agent.
 - Likely reason: an untrained small model gets lost in one long conversation with many tool calls. In our system the last agent gets a short, clean input and only writes the answer.
 - HealthBench also has negative points for harmful or wrong statements. So a bad answer can score below 0, and the mean drops fast.
-- The judge is different: GPT-4.1 there, gpt-oss-120b here. How much this changes the score: **(pending)**, see the judge check below.
+- The judge is different: GPT-4.1 there, gpt-oss-120b here. On HealthBench our judge gives about 10 points less to the same answers, see the judge check below.
 - So don't write that our base system is 4 times better.
 
 **What counts as success** (decided before the SFT results)
@@ -223,10 +242,15 @@ Source: branch `night/grpo-runner`: `configs/tasks/grpo/`, `src/mas_deepr_eden/g
 | HealthBench | every rubric is met or not; points of the met rubrics / all positive points |
 | SQAv2 | the AstaBench program with our judge: 4 parts, the score is their mean |
 
-**How we check our judge (pending)**
+**How we check our judge**
 - For HealthBench, ResearchQA and SimpleQA, DR-Tulu published their answers and the grade of every question.
 - Our judge grades the same answers. Then we compare both grades question by question.
 - High agreement = our judge can be trusted. A constant difference = our judge is stricter or softer than theirs.
+- Result (`tables.md`, "Judge agreement"):
+  - SimpleQA: the same grade on 97.8% of the questions (kappa 0.95). Mean 69.9 ours, 70.9 theirs.
+  - ResearchQA: mean 74.4 ours, 75.6 theirs. Correlation 0.74.
+  - HealthBench: our judge is stricter: 43.8 ours, 54.0 theirs. Correlation 0.81, so it orders the answers in a similar way but gives fewer points.
+- So on SimpleQA and ResearchQA our judge grades almost like theirs. On HealthBench our scores are about 10 points lower.
 
 Source: `src/mas_deepr_eden/sft/eval_final.py`, `src/mas_deepr_eden/sft/sqav2.py`.
 
@@ -237,10 +261,18 @@ Scores 0-100, judge gpt-oss-120b. Empty = **(pending)**.
 | Model | FRAMES | SimpleQA | ResearchQA | HealthBench | SQAv2 |
 |---|---|---|---|---|---|
 | Qwen3-8B base | 26.0 | 26.3 | 59.3 | 23.0 | 61.5 |
-| + SFT | | | | | |
+| + SFT | 31.2 | 38.5 | 57.1 | 26.6 | 55.3 |
 | + GRPO (final) | | | | | |
-| Teacher 235B | 49.9 | | | 33.0 | |
-| DR-Tulu-8B, our judge | no answers | | | | |
+| Teacher 235B | 49.9 | 55.4 | 61.2 | 33.0 | 53.3 |
+| DR-Tulu-8B (published answers) | no answers | 69.9 | 74.4 | 43.8 | 84.8 |
+
+**What SFT changed** (gain on the same questions, 95% interval; `tables.md`, "Paired vs Base")
+- Better: FRAMES +5.2 (+1.8 to +8.5), SimpleQA +12.2 (+8.8 to +15.6), HealthBench +3.6 (+1.9 to +5.2). By our rule SFT works on these three.
+- Worse: ResearchQA -2.1 (-3.7 to -0.7), SQAv2 -6.2 (-9.2 to -3.3).
+- Likely reason for the two losses: SFT copies the teacher, and the teacher itself is hardly better than the base on ResearchQA (+2.0) and worse on SQAv2 (-8.2).
+- On SQAv2 the teacher and the SFT model cite fewer sources: citation recall base 0.28, SFT 0.22, teacher 0.16, DR-Tulu 0.71. Citations are the biggest gap to DR-Tulu.
+- SFT answers "unknown" less often: FRAMES 35% -> 24%, SimpleQA 46% -> 26%. It also searches more: 3.3 -> 4.9 tool calls per FRAMES question.
+- Epoch 1 already gives most of the SimpleQA gain (+9.0 of +12.2).
 
 - The base model gives no answer to 35% of the FRAMES and 46% of the SimpleQA questions.
   - What it means: it searches, and then writes "Unknown" or "Not available in the provided sources". It counts as 0 points, like a wrong answer.
@@ -251,9 +283,9 @@ Scores 0-100, judge gpt-oss-120b. Empty = **(pending)**.
 **Tables, plots and diagrams:** see [`oleksii/figure-plan.md`](oleksii/figure-plan.md).
 
 **Where**
-- Code of the agents and tools: https://github.com/kapitan05/mas-deepr
+- Code of the agents and tools: https://github.com/kapitan05/mas-deepr, tag `thesis-runs` (the exact version of our runs)
 - Code of the data, training and benchmarks: https://github.com/kapitan05/mas-deepr-eden
-- Trained models and training data: **(pending)**
+- Trained models: Hugging Face organization `mas-deepr` (private for now): `sft-qwen3-8b-think`, `grpo-stage1-8b-think`. Raw results: dataset `mas-deepr/mas-deepr-eden-runs`.
 - Settings, prompts, diagrams: `docs/thesis/oleksii/`.
 - Current plots and tables: `docs/thesis/figures/qwen3-8b-think/` (PDF, PNG, `tables.md`).
 - Don't use the files directly in `docs/thesis/figures/`: they are from the stopped 4B model.
@@ -265,13 +297,13 @@ Scores 0-100, judge gpt-oss-120b. Empty = **(pending)**.
 - One run per model, one judge.
 - The same judge (gpt-oss-120b) filters the SFT data and grades the benchmarks. The model can learn what this judge likes. The check against DR-Tulu's judges helps to see how big this problem is.
 - The teacher is not perfect: 49.9 on FRAMES, 33.0 on HealthBench. SFT learns from it.
-- Much less compute than DR-Tulu.
+- Much less compute than DR-Tulu: 600 GRPO steps against 4,000.
 - Different tools than DR-Tulu, so we compare whole systems, not only single agent against multi-agent.
 - Not done: comparison with commercial models, prompt optimization (DSPy), test with and without context folding.
 
 ## 12. To correct in Chapters 1-3
 
-- 1.3: remove the comparison with commercial LLMs. For GRPO we plan to train the full model, not LoRA **(pending)**.
+- 1.3: remove the comparison with commercial LLMs. GRPO trains the full model, not LoRA.
 - 1.2: "identical conditions" with DR-Tulu is not true, see section 9.
 - 2.2: the main model is Qwen3-8B thinking, not Qwen3-4B-Instruct-2507.
 - 2.2: gpt-oss-120b is the judge, not the teacher. gpt-oss-20b is not used. Add Qwen3-235B-Thinking as the teacher.

@@ -51,7 +51,7 @@
 
 ![train_loss](../figures/qwen3-8b-think/train_loss.png)
 
-**SFT is running.** Raw data: [live curves (W&B)](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/sft-qwen3-8b-think-68082623-967a17), [log (local)](../../../runs/thesis/cache/sft/qwen3-8b-think/trainer_log.jsonl).
+**Ready.** Raw data: [live curves (W&B)](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/sft-qwen3-8b-think-68082623-967a17), [log (local)](../../../runs/thesis/cache/sft/qwen3-8b-think/trainer_log.jsonl).
 
 ### Chapter 5. Diagram: GRPO on two nodes
 
@@ -61,9 +61,9 @@
 
 ### Chapter 5. Plot: GRPO reward by step
 
-![grpo_reward](../figures/qwen3-8b-think/examples/grpo_reward.png)
+![grpo_reward](../figures/qwen3-8b-think/grpo_reward.png)
 
-**Pending until GRPO. The plot is an example with made-up numbers.**
+**Ready.**
 
 ### Chapter 6. Table: the five benchmarks
 
@@ -92,23 +92,34 @@
 | model | FRAMES (824) - accuracy | ResearchQA (776) - rubric coverage | HealthBench (1,000) - score | SimpleQA (1,000) - correct | SQAv2 (100) - AstaBench score |
 | --- | --- | --- | --- | --- | --- |
 | Base Qwen3-8B | 26.0 | 59.3 | 23.0 | 26.3 | 61.5 |
-| + SFT | pending | pending | pending | pending | pending |
+| SFT Qwen3-8B, epoch 1 | 30.3 | 58.1 | 24.5 | 35.3 | 55.3 |
+| SFT Qwen3-8B | 31.2 | 57.1 | 26.6 | 38.5 | 55.3 |
 | + GRPO (final) | pending | pending | pending | pending | pending |
 | DR-Tulu-8B (published answers) | n/a | 74.4 | 43.8 | 69.9 | 84.8 |
-| Teacher Qwen3-235B | 49.9 | 61.2 | 33.0 | 55.4 | pending |
+| Teacher Qwen3-235B | 49.9 | 61.2 | 33.0 | 55.4 | 53.3 |
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ### Chapter 7. Plot: growth from base to SFT to RL, next to DR-Tulu
 
 ![final_growth](../figures/qwen3-8b-think/final_growth.png)
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores), [DR-Tulu paper, Tables 1 and 2](https://arxiv.org/abs/2511.19399).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores), [DR-Tulu paper, Tables 1 and 2](https://arxiv.org/abs/2511.19399).
 
 ### Chapter 7. Table: gain over the base model
 
 | model | bench | n | model | base | diff | 95% interval of diff (points) | wins: only model / only base (short); better / worse by 0.05 (long) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| SFT Qwen3-8B, epoch 1 | FRAMES | 824 | 30.3 | 26.0 | +4.4 | +0.9 to +7.8 | 118 / 82 |
+| SFT Qwen3-8B, epoch 1 | ResearchQA | 776 | 58.1 | 59.3 | -1.2 | -2.6 to +0.2 | 279 / 295 |
+| SFT Qwen3-8B, epoch 1 | HealthBench | 1000 | 24.5 | 23.0 | +1.6 | -0.3 to +3.4 | 381 / 339 |
+| SFT Qwen3-8B, epoch 1 | SimpleQA | 1000 | 35.3 | 26.3 | +9.0 | +5.8 to +12.3 | 179 / 89 |
+| SFT Qwen3-8B, epoch 1 | SQAv2 | 100 | 55.3 | 61.5 | -6.3 | -9.6 to -3.2 | 23 / 49 |
+| SFT Qwen3-8B | FRAMES | 824 | 31.2 | 26.0 | +5.2 | +1.8 to +8.5 | 121 / 78 |
+| SFT Qwen3-8B | ResearchQA | 776 | 57.1 | 59.3 | -2.1 | -3.7 to -0.7 | 281 / 330 |
+| SFT Qwen3-8B | HealthBench | 1000 | 26.6 | 23.0 | +3.6 | +1.9 to +5.2 | 417 / 311 |
+| SFT Qwen3-8B | SimpleQA | 1000 | 38.5 | 26.3 | +12.2 | +8.8 to +15.6 | 207 / 85 |
+| SFT Qwen3-8B | SQAv2 | 100 | 55.3 | 61.5 | -6.2 | -9.2 to -3.3 | 25 / 50 |
 | DR-Tulu-8B (published answers) | ResearchQA | 776 | 74.4 | 59.3 | +15.2 | +13.9 to +16.5 | 540 / 92 |
 | DR-Tulu-8B (published answers) | HealthBench | 1000 | 43.8 | 23.0 | +20.9 | +18.9 to +22.8 | 679 / 130 |
 | DR-Tulu-8B (published answers) | SimpleQA | 1000 | 69.9 | 26.3 | +43.6 | +39.8 to +47.2 | 493 / 57 |
@@ -117,28 +128,40 @@
 | Teacher Qwen3-235B | ResearchQA | 776 | 61.2 | 59.3 | +2.0 | +0.4 to +3.5 | 335 / 247 |
 | Teacher Qwen3-235B | HealthBench | 1000 | 33.0 | 23.0 | +10.0 | +8.3 to +11.8 | 532 / 220 |
 | Teacher Qwen3-235B | SimpleQA | 1000 | 55.4 | 26.3 | +29.1 | +25.8 to +32.6 | 336 / 45 |
+| Teacher Qwen3-235B | SQAv2 | 100 | 53.3 | 61.5 | -8.2 | -11.0 to -5.4 | 17 / 59 |
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ### Chapter 7. Table: tool calls, tokens and answer length
 
 | benchmark | model | tool calls | model calls | tokens written | tokens read | answer, characters | citations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | FRAMES | Base Qwen3-8B | 3.3 | 5.3 | 4,498 | 11,671 | 491 | - |
+| FRAMES | SFT Qwen3-8B, epoch 1 | 4.8 | 4.7 | 8,331 | 19,731 | 971 | - |
+| FRAMES | SFT Qwen3-8B | 4.9 | 4.6 | 10,090 | 22,271 | 953 | - |
 | FRAMES | Teacher Qwen3-235B | 4.6 | 4.5 | 8,728 | 19,925 | 903 | - |
 | ResearchQA | Base Qwen3-8B | 3.2 | 5.9 | 6,790 | 18,286 | 5,584 | - |
+| ResearchQA | SFT Qwen3-8B, epoch 1 | 4.1 | 5.4 | 9,018 | 20,978 | 5,874 | - |
+| ResearchQA | SFT Qwen3-8B | 4.2 | 5.2 | 9,921 | 21,750 | 6,260 | - |
 | ResearchQA | DR-Tulu-8B (published answers) | 3.3 | - | - | - | 15,086 | - |
 | ResearchQA | Teacher Qwen3-235B | 3.9 | 5.2 | 10,111 | 20,645 | 5,826 | - |
 | HealthBench | Base Qwen3-8B | 3.8 | 5.9 | 6,263 | 18,972 | 4,605 | - |
+| HealthBench | SFT Qwen3-8B, epoch 1 | 5.5 | 5.2 | 9,170 | 25,339 | 5,278 | - |
+| HealthBench | SFT Qwen3-8B | 5.8 | 5.2 | 10,508 | 27,839 | 5,660 | - |
 | HealthBench | DR-Tulu-8B (published answers) | 3.7 | - | - | - | 12,956 | - |
 | HealthBench | Teacher Qwen3-235B | 5.1 | 5.1 | 10,386 | 25,616 | 5,371 | - |
 | SimpleQA | Base Qwen3-8B | 2.4 | 5.3 | 3,879 | 9,935 | 484 | - |
+| SimpleQA | SFT Qwen3-8B, epoch 1 | 3.8 | 4.2 | 6,315 | 16,438 | 922 | - |
+| SimpleQA | SFT Qwen3-8B | 4.2 | 4.2 | 7,058 | 18,859 | 970 | - |
 | SimpleQA | DR-Tulu-8B (published answers) | 5.0 | - | - | - | 51 | - |
 | SimpleQA | Teacher Qwen3-235B | 3.7 | 4.2 | 6,813 | 17,637 | 864 | - |
 | SQAv2 | Base Qwen3-8B | 3.6 | 6.0 | 7,348 | 19,417 | 6,884 | 11.3 |
+| SQAv2 | SFT Qwen3-8B, epoch 1 | 4.0 | 5.6 | 9,485 | 21,035 | 6,719 | 9.3 |
+| SQAv2 | SFT Qwen3-8B | 4.3 | 5.5 | 10,892 | 23,061 | 7,430 | 9.8 |
 | SQAv2 | DR-Tulu-8B (published answers) | 3.3 | - | - | - | 17,905 | 49.9 |
+| SQAv2 | Teacher Qwen3-235B | 4.1 | 5.3 | 11,049 | 22,194 | 7,261 | 8.4 |
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ## Appendix
 
@@ -146,29 +169,31 @@
 
 ![final_short_outcomes](../figures/qwen3-8b-think/final_short_outcomes.png)
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ### Plot: long answers in detail
 
 ![final_long_details](../figures/qwen3-8b-think/final_long_details.png)
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ### Plot: which tools are used per benchmark
 
 ![final_tool_mix](../figures/qwen3-8b-think/final_tool_mix.png)
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ### Table: 95% intervals
 
 | model | FRAMES (824) | ResearchQA (776) | HealthBench (1,000) | SimpleQA (1,000) | SQAv2 (100) |
 | --- | --- | --- | --- | --- | --- |
 | Base Qwen3-8B | 22.9 to 29.1 | 57.8 to 60.7 | 20.6 to 25.2 | 23.7 to 29.2 | 59.3 to 63.7 |
+| SFT Qwen3-8B, epoch 1 | 27.2 to 33.6 | 56.5 to 59.7 | 22.2 to 26.9 | 32.4 to 38.2 | 52.8 to 57.7 |
+| SFT Qwen3-8B | 28.0 to 34.3 | 55.5 to 58.8 | 24.2 to 28.9 | 35.5 to 41.5 | 53.3 to 57.3 |
 | DR-Tulu-8B (published answers) | n/a | 73.2 to 75.6 | 41.5 to 46.1 | 67.0 to 72.7 | 83.7 to 85.9 |
-| Teacher Qwen3-235B | 46.4 to 53.0 | 59.5 to 62.8 | 30.7 to 35.2 | 52.4 to 58.6 | pending |
+| Teacher Qwen3-235B | 46.4 to 53.0 | 59.5 to 62.8 | 30.7 to 35.2 | 52.4 to 58.6 | 51.4 to 55.3 |
 
-**Ready, except SFT and GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
+**Ready, except GRPO: no results yet.** Raw data: [table "Raw scores" at the end of this page](#raw-scores).
 
 ### Table: SFT data by source
 
@@ -196,21 +221,21 @@
 
 ### Plot: small tests during SFT
 
-![eval_by_checkpoint](../figures/qwen3-8b-think/examples/eval_by_checkpoint.png)
+![eval_by_checkpoint](../figures/qwen3-8b-think/eval_by_checkpoint.png)
 
-**Pending until test results. The plot is an example with made-up numbers.**
+**Ready.** Raw data: [scores (W&B)](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/sft-qwen3-8b-think-68082623-967a17-eval), [scores of every question (local)](../../../runs/thesis/cache/sft/qwen3-8b-think/evals).
 
 ### Plot: GRPO, score on fixed and new rubrics
 
-![grpo_rubrics](../figures/qwen3-8b-think/examples/grpo_rubrics.png)
+![grpo_rubrics](../figures/qwen3-8b-think/grpo_rubrics.png)
 
-**Pending until GRPO. The plot is an example with made-up numbers.**
+**Ready.**
 
 ### Plot: GRPO, questions without signal, lost answers
 
-![grpo_health](../figures/qwen3-8b-think/examples/grpo_health.png)
+![grpo_health](../figures/qwen3-8b-think/grpo_health.png)
 
-**Pending until GRPO. The plot is an example with made-up numbers.**
+**Ready.**
 
 ### Plot: GRPO, small tests during training
 
@@ -282,5 +307,7 @@
 |  | FRAMES | SimpleQA | ResearchQA | HealthBench | SQAv2 | W&B |
 |---|---|---|---|---|---|---|
 | Base Qwen3-8B | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/frames), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/base-qwen3-8b-think/sqav2), [local](../../../runs/thesis/cache/eval_final/base-qwen3-8b-think/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-base-qwen3-8b-think) |
-| Teacher Qwen3-235B | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/frames), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/healthbench/per_question.jsonl) | pending | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-teacher-qwen3-235b-think) |
+| + SFT, epoch 1 | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think-e1/frames), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think-e1/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think-e1/simpleqa), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think-e1/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think-e1/research_qa), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think-e1/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think-e1/healthbench), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think-e1/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think-e1/sqav2), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think-e1/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-sft-qwen3-8b-think-e1) |
+| + SFT | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think/frames), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/sft-qwen3-8b-think/sqav2), [local](../../../runs/thesis/cache/eval_final/sft-qwen3-8b-think/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-sft-qwen3-8b-think) |
+| Teacher Qwen3-235B | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/frames), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/frames/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/simpleqa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/research_qa), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/healthbench), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/teacher-qwen3-235b-think/sqav2), [local](../../../runs/thesis/cache/eval_final/teacher-qwen3-235b-think/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-teacher-qwen3-235b-think) |
 | DR-Tulu-8B, our judge | not published | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/simpleqa), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/simpleqa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/research_qa), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/research_qa/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/healthbench), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/healthbench/per_question.jsonl) | [HF](https://huggingface.co/datasets/mas-deepr/mas-deepr-eden-runs/tree/main/eval_final/dr-tulu-8b-published/sqav2), [local](../../../runs/thesis/cache/eval_final/dr-tulu-8b-published/sqav2/per_question.jsonl) | [run](https://wandb.ai/kapitanushka05-warsaw-university-of-technology/mas-deepr-eden/runs/eval-final-dr-tulu-8b-published) |
